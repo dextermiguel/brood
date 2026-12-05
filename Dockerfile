@@ -31,10 +31,11 @@ ARG TARGETARCH
 # (`brood __mcp_stdio`), never to launch a daemon — the container already runs
 # one. Building packaged keeps its state-dir and update semantics identical to
 # a released terminal, which fails closed without BROOD_CLIENT_EXECUTABLE.
+ARG BROOD_VERSION=dev
 RUN mkdir -p /out cmd/brood/internal \
     && touch cmd/brood/internal/brood-server \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags packaged -ldflags='-s -w' -o /out/brood ./cmd/brood
+    go build -trimpath -tags packaged -ldflags="-s -w -X main.version=${BROOD_VERSION}" -o /out/brood ./cmd/brood
 
 FROM ${ELIXIR_IMAGE} AS server-build
 
@@ -68,9 +69,14 @@ COPY server/config server/config
 COPY server/lib server/lib
 COPY server/priv server/priv
 COPY scripts/host-erts-dir.sh scripts/host-erts-dir.sh
-RUN mkdir -p server/deps/burrito/src \
+RUN case "${TARGETARCH}" in \
+      amd64) musl_hash=71c35316aff45bbfd243d8eb9bfc4a58b6eb97cee09514cd2030e145b68107fb ;; \
+      arm64) musl_hash=6b558025200a5ed1308e2ce2675217afec71b6c5a9d561e52262ca948d59905e ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && mkdir -p server/deps/burrito/src \
     && curl --fail --location --silent --show-error \
-      'https://beam-machine-universal.b-cdn.net/musl/libc-musl-71c35316aff45bbfd243d8eb9bfc4a58b6eb97cee09514cd2030e145b68107fb.so?please-respect-my-bandwidth-costs=thank-you' \
+      "https://beam-machine-universal.b-cdn.net/musl/libc-musl-${musl_hash}.so?please-respect-my-bandwidth-costs=thank-you" \
       --output server/deps/burrito/src/musl-runtime.so \
     && cd server \
     && MIX_ENV=prod BURRITO_TARGET="linux_${TARGETARCH}" \
@@ -79,6 +85,10 @@ RUN mkdir -p server/deps/burrito/src \
     && cp "burrito_out/brood_server_linux_${TARGETARCH}" /tmp/brood-server
 
 FROM ${RUNTIME_IMAGE} AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/dextermiguel/brood" \
+      org.opencontainers.image.description="Brood Agent isolated Elixir daemon container" \
+      org.opencontainers.image.licenses="MIT"
 
 # curl is here so `brood daemon install` can run a vendor's official installer
 # into the state volume. Brood Agent does not ship those CLIs: this image is

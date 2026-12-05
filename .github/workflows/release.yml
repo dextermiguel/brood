@@ -10,24 +10,29 @@ on:
         required: true
         type: string
       publish:
-        description: "Publish to Cloudflare R2 and attach assets to the GitHub Release"
+        description: "Publish to Cloudflare R2, GHCR, and attach assets to the GitHub Release"
         required: true
         default: true
         type: boolean
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: brood-release
   cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: [self-hosted, Linux, brood-release]
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      image: ${{ steps.resolve.outputs.image }}
     steps:
-      - name: Resolve release tag
-        id: meta
+      - name: Resolve release metadata
+        id: resolve
         shell: bash
         run: |
           if [[ "${{ github.event_name }}" == "release" ]]; then
@@ -47,37 +52,148 @@ jobs:
             exit 1
           }
 
+          IMAGE="ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
 
+  release:
+    needs: meta
+    runs-on: [self-hosted, Linux, brood-release]
+    steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.version }}
+          ref: ${{ needs.meta.outputs.version }}
           fetch-depth: 0
 
       - name: Build multi-platform artifacts
         shell: bash
         run: |
-          scripts/release/release.sh "${{ steps.meta.outputs.version }}"
-          "./release-dist/${{ steps.meta.outputs.version }}/brood-linux-amd64" --version
+          scripts/release/release.sh "${{ needs.meta.outputs.version }}"
+          "./release-dist/${{ needs.meta.outputs.version }}/brood-linux-amd64" --version
 
       - name: Publish to Cloudflare R2 (broodagent.com)
-        if: steps.meta.outputs.publish == '1'
+        if: needs.meta.outputs.publish == '1'
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
           CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
         run: |
-          scripts/release/publish.sh "${{ steps.meta.outputs.version }}"
+          scripts/release/publish.sh "${{ needs.meta.outputs.version }}"
 
       - name: Attach artifacts to GitHub Release
-        if: steps.meta.outputs.publish == '1'
+        if: needs.meta.outputs.publish == '1'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
+          VERSION="${{ needs.meta.outputs.version }}"
           OUT="release-dist/$VERSION"
-          gh release upload "$VERSION"             "$OUT/brood-linux-amd64"             "$OUT/brood-darwin-arm64"             "$OUT/brood-darwin-amd64"             "$OUT/SHA256SUMS.local"             --clobber
+          gh release upload "$VERSION" \
+            "$OUT/brood-linux-amd64" \
+            "$OUT/brood-darwin-arm64" \
+            "$OUT/brood-darwin-amd64" \
+            "$OUT/SHA256SUMS.local" \
+            --clobber
+
+  docker-build:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.version }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: needs.meta.outputs.publish == '1'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push platform image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: BROOD_VERSION=${{ needs.meta.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          outputs: ${{ needs.meta.outputs.publish == '1' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.meta.outputs.image) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+
+      - name: Save image digest
+        if: needs.meta.outputs.publish == '1'
+        shell: bash
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}"
+
+      - name: Upload image digest
+        if: needs.meta.outputs.publish == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}
+          retention-days: 1
+
+  docker-merge:
+    needs: [meta, docker-build]
+    if: needs.meta.outputs.publish == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest index
+        shell: bash
+        env:
+          IMAGE: ${{ needs.meta.outputs.image }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          AMD64_DIGEST="$(cat /tmp/digests/amd64)"
+          ARM64_DIGEST="$(cat /tmp/digests/arm64)"
+          docker buildx imagetools create \
+            -t "${IMAGE}:${VERSION}" \
+            -t "${IMAGE}:latest" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
