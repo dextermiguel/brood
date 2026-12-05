@@ -1,0 +1,28 @@
+---
+import { BRAND } from "../config/brand";
+import flySmall from "../assets/fly-small.svg?raw";
+
+interface Props {
+  class?: string;
+  showText?: boolean;
+  size?: "sm" | "md";
+}
+
+const { class: className = "", showText = true, size = "sm" } = Astro.props;
+const dim = size === "md" ? "h-7 w-7" : "h-5 w-5";
+---
+
+<a
+  href={import.meta.env.BASE_URL}
+  class:list={[
+    "inline-flex items-center gap-2.5 text-[#f4f1ea] no-underline transition-opacity hover:opacity-90",
+    className,
+  ]}
+>
+  <span class:list={[dim, "shrink-0 inline-block [&>svg]:h-full [&>svg]:w-full"]} aria-hidden="true" set:html={flySmall} />
+  {showText && (
+    <span class="font-mono text-xs font-semibold tracking-[0.18em] uppercase">
+      {BRAND.name}
+    </span>
+  )}
+</a>

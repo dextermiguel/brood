@@ -1,0 +1,19 @@
+{
+  "name": "brood-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev --host 0.0.0.0 --port 8765",
+    "build": "astro build",
+    "preview": "astro preview --host 0.0.0.0 --port 8765"
+  },
+  "dependencies": {
+    "astro": "^5.16.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.18",
+    "puppeteer-core": "^25.7.0",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.9.3"
+  }
+}

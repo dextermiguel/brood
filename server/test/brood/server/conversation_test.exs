@@ -1,0 +1,862 @@
+defmodule Brood.Server.ConversationTest do
+  use ExUnit.Case, async: true
+
+  alias Brood.Server.{AgentMetadata, AgentRepl, Agents, Conversation, Prompt, Todo}
+
+  # These tests assert the exact provider payload for user-authored turns. An
+  # agent that has not claimed a name is nudged with a synthesized identity
+  # notice at dispatch (Brood.Server.Identity), which is real behavior covered
+  # by its own suite; claiming a name here keeps that dispatch-time concern out
+  # of assertions about conversation content.
+  setup do
+    for agent <- ~w(agent-1 worker research stopped-owner stale-settings) do
+      :ok = AgentMetadata.update(agent, %{name: "claimed-#{agent}"})
+    end
+
+    :ok
+  end
+
+  test "submitting a message sends the full conversation to inference" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference, messages})
+      {:ok, "Hello from Luna"}
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, %{messages: [%{role: "user", text: "Hello"}]}} =
+             Conversation.submit("Hello", conversation)
+
+    assert_receive {:inference, [%{role: "user", text: "Hello"}]}
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    assert [
+             %{role: "user", text: "Hello", at: _},
+             %{role: "assistant", text: "Hello from Luna", at: _}
+           ] =
+             Conversation.snapshot(conversation).messages
+  end
+
+  test "steering queued messages while idle commits them and starts inference" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference, self(), messages})
+
+      receive do
+        :finish -> {:ok, "done"}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference, first_run, [%{role: "user", text: "first"}]}
+
+    assert {:ok, %{queued_messages: [%{text: "second"}]}} =
+             Conversation.submit("second", conversation)
+
+    assert {:ok, %{queued_messages: [%{text: "second"}]}} =
+             Conversation.cancel(conversation)
+
+    assert {:ok, %{queued_messages: []}} = Conversation.steer(conversation)
+
+    assert_receive {:inference, second_run,
+                    [%{role: "user", text: "first"}, %{role: "user", text: "second"}]},
+                   1_000
+
+    refute first_run == second_run
+    send(second_run, :finish)
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    assert {:ok, %{queued_messages: []}} = Conversation.steer(conversation)
+    refute_receive {:inference, _, _}, 50
+  end
+
+  test "an HTTP 400 retries once from canonical transcript before failing" do
+    parent = self()
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+    inference = fn messages ->
+      send(parent, {:inference, messages})
+
+      case Agent.get_and_update(counter, fn attempt -> {attempt, attempt + 1} end) do
+        0 -> {:error, "Codex returned HTTP 400: invalid previous input"}
+        1 -> {:ok, "Recovered"}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference, [%{role: "user", text: "first"}]}
+    assert_receive {:inference, [%{role: "user", text: "first"}]}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    refute Enum.any?(Conversation.snapshot(conversation).messages, &(&1.role == "system"))
+  end
+
+  test "canonical replay remains in native input after HTTP 400 recovery" do
+    parent = self()
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+    inference = fn messages ->
+      attempt = Agent.get_and_update(counter, fn attempt -> {attempt, attempt + 1} end)
+      send(parent, {:inference, attempt, messages})
+
+      case attempt do
+        0 ->
+          {:ok,
+           %{
+             text: "first response",
+             context_items: [%{type: "message", role: "assistant", content: "native first"}]
+           }}
+
+        1 ->
+          {:error, "Codex returned HTTP 400: invalid previous input"}
+
+        2 ->
+          {:ok,
+           %{
+             text: "recovered response",
+             context_items: [%{type: "message", role: "assistant", content: "native recovered"}]
+           }}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    assert {:ok, _} = Conversation.submit("second", conversation)
+    assert_receive {:inference, 1, _}, 1_000
+
+    assert_receive {:inference, 2,
+                    [
+                      %{role: "user", text: "first"},
+                      %{role: "assistant", text: "first response"},
+                      %{role: "user", text: "second"}
+                    ]},
+                   1_000
+
+    assert_receive {:conversation_event,
+                    %{event: "assistant.completed", message: %{text: "recovered response"}}},
+                   1_000
+
+    %{input: input} = :sys.get_state(conversation)
+
+    assert Enum.take(input, 3) == [
+             %{
+               type: "message",
+               role: "user",
+               content: [%{type: "input_text", text: "first"}]
+             },
+             %{
+               type: "message",
+               role: "assistant",
+               content: [%{type: "output_text", text: "first response"}]
+             },
+             %{
+               type: "message",
+               role: "user",
+               content: [%{type: "input_text", text: "second"}]
+             }
+           ]
+
+    assert List.last(input) == %{
+             type: "message",
+             role: "assistant",
+             content: "native recovered"
+           }
+  end
+
+  test "a provider tool-break after its conversation stops drains safely" do
+    parent = self()
+
+    inference = fn _messages, on_inbox ->
+      send(parent, {:provider_round_running, self(), on_inbox})
+
+      receive do
+        :tool_break -> send(parent, {:orphaned_drain, on_inbox.()})
+      end
+
+      {:ok, "unreachable"}
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: inference,
+        store: false,
+        agent_id: "stopped-owner"
+      )
+
+    assert {:ok, _} = Conversation.submit("start", conversation)
+    assert_receive {:provider_round_running, task, _on_inbox}, 1_000
+
+    :ok = GenServer.stop(conversation)
+    send(task, :tool_break)
+
+    # The task belongs to TaskSupervisor and can outlive its Conversation.
+    # Its late tool-break drain must return an empty injection rather than
+    # exiting on GenServer.call(dead_pid, :drain_inbox).
+    assert_receive {:orphaned_drain, []}, 1_000
+  end
+
+  test "stale assistant deltas do not leak into an idle conversation" do
+    {:ok, conversation} = Conversation.start_link(name: nil, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    send(conversation, {:assistant_delta, 1, "stale"})
+
+    assert Conversation.snapshot(conversation).messages == []
+    refute_receive {:conversation_event, %{event: "assistant.delta"}}
+  end
+
+  test "cancel stops an active inference and discards its draft" do
+    inference = fn _messages ->
+      receive do
+        :finish -> {:ok, "should not arrive"}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, %{status: "running"}} = Conversation.submit("Hello", conversation)
+
+    assert {:ok, %{status: "idle", messages: [%{role: "user", text: "Hello"}]}} =
+             Conversation.cancel(conversation)
+
+    assert_receive {:conversation_event, %{event: "assistant.cancelled"}}
+    refute_receive {:conversation_event, %{event: "assistant.completed"}}, 50
+  end
+
+  test "usage figures do not survive a provider switch and get misattributed" do
+    # A live transcript carried cached_input_tokens: 134016 - an xai figure -
+    # across 242 consecutive claude_code turns, because the metadata merge
+    # never cleared a key the new provider does not report.
+    inference = fn _messages ->
+      receive do
+        :finish -> {:ok, "done"}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, %{status: "running"}} = Conversation.submit("Hello", conversation)
+    %{run_id: run_id} = :sys.get_state(conversation)
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "metadata.updated",
+         metadata: %{provider: "xai", input_tokens: 500, cached_input_tokens: 134_016}
+       }}
+    )
+
+    assert_receive {:conversation_event,
+                    %{event: "metadata.updated", metadata: %{cached_input_tokens: 134_016}}}
+
+    # claude_code reports no cache split, so the figure must read as absent.
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{event: "metadata.updated", metadata: %{provider: "claude_code", input_tokens: 700}}}
+    )
+
+    assert_receive {:conversation_event, %{event: "metadata.updated", metadata: switched}}
+    refute Map.has_key?(switched, :cached_input_tokens)
+    assert switched[:input_tokens] == 700
+
+    # Within one provider, a partial update still keeps prior figures.
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{event: "metadata.updated", metadata: %{provider: "claude_code", context_limit: 200_000}}}
+    )
+
+    assert_receive {:conversation_event, %{event: "metadata.updated", metadata: same_provider}}
+    assert same_provider[:input_tokens] == 700
+  end
+
+  test "measured provider rounds accumulate billed usage without changing the meter" do
+    parent = self()
+
+    inference = fn _messages ->
+      send(parent, {:inference, self()})
+
+      receive do
+        :finish -> {:ok, %{text: "done", input_tokens: 40, output_tokens: 6}}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, %{status: "running"}} = Conversation.submit("Hello", conversation)
+    assert_receive {:inference, infer_pid}
+    %{run_id: run_id} = :sys.get_state(conversation)
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "metadata.updated",
+         metadata: %{
+           provider: "claude_code",
+           input_tokens: 100,
+           cached_input_tokens: 80,
+           output_tokens: 12
+         }
+       }}
+    )
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "metadata.updated",
+         metadata: %{
+           provider: "claude_code",
+           input_tokens: 150,
+           cached_input_tokens: 120,
+           output_tokens: 9
+         }
+       }}
+    )
+
+    assert_receive {:conversation_event, %{event: "metadata.updated", metadata: first}}
+    assert first[:usage_turns] == 1
+    assert first[:usage_input_tokens] == 100
+    assert first[:usage_cache_tokens] == 80
+    assert first[:usage_output_tokens] == 12
+    assert first[:input_tokens] == 100
+
+    assert_receive {:conversation_event, %{event: "metadata.updated", metadata: second}}
+    assert second[:usage_turns] == 2
+    assert second[:usage_input_tokens] == 250
+    assert second[:usage_cache_tokens] == 200
+    assert second[:usage_output_tokens] == 21
+    assert second[:input_tokens] == 150
+
+    # Settling the infer must not double-count the last tool-round report.
+    send(infer_pid, :finish)
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    snap = Conversation.snapshot(conversation)
+    assert snap.usage_turns == 2
+    assert snap.usage_input_tokens == 250
+    assert snap.usage_cache_tokens == 200
+    assert snap.usage_output_tokens == 21
+    assert snap.input_tokens == 40
+  end
+
+  test "a tool-free infer still records one usage turn from the final report" do
+    inference = fn _messages ->
+      {:ok, %{text: "hi", input_tokens: 25, cached_input_tokens: 10, output_tokens: 4}}
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("Hello", conversation)
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    snap = Conversation.snapshot(conversation)
+    assert snap.usage_turns == 1
+    assert snap.usage_input_tokens == 25
+    assert snap.usage_cache_tokens == 10
+    assert snap.usage_output_tokens == 4
+    assert snap.input_tokens == 25
+  end
+
+  test "cancel keeps the streamed partial reply and restates context from memory" do
+    inference = fn _messages ->
+      receive do
+        :finish -> {:ok, "should not arrive"}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, %{status: "running"}} = Conversation.submit("Hello", conversation)
+
+    %{run_id: run_id} = :sys.get_state(conversation)
+    send(conversation, {:assistant_delta, run_id, "partial an"})
+    send(conversation, {:assistant_delta, run_id, "swer"})
+    assert_receive {:conversation_event, %{event: "assistant.delta", text: "swer"}}
+
+    assert {:ok, %{status: "idle", messages: messages}} = Conversation.cancel(conversation)
+
+    # What the user watched stream survives the cancel in the transcript…
+    assert List.last(messages) == %{role: "assistant", text: "partial answer"}
+
+    # …and the provider-native continuation is dropped, because it never saw
+    # the cancelled turn: the next run replays the in-memory transcript, and
+    # the advertised usage restates from that same memory.
+    assert %{input: [], context_provider: nil, context_model: nil} = :sys.get_state(conversation)
+
+    assert_receive {:conversation_event,
+                    %{event: "metadata.updated", metadata: %{input_tokens: tokens}}}
+
+    assert is_integer(tokens) and tokens > 0
+    assert_receive {:conversation_event, %{event: "assistant.cancelled"}}
+  end
+
+  test "cancel kills a running REPL tool rather than waiting for its timeout" do
+    {:ok, repl_holder} = Agent.start_link(fn -> nil end)
+
+    inference = fn _messages ->
+      repl_holder
+      |> Agent.get(& &1)
+      |> AgentRepl.eval("Process.sleep(:infinity)")
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false)
+
+    repl = Conversation.repl(conversation)
+    :ok = AgentRepl.set_permission_mode(repl, "allow_all")
+    Agent.update(repl_holder, fn _ -> repl end)
+
+    assert {:ok, %{status: "running"}} = Conversation.submit("run a tool", conversation)
+    Process.sleep(25)
+    assert {:ok, %{status: "idle"}} = Conversation.cancel(conversation)
+
+    # A fresh eval must run now, not after the cancelled tool's two-minute timeout.
+    task = Task.async(fn -> AgentRepl.eval(repl, "1 + 1") end)
+    assert {:ok, {:ok, "2"}} = Task.yield(task, 500) || Task.shutdown(task, :brutal_kill)
+  end
+
+  test "an agent conversation scopes snapshots and events to its agent id" do
+    inference = fn _ -> {:ok, "Done"} end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "research")
+
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert %{agent_id: "research", messages: []} = Conversation.snapshot(conversation)
+    assert {:ok, _} = Conversation.submit("Investigate", conversation)
+    assert_receive {:conversation_event, %{event: "message.created", agent_id: "research"}}
+
+    assert_receive {:conversation_event, %{event: "assistant.completed", agent_id: "research"}},
+                   1_000
+  end
+
+  test "messages arriving during a run queue and start a follow-up run" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference_started, self(), messages})
+      receive do: ({:finish, text} -> {:ok, text})
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "worker")
+
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference_started, first_task, [%{text: "first"}]}
+
+    assert {:ok, %{queue_count: 1}} = Conversation.enqueue("agent-2", "steer", 7, conversation)
+
+    assert_receive {:conversation_event,
+                    %{
+                      event: "inbox.queued",
+                      queue_count: 1,
+                      message: %{role: "user", text: "[from: agent-2]\n\nsteer"}
+                    }}
+
+    assert %{queued_messages: [%{role: "user", text: "[from: agent-2]\n\nsteer"}]} =
+             Conversation.snapshot(conversation)
+
+    send(first_task, {:finish, "first complete"})
+    assert_receive {:inference_started, second_task, messages}, 1_000
+
+    assert Enum.map(messages, & &1.text) == [
+             "first",
+             "first complete",
+             "[from: agent-2]\n\nsteer"
+           ]
+
+    # The follow-up run announces itself: without this a terminal that saw
+    # assistant.completed believes the agent is idle and Esc cannot cancel.
+    assert_receive {:conversation_event, %{event: "run.started"}}
+
+    send(second_task, {:finish, "done"})
+  end
+
+  test "queued messages wait for the run unless explicitly steered" do
+    parent = self()
+
+    inference = fn messages, on_inbox ->
+      send(parent, {:inference_started, self(), messages})
+      receive do: (:tool_break -> send(parent, {:injected, on_inbox.()}))
+      receive do: (:tool_break -> send(parent, {:injected, on_inbox.()}))
+      receive do: ({:finish, text} -> {:ok, text})
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "worker")
+
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference_started, first_task, [%{text: "first"}]}
+
+    # Queued but not steered: a tool break must not deliver it.
+    assert {:ok, %{queue_count: 1}} = Conversation.submit("hold this", conversation)
+    send(first_task, :tool_break)
+    assert_receive {:injected, []}
+
+    # Steering promotes the current inbox; later arrivals keep queueing.
+    assert {:ok, %{steer_count: 1, queue_count: 0}} = Conversation.steer(conversation)
+    assert_receive {:conversation_event, %{event: "inbox.steering", steer_count: 1}}
+    assert {:ok, %{steer_count: 1, queue_count: 1}} = Conversation.submit("later", conversation)
+
+    send(first_task, :tool_break)
+    assert_receive {:injected, [%{role: "user", text: "hold this"}]}
+
+    assert_receive {:conversation_event,
+                    %{event: "inbox.drained", queue_count: 1, queued_messages: [%{text: "later"}]}}
+
+    # The unsteered message is delivered when the run settles, as its own run.
+    send(first_task, {:finish, "first complete"})
+    assert_receive {:inference_started, _second_task, messages}, 1_000
+    assert List.last(messages).text == "later"
+  end
+
+  test "settled runs deliver queued messages one per turn in FIFO order" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference_started, self(), messages})
+      receive do: ({:finish, text} -> {:ok, text})
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "worker")
+
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference_started, first_task, [%{text: "first"}]}
+
+    assert {:ok, %{queue_count: 1}} = Conversation.submit("second", conversation)
+    assert {:ok, %{queue_count: 2}} = Conversation.submit("third", conversation)
+
+    # First settle: exactly one queued message becomes its own turn, and the
+    # drain event reports the other still pending.
+    send(first_task, {:finish, "first done"})
+
+    assert_receive {:conversation_event,
+                    %{event: "inbox.drained", queue_count: 1, queued_messages: [%{text: "third"}]}}
+
+    assert_receive {:inference_started, second_task, second_messages}, 1_000
+    user_texts = fn messages -> for %{role: "user"} = m <- messages, do: m.text end
+    assert user_texts.(second_messages) == ["first", "second"]
+
+    # Second settle delivers the remaining message as its own turn.
+    send(second_task, {:finish, "second done"})
+
+    assert_receive {:conversation_event,
+                    %{event: "inbox.drained", queue_count: 0, queued_messages: []}}
+
+    assert_receive {:inference_started, third_task, third_messages}, 1_000
+    assert user_texts.(third_messages) == ["first", "second", "third"]
+
+    # No fourth run: the queue is exhausted.
+    send(third_task, {:finish, "third done"})
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+    refute_receive {:inference_started, _task, _messages}, 200
+  end
+
+  test "Enter steering during a tool call dispatches only the FIFO queue head" do
+    parent = self()
+
+    inference = fn messages, on_inbox ->
+      send(parent, {:inference_started, self(), messages})
+      receive do: (:tool_break -> send(parent, {:injected, on_inbox.()}))
+      receive do: ({:finish, text} -> {:ok, text})
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "worker")
+
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("running", conversation)
+    assert_receive {:inference_started, task, [%{text: "running"}]}
+
+    assert {:ok, %{queue_count: 1}} = Conversation.submit("first queued", conversation)
+    assert {:ok, %{queue_count: 2}} = Conversation.submit("second queued", conversation)
+    assert {:ok, %{steer_count: 1, queue_count: 1}} = Conversation.steer(conversation)
+
+    assert_receive {:conversation_event,
+                    %{
+                      event: "inbox.steering",
+                      steer_count: 1,
+                      queue_count: 1,
+                      queued_messages: [%{text: "second queued"}]
+                    }}
+
+    assert %{
+             steered_messages: [%{text: "first queued"}],
+             queued_messages: [%{text: "second queued"}]
+           } =
+             Conversation.snapshot(conversation)
+
+    send(task, :tool_break)
+    assert_receive {:injected, [%{role: "user", text: "first queued"}]}
+    send(task, {:finish, "done"})
+  end
+
+  test "unqueue pops the newest queued user message for editing" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference_started, self(), messages})
+      receive do: ({:finish, text} -> {:ok, text})
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "worker")
+
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference_started, task, _}
+
+    assert {:ok, %{queue_count: 1}} = Conversation.submit("draft one", conversation)
+
+    assert {:ok, %{queue_count: 2}} =
+             Conversation.enqueue("agent-2", "from a peer", 7, conversation)
+
+    # Only the user's own message is eligible, even when a peer message is newer.
+    assert {:ok, %{text: "draft one", queue_count: 1}} = Conversation.unqueue(conversation)
+    assert_receive {:conversation_event, %{event: "inbox.popped", queue_count: 1, index: 0}}
+    assert {:error, "nothing queued to edit"} = Conversation.unqueue(conversation)
+
+    send(task, {:finish, "done"})
+  end
+
+  test "unsteer returns the newest user steer to the queue" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference_started, self(), messages})
+      receive do: ({:finish, text} -> {:ok, text})
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, inference: inference, store: false, agent_id: "worker")
+
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("first", conversation)
+    assert_receive {:inference_started, task, _}
+
+    assert {:ok, %{queue_count: 1}} = Conversation.submit("keep queued", conversation)
+    assert {:ok, %{steer_count: 1, queue_count: 0}} = Conversation.steer(conversation)
+
+    assert {:ok, %{steer_count: 1, queue_count: 1}} =
+             Conversation.submit("also queued", conversation)
+
+    assert {:ok, snapshot} = Conversation.unsteer(conversation)
+
+    assert snapshot.steer_count == 0
+    assert Enum.map(snapshot.queued_messages, & &1.text) == ["also queued", "keep queued"]
+
+    assert_receive {:conversation_event,
+                    %{
+                      event: "inbox.unsteered",
+                      steer_count: 0,
+                      queue_count: 2
+                    }}
+
+    assert {:error, "nothing steered to return"} = Conversation.unsteer(conversation)
+
+    send(task, {:finish, "done"})
+  end
+
+  test "snapshots default stale live permission settings after an upgrade" do
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: fn _ -> {:ok, "unused"} end,
+        store: false,
+        agent_id: "stale-settings"
+      )
+
+    :sys.replace_state(conversation, fn state ->
+      %{state | settings: Map.delete(state.settings, :permission_mode)}
+    end)
+
+    assert Conversation.snapshot(conversation).permission_mode == "allow_all"
+  end
+
+  test "the REPL exposes its stable agent identity" do
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: fn _ -> {:ok, "unused"} end,
+        store: false,
+        agent_id: "research"
+      )
+
+    assert {:ok, "\"research\""} =
+             AgentRepl.eval(Conversation.repl(conversation), "Brood.whoami()")
+  end
+
+  test "the agent inventory exposes dormant agents without starting a PID" do
+    dormant = Enum.filter(Agents.list(), &is_nil(&1.pid))
+    assert [%{id: id} | _] = dormant
+    assert is_binary(id)
+    # Listing never wakes an agent, so a dormant agent is idle (or archived
+    # as inactive) - never running.
+    assert Enum.all?(dormant, &(&1.status in ["idle", "inactive"]))
+  end
+
+  test "the snapshot reports when the active run started and clears it when idle" do
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:inference, self(), messages})
+      receive do: (:finish -> {:ok, %{text: "done"}})
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+
+    assert %{run_started_at: nil, status: "idle"} = Conversation.snapshot(conversation)
+
+    before = DateTime.utc_now()
+    assert {:ok, _} = Conversation.submit("long task", conversation)
+    assert_receive {:inference, task_pid, _}, 1_000
+
+    %{run_started_at: reported, status: "running"} = Conversation.snapshot(conversation)
+    assert {:ok, started, _} = DateTime.from_iso8601(reported)
+    assert DateTime.compare(started, before) != :lt
+    assert DateTime.compare(started, DateTime.utc_now()) != :gt
+
+    # Reading the snapshot again mid-run reports the same start: a client that
+    # reopens the conversation must not restart the clock.
+    assert %{run_started_at: ^reported} = Conversation.snapshot(conversation)
+
+    send(task_pid, :finish)
+
+    assert eventually(fn -> Conversation.snapshot(conversation).status == "idle" end)
+    assert %{run_started_at: nil} = Conversation.snapshot(conversation)
+  end
+
+  defp eventually(check, attempts \\ 40)
+
+  defp eventually(check, attempts) when attempts > 0 do
+    if check.() do
+      true
+    else
+      Process.sleep(25)
+      eventually(check, attempts - 1)
+    end
+  end
+
+  defp eventually(_check, 0), do: false
+
+  test "seed_transcript fills an empty conversation and refuses a nonempty one" do
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: fn _ -> {:ok, "unused"} end,
+        store: false,
+        agent_id: "seed-empty"
+      )
+
+    prefix = [
+      %{role: "user", text: "start here"},
+      %{role: "assistant", text: "ok"}
+    ]
+
+    assert :ok = Conversation.seed_transcript(prefix, conversation)
+    assert %{messages: ^prefix} = Conversation.snapshot(conversation)
+
+    assert {:error, "conversation is not empty"} =
+             Conversation.seed_transcript(prefix, conversation)
+  end
+
+  test "starting a new user turn auto-clears a fully completed todo list" do
+    agent_id = "auto-clear-done-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.update(agent_id, %{name: "claimed-#{agent_id}"})
+    on_exit(fn -> File.rm_rf(Path.dirname(Todo.path(agent_id))) end)
+
+    assert {:ok, _} =
+             Todo.write(agent_id, [
+               %{task: "trace handler", status: :completed},
+               %{task: "verify fix", status: :completed}
+             ])
+
+    parent = self()
+
+    inference = fn _messages ->
+      send(parent, {:runtime_ctx, Prompt.runtime_context(agent_id: agent_id, agents: [])})
+      {:ok, "next turn"}
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, agent_id: agent_id, inference: inference, store: false)
+
+    :ok = Conversation.subscribe(self(), conversation)
+
+    # Completed todos remain visible before the next turn starts.
+    assert length(Conversation.snapshot(conversation).todos) == 2
+
+    assert {:ok, _} = Conversation.submit("start new task", conversation)
+
+    assert_receive {:conversation_event, %{event: "todos.updated", todos: []}}, 1_000
+    assert_receive {:runtime_ctx, runtime_ctx}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    refute runtime_ctx =~ "## Current todo"
+    refute runtime_ctx =~ "trace handler"
+    assert Todo.read(agent_id) == []
+    assert Conversation.snapshot(conversation).todos == []
+  end
+
+  test "starting a new user turn preserves todo lists with open or in-progress items" do
+    agent_id = "preserve-open-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.update(agent_id, %{name: "claimed-#{agent_id}"})
+    on_exit(fn -> File.rm_rf(Path.dirname(Todo.path(agent_id))) end)
+
+    assert {:ok, _} =
+             Todo.write(agent_id, [
+               %{task: "done step", status: :completed},
+               %{task: "active step", status: :in_progress}
+             ])
+
+    parent = self()
+
+    inference = fn _messages ->
+      send(parent, {:runtime_ctx, Prompt.runtime_context(agent_id: agent_id, agents: [])})
+      {:ok, "continuing"}
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(name: nil, agent_id: agent_id, inference: inference, store: false)
+
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("keep going", conversation)
+
+    assert_receive {:runtime_ctx, runtime_ctx}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+    refute_received {:conversation_event, %{event: "todos.updated", todos: []}}
+
+    assert runtime_ctx =~ "## Current todo"
+    assert runtime_ctx =~ "active step"
+    assert length(Todo.read(agent_id)) == 2
+    assert length(Conversation.snapshot(conversation).todos) == 2
+  end
+end

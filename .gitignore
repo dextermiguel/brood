@@ -1,0 +1,46 @@
+# BEAM build artifacts and local runtime state
+/_build/
+/_build_smoke/
+/deps/
+/server/deps
+.cover/
+*.ez
+*.sqlite3
+*.sqlite3-*
+erl_crash.dump
+
+# Node / frontend build output
+node_modules/
+ui/node_modules/
+ui/dist/
+/priv/static/
+
+# Packaged binaries and release build artifacts
+/dist/
+/client/brood
+/client/exopilot
+/client/cmd/brood/internal/brood-server
+/server/burrito_out/
+
+# Local tooling, configuration, and scratch files
+.elixir_ls/
+.tmp/
+.env
+.env.*
+.env.secrets
+.envrc.secrets
+.brood_todo.md
+
+# Downloaded or generated dependency trees and development package binaries
+vendor/
+/client/vendor/
+/client/cmd/brood/brood
+
+.wrangler/
+**/.wrangler/
+
+release-dist/
+# Marketing site build and design-iteration scrap
+site/dist/
+site/.astro/
+site/preview/

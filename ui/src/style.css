@@ -1,0 +1,694 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+  Cream paper light mode, warm charcoal dark mode, zero radius, compact type,
+  hairline borders, no shadow on ordinary surfaces. Three rules govern edits
+  here, and each is easy to break by accident:
+
+    1. Radius tokens are 0. `rounded-lg` and friends resolve to square. Only a
+       status dot is circular.
+    2. Type is compact but comfortably scaled. Density is set once, on `html` below.
+    3. Sans is the interface voice; the serif is reserved for transcript prose;
+       mono is for operational metadata (IDs, paths, timestamps, keys).
+*/
+
+@theme inline {
+  /*
+    Archivo is a neutral grotesque, bundled rather than resolved through
+    `system-ui` so the interface renders identically on every platform. It was
+    chosen for having no personality: no stylistic sets, no character variants,
+    no alternate letterforms to argue with.
+
+    Emoji families are appended to every stack so an emoji in a message does not
+    fall through to a mismatched face.
+
+    Newsreader is a text serif with a live optical-size axis, and is the one
+    bundled face. Do not swap it for a display serif — those are drawn for
+    headlines and go illegible at transcript sizes.
+  */
+  --font-sans:
+    "Archivo Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif,
+    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji", emoji;
+  --font-serif:
+    "Newsreader Variable", Newsreader, ui-serif, "New York", "Iowan Old Style", Georgia, serif,
+    "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", emoji;
+  /* Apple's native monospace faces first, so code and paths render in the same
+     mono the user sees in Terminal rather than a generic `ui-monospace` pick. */
+  --font-mono:
+    Menlo, Monaco, "SF Mono", ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace,
+    "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", emoji;
+  --font-heading: var(--font-sans);
+  --text-xs: 0.75rem;
+  --text-xs--line-height: calc(1.0625 / 0.75);
+  --text-sm: 0.875rem;
+  --text-sm--line-height: calc(1.25 / 0.875);
+  --text-base: 0.9375rem;
+  --text-base--line-height: calc(1.375 / 0.9375);
+  --text-lg: 1.0625rem;
+  --text-lg--line-height: calc(1.5 / 1.0625);
+  --text-xl: 1.25rem;
+  --text-xl--line-height: calc(1.625 / 1.25);
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: calc(1.875 / 1.5);
+  --text-3xl: 1.75rem;
+  --text-3xl--line-height: calc(2.125 / 1.75);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
+  --radius-xl: 0px;
+  --radius-2xl: 0px;
+  --radius-3xl: 0px;
+  --radius-4xl: 0px;
+}
+
+/* Light mode — bright cream paper */
+:root {
+  color-scheme: light;
+  --background: #faf7f0;
+  --foreground: #161512;
+  --card: #fffdf8;
+  --card-foreground: #161512;
+  --popover: #fffefa;
+  --popover-foreground: #161512;
+  --primary: #161512;
+  --primary-foreground: #fffdf8;
+  --secondary: #f0eadc;
+  --secondary-foreground: #161512;
+  --muted: #f5f0e6;
+  --muted-foreground: #706a60;
+  --accent: rgba(22, 21, 18, 0.05);
+  --accent-foreground: #161512;
+  --destructive: #b94e43;
+  --destructive-foreground: #fffdf8;
+  --border: rgba(22, 21, 18, 0.13);
+  --input: rgba(22, 21, 18, 0.2);
+  --ring: rgba(22, 21, 18, 0.45);
+  --link: #486f9f;
+  --chart-1: #648d4b;
+  --chart-2: #486f9f;
+  --chart-3: #a98445;
+  --chart-4: #b94e43;
+  --chart-5: #706a60;
+  --radius: 0px;
+  /*
+    Tracking, split by role. `--tracking` is set on `body` and inherited by all
+    chrome including the mono utilities; `--tracking-serif` applies only to
+    transcript prose, which overrides it. These are the only two places either
+    is tuned — no per-element `letter-spacing` anywhere.
+
+    Chrome is opened slightly. Archivo's sidebearings are drawn for display
+    sizes, so at 13–15px its counters close up and dense rows — sidebar titles,
+    tool summaries — read as a single texture. A hair of positive tracking
+    separates the letterforms without turning short labels into signage; past
+    roughly 0.02em it does. Never go negative here: tightening chrome at these
+    sizes reads as crowding.
+
+    The serif is tightened instead, because Newsreader sets wide for a text face
+    at transcript size. Past roughly -0.03em it starts to collide.
+  */
+  --tracking: 0.01em;
+  --tracking-serif: -0.02em;
+  --sidebar: #f5f0e6;
+  --sidebar-foreground: #161512;
+  --sidebar-primary: #161512;
+  --sidebar-primary-foreground: #fffdf8;
+  --sidebar-accent: rgba(22, 21, 18, 0.045);
+  --sidebar-accent-foreground: #161512;
+  --sidebar-border: rgba(22, 21, 18, 0.11);
+  --sidebar-ring: rgba(22, 21, 18, 0.45);
+  --code-block: #f5f0e6;
+  --code-block-foreground: #161512;
+  --code-block-border: rgba(22, 21, 18, 0.13);
+  /*
+    Diff tints are washes over the code block, not standalone colours: they have
+    to stay legible under body text at --text-xs, so they carry roughly the same
+    weight as the block's own border rather than the chart palette's saturation.
+  */
+  --diff-added: rgba(111, 150, 86, 0.16);
+  --diff-removed: rgba(176, 88, 77, 0.14);
+  --diff-gutter: rgba(22, 21, 18, 0.38);
+}
+
+/* Dark mode — brighter warm charcoal */
+.dark {
+  color-scheme: dark;
+  --background: #302f29;
+  --foreground: #faf6ee;
+  --card: #3a3932;
+  --card-foreground: #faf6ee;
+  --popover: #44433b;
+  --popover-foreground: #faf6ee;
+  --primary: #faf6ee;
+  --primary-foreground: #151510;
+  --secondary: #35342d;
+  --secondary-foreground: #faf6ee;
+  --muted: #35342d;
+  --muted-foreground: #c0b9ae;
+  --accent: rgba(250, 246, 238, 0.08);
+  --accent-foreground: #faf6ee;
+  --destructive: #efb8b1;
+  --destructive-foreground: #151510;
+  --border: rgba(250, 246, 238, 0.2);
+  --input: rgba(250, 246, 238, 0.25);
+  --ring: #faf6ee;
+  --link: #c8d8f0;
+  --chart-1: #c5dfb5;
+  --chart-2: #c8d8f0;
+  --chart-3: #efd49b;
+  --chart-4: #efb8b1;
+  --chart-5: #c0b9ae;
+  --sidebar: #35342d;
+  --sidebar-foreground: #faf6ee;
+  --sidebar-primary: #faf6ee;
+  --sidebar-primary-foreground: #151510;
+  --sidebar-accent: rgba(250, 246, 238, 0.06);
+  --sidebar-accent-foreground: #faf6ee;
+  --sidebar-border: rgba(250, 246, 238, 0.2);
+  --sidebar-ring: #faf6ee;
+  --code-block: #35342d;
+  --code-block-foreground: #faf6ee;
+  --code-block-border: rgba(250, 246, 238, 0.2);
+  --diff-added: rgba(111, 150, 86, 0.26);
+  --diff-removed: rgba(176, 88, 77, 0.24);
+  --diff-gutter: rgba(250, 246, 238, 0.42);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/*
+  THE density lever for the whole app. Every type token, every Tailwind padding,
+  gap, and width is in rem, so this one declaration scales text and spacing
+  together.
+
+  Change density HERE. If you find yourself editing `text-*` or `p-*` across
+  components to make things bigger or smaller, this is the knob you actually
+  wanted. Note this is a fixed root size, not viewport-responsive scaling —
+  type must not change size with the viewport.
+*/
+html {
+  font-size: 90%; /* ~14.4px root — zoomed out from 16px; preserves density ratios */
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+#app {
+  position: absolute;
+  inset: 0 0 var(--keyboard-inset, 0px);
+  overflow: hidden;
+}
+
+.app-shell {
+  --drawer-width: min(18rem, calc(100vw - 3.5rem));
+}
+
+body {
+  min-width: 320px;
+}
+
+/* The transcript manages its own bottom-following state, so native scroll
+   anchoring must not move the reader independently. */
+.conversation-transcript {
+  overflow-anchor: none;
+}
+
+/*
+  Assistant copy is serif. The transcript is the one place in Pilot that is
+  prose rather than operational data, so it gets the editorial voice. User copy
+  stays sans so the two roles are distinguishable without bubbles or labels.
+*/
+.conversation-copy {
+  font-family: var(--font-serif);
+  font-optical-sizing: auto;
+  /* Prose, not chrome: ligatures belong here and figures should sit naturally
+     in the line rather than hold a column. */
+  font-variant-ligatures: common-ligatures;
+  font-variant-numeric: normal;
+  font-size: var(--text-base);
+  line-height: 1.5;
+  letter-spacing: var(--tracking-serif);
+}
+
+.user-message-copy {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--text-base--line-height);
+}
+
+/*
+  Chrome type is set once per region, not per element. Sidebar rows, counts and
+  placeholders all inherit from here — do not add `text-*` or `font-*` classes
+  to individual rows. To change sidebar density, change these two declarations.
+*/
+#conversation-sidebar {
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  font-weight: 400;
+}
+
+/* Editorial utilities — mono labels, status pills, kbd hint */
+@layer components {
+  /*
+    Machine-generated metadata that is not a label: paths, IDs, cron strings.
+    Mono like `.label-mono`, but not uppercased, because these are read as
+    values rather than headings.
+  */
+  .meta-mono {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--muted-foreground);
+  }
+
+  .label-mono {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+  }
+
+  .label-mono-md {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+  }
+
+  .display-serif {
+    font-family: var(--font-serif);
+    font-weight: 400;
+    line-height: 1.05;
+  }
+
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.25rem;
+    height: 1.25rem;
+    padding: 0 0.35rem;
+    border: 1px solid var(--border);
+    background: var(--muted);
+    color: var(--muted-foreground);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.15rem 0.55rem 0.15rem 0.5rem;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    text-transform: uppercase;
+    white-space: nowrap;
+    line-height: 1.4;
+  }
+  /* The one deliberate exception to zero radius. */
+  .status-pill::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--muted-foreground);
+    flex-shrink: 0;
+  }
+  .status-pill[data-tone="success"]::before {
+    background: var(--chart-1);
+  }
+  .status-pill[data-tone="warning"]::before {
+    background: var(--chart-3);
+  }
+  .status-pill[data-tone="danger"]::before {
+    background: var(--chart-4);
+  }
+  .status-pill[data-tone="muted"]::before {
+    background: var(--muted-foreground);
+    opacity: 0.5;
+  }
+  .status-pill[data-tone="default"]::before {
+    background: var(--chart-2);
+  }
+}
+
+.markdown {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.markdown p {
+  margin: 0.65rem 0;
+}
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  margin: 1.1rem 0 0.45rem;
+  color: var(--foreground);
+  font-weight: 600;
+  line-height: 1.3;
+}
+.markdown h1 {
+  font-size: var(--text-xl);
+}
+.markdown h2 {
+  font-size: var(--text-lg);
+}
+.markdown h3 {
+  font-size: var(--text-base);
+}
+.markdown strong {
+  font-weight: 600;
+}
+.markdown ul,
+.markdown ol {
+  margin: 0.65rem 0;
+  padding-left: 1.3rem;
+}
+.markdown ul {
+  list-style: disc;
+}
+.markdown ol {
+  list-style: decimal;
+}
+.markdown li {
+  margin: 0.2rem 0;
+  padding-left: 0.14rem;
+}
+.markdown li::marker {
+  color: var(--muted-foreground);
+}
+.markdown blockquote {
+  margin: 0.8rem 0;
+  border-left: 2px solid var(--border);
+  background: var(--muted);
+  padding: 0.6rem 0.85rem;
+  color: var(--muted-foreground);
+}
+.markdown a {
+  color: var(--link);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--link) 45%, transparent);
+  text-underline-offset: 0.2em;
+}
+.markdown :not(pre) > code {
+  background: var(--muted);
+  padding: 0.12rem 0.36rem;
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+}
+.markdown pre {
+  max-width: 100%;
+  margin: 0.8rem 0;
+  overflow-x: auto;
+  border: 1px solid var(--code-block-border);
+  background: var(--code-block);
+  padding: 0.8rem;
+  color: var(--code-block-foreground);
+}
+.markdown pre code {
+  color: inherit;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+.markdown table {
+  display: block;
+  max-width: 100%;
+  margin: 0.8rem 0;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.markdown th,
+.markdown td {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border);
+}
+.markdown th {
+  background: var(--muted);
+  font-weight: 500;
+  text-align: left;
+}
+.markdown hr {
+  height: 0;
+  margin: 1.4rem 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+    letter-spacing: var(--tracking);
+    /* Inert for Archivo, which has only a weight axis — kept so the transcript
+       serif and any future face with an `opsz` axis behave correctly. */
+    font-optical-sizing: auto;
+    /*
+      OpenType defaults are tuned for prose, not for chrome. Two of them are
+      actively wrong here:
+
+      - Proportional figures make numbers change width per digit, so counts and
+        timestamps jitter as they update. Tabular figures hold their column.
+      - Ligatures and contextual alternates substitute glyphs in paths, IDs and
+        model names, where the literal characters are the point.
+
+      The transcript overrides both back to prose behaviour below.
+    */
+    font-variant-numeric: tabular-nums;
+    font-variant-ligatures: none;
+  }
+  html {
+    @apply font-sans;
+  }
+  ::selection {
+    background: var(--foreground);
+    color: var(--background);
+  }
+}
+
+/*
+  A stored edit hunk. Rendered as a table so the gutters stay aligned no matter
+  how long a line runs, and so horizontal overflow scrolls the block rather than
+  the page.
+*/
+.diff-block {
+  border: 1px solid var(--code-block-border);
+  background: var(--code-block);
+  color: var(--code-block-foreground);
+}
+.diff-block td {
+  padding: 0.05rem 0;
+  vertical-align: top;
+  line-height: 1.55;
+}
+.diff-block tr[data-kind="added"] {
+  background: var(--diff-added);
+}
+.diff-block tr[data-kind="removed"] {
+  background: var(--diff-removed);
+}
+.diff-gutter {
+  width: 1%;
+  padding-left: 0.5rem !important;
+  padding-right: 0.25rem !important;
+  color: var(--diff-gutter);
+  text-align: right;
+  white-space: nowrap;
+  /* Line numbers are reference, not content: never selected when copying. */
+  user-select: none;
+}
+.diff-marker {
+  width: 1%;
+  padding-left: 0.5rem !important;
+  padding-right: 0.25rem !important;
+  user-select: none;
+}
+.diff-text {
+  width: 100%;
+  padding-right: 0.5rem !important;
+  white-space: pre;
+}
+/*
+  A diff row that opens its line in the code viewer when clicked. The whole row
+  is the hit target, so it gets a pointer cursor and a subtle hover wash that
+  layers over the add/remove tint without hiding it.
+*/
+.diff-line-clickable {
+  cursor: pointer;
+}
+.diff-line-clickable:hover {
+  box-shadow: inset 0 0 0 9999px rgba(127, 127, 127, 0.09);
+}
+.diff-line-clickable:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+/*
+  Syntax-highlighted tokens inside a diff line. Each span carries both theme
+  colors as `--shiki-light`/`--shiki-dark` custom properties (the same scheme
+  the code viewer uses); we pick the active one off the app's `.dark` class so
+  the diff follows the light/dark toggle. Falls back to the diff block's own
+  foreground when a token has no resolved color.
+*/
+.diff-token {
+  color: var(--shiki-light, var(--code-block-foreground));
+}
+.dark .diff-token {
+  color: var(--shiki-dark, var(--code-block-foreground));
+}
+.diff-truncated {
+  border-top: 1px solid var(--code-block-border);
+  padding: 0.3rem 0.5rem;
+  color: var(--diff-gutter);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+/*
+  Live tail of a running command. Deliberately quieter than the diff block: it
+  is transient, replaced by the tool result the moment the command exits.
+*/
+.command-output {
+  border-left: 2px solid var(--code-block-border);
+  padding: 0.1rem 0.5rem;
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre;
+}
+
+/*
+  Read-only code viewer syntax highlighting, rendered by Shiki. Shiki emits a
+  `<pre class="shiki">` with dual-theme inline styles: each token carries both a
+  `--shiki-light` and `--shiki-dark` custom property. We switch between them on
+  the app's `.dark` class so the viewer follows the light/dark toggle. Layout
+  (padding, scroll, mono font) is set here; colors come from Shiki's themes.
+*/
+.code-viewer-shiki .shiki,
+.code-viewer-shiki .shiki span {
+  color: var(--shiki-light);
+  background-color: transparent;
+}
+.dark .code-viewer-shiki .shiki,
+.dark .code-viewer-shiki .shiki span {
+  color: var(--shiki-dark);
+}
+.code-viewer-shiki .shiki {
+  margin: 0;
+  min-height: 100%;
+  padding: 1rem;
+  font-family: var(--font-mono);
+  /*
+    `normal` (not `pre`) on the container so the literal "\n" text nodes Shiki
+    emits between lines collapse instead of rendering as blank rows. Each line
+    is a block below and restores `pre` for its own indentation. Keeping `pre`
+    here while lines are blocks double-spaces the output.
+  */
+  white-space: normal;
+  tab-size: 2;
+}
+/*
+  Each Shiki line is an inline span by default; make it a block so a flashed
+  line's background spans the full width, and pull the padding out to the edges
+  so the wash reaches them. `white-space: pre` keeps intra-line spacing and
+  indentation now that the container no longer preserves whitespace.
+*/
+.code-viewer-shiki .shiki .line {
+  display: block;
+  white-space: pre;
+  margin: 0 -1rem;
+  padding: 0 1rem;
+}
+/*
+  One-shot highlight applied to the line a diff click revealed. It fades from a
+  clear accent wash back to transparent so the eye catches the target after the
+  scroll, then leaves no lasting mark. Added and removed via JS so a repeat
+  reveal can restart it.
+*/
+.code-viewer-line-flash {
+  animation: code-viewer-line-flash 1.4s ease-out;
+}
+@keyframes code-viewer-line-flash {
+  0% {
+    background-color: color-mix(in srgb, var(--ring) 38%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .code-viewer-line-flash {
+    animation: none;
+    background-color: color-mix(in srgb, var(--ring) 22%, transparent);
+  }
+}

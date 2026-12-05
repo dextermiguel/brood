@@ -1,0 +1,186 @@
+---
+import Base from "../layouts/Base.astro";
+import InstallBar from "../components/InstallBar.astro";
+import PruneDiagram from "../components/PruneDiagram.astro";
+import { BRAND } from "../config/brand";
+import { highlightElixir } from "../lib/highlight";
+import markLight from "../assets/brood-mark-light.svg?raw";
+import markDark from "../assets/brood-mark-dark.svg?raw";
+
+const replSnippet = String.raw`{out, _} = Brood.sh("mix test --failed")
+files = Regex.scan(~r/test\/\S+\.exs/, out) |> Enum.uniq()
+for [f] <- files, do: Brood.spawn("implementer", "fix #{f}", worktree: true)
+# full test log stays in memory — only %{spawned: 3} enters context
+%{spawned: length(files)}`;
+
+const providers = [
+  ["Local", "Ollama · llama.cpp · OpenAI-compatible"],
+  ["Subscriptions", "Claude Code · Codex · Antigravity"],
+  ["APIs", "Anthropic · OpenAI · Google · xAI · OpenRouter · Fireworks · Meta · Z.ai · Tinfoil"],
+];
+---
+
+<Base>
+  <div class="mx-auto max-w-2xl px-5 py-10 sm:px-6 sm:py-16">
+    <!-- Top bar -->
+    <header class="flex items-center justify-between border-b border-rule pb-5">
+      <a href={import.meta.env.BASE_URL} class="inline-flex items-center gap-2.5 text-ink no-underline">
+        <span class="mark-light h-7 w-7 shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full" aria-hidden="true" set:html={markLight} />
+        <span class="mark-dark h-7 w-7 shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full" aria-hidden="true" set:html={markDark} />
+        <span class="font-mono text-xs font-semibold tracking-[0.12em] uppercase">Brood Agent</span>
+      </a>
+      <div class="flex items-center gap-3 font-mono text-xs text-ink-muted">
+        <button
+          type="button"
+          data-theme-toggle
+          aria-label="Toggle color theme"
+          title="Toggle color theme"
+          class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-transparent text-ink-muted transition-colors hover:border-rule hover:text-ink"
+        >
+          <!-- Moon (shown in light mode) -->
+          <svg class="icon-moon h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <!-- Sun (shown in dark mode) -->
+          <svg class="icon-sun h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" /><path d="M12 20v2" />
+            <path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" />
+            <path d="M2 12h2" /><path d="M20 12h2" />
+            <path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+        </button>
+        <a
+          href={BRAND.githubUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="transition-colors hover:text-vermilion"
+        >
+          GitHub ↗
+        </a>
+      </div>
+    </header>
+
+    <!-- Hero -->
+    <main>
+      <section class="pt-10 pb-10 sm:pt-14 sm:pb-12">
+        <h1 class="text-3xl font-bold tracking-[-0.03em] text-ink sm:text-4xl">
+          An Elixir code-mode harness for coding agents.
+        </h1>
+        <p class="mt-4 text-base leading-relaxed text-ink-muted sm:text-[17px]">
+          One harness for local and frontier models. Cuts API costs by letting agents prune their own context projection without losing conversation history.
+        </p>
+
+        <div class="mt-7">
+          <InstallBar />
+          <p class="mt-2.5 font-mono text-[11px] text-ink-muted">
+            macOS &amp; Linux · MIT License
+          </p>
+        </div>
+      </section>
+
+      <!-- Core sections -->
+      <section class="divide-y divide-rule border-t border-rule">
+        <div class="py-7 sm:py-8">
+          <h2 class="text-[15px] font-semibold text-ink sm:text-base">Built on Elixir</h2>
+          <p class="mt-2 text-[14.5px] leading-[1.68] text-ink-muted sm:text-[15px]">
+            Every agent gets one tool: a live <code class="text-xs text-ink">elixir_repl</code>. Following the RLM pattern, work runs in code, raw output stays in memory bindings, and agents can recursively spawn subagents on any model. Because the harness itself is Elixir, Brood can customize Brood — adding MCP servers, writing new features, and hot-reloading modules without restarting. Close your terminal and your agents keep running across the TUI, browser UI, Telegram, git worktrees, and other machines.
+          </p>
+          <pre class="mt-4 overflow-x-auto rounded-md border border-rule bg-paper-2/70 px-4 py-3 font-mono text-xs leading-6 text-ink sm:text-[12.5px]" set:html={highlightElixir(replSnippet)} />
+        </div>
+
+        <div class="py-7 sm:py-8">
+          <h2 class="text-[15px] font-semibold text-ink sm:text-base">Built for lower API costs</h2>
+          <p class="mt-2 text-[14.5px] leading-[1.68] text-ink-muted sm:text-[15px]">
+            Most coding agents resend large files and old tool output on every turn. Because of RLM, Brood sends a projection over your conversation history — letting the agent exclude stale output on its own while the full transcript stays untouched, ready to pull back in whenever it needs detail again.
+          </p>
+          <PruneDiagram />
+        </div>
+
+        <div class="py-7 sm:py-8">
+          <h2 class="text-[15px] font-semibold text-ink sm:text-base">First-class support for every provider</h2>
+          <p class="mt-2 text-[14.5px] leading-[1.68] text-ink-muted sm:text-[15px]">
+            Run local models with Ollama or llama.cpp alongside Claude Code, Codex, Antigravity, and direct cloud APIs in the same harness. Brood automatically picks up your existing API keys and CLI logins — switch models mid-conversation with <code class="text-xs text-ink">/model</code>, or assign different models per agent.
+          </p>
+        </div>
+      </section>
+
+      <!-- Providers -->
+      <section class="border-t border-rule py-7 sm:py-8">
+        <h2 class="text-[15px] font-semibold text-ink sm:text-base">Providers</h2>
+        <dl class="mt-4 space-y-2.5 text-sm">
+          {
+            providers.map(([kind, list]) => (
+              <div class="grid gap-1 sm:grid-cols-12 sm:gap-4">
+                <dt class="font-mono text-xs font-medium text-ink sm:col-span-3 sm:pt-0.5">{kind}</dt>
+                <dd class="text-ink-muted sm:col-span-9">{list}</dd>
+              </div>
+            ))
+          }
+        </dl>
+      </section>
+
+      <!-- Quickstart -->
+      <section class="border-t border-rule py-7 sm:py-8">
+        <h2 class="text-[15px] font-semibold text-ink sm:text-base">Quickstart</h2>
+        <pre class="mt-3.5 overflow-x-auto rounded-md border border-rule bg-paper-2/70 px-4 py-3.5 font-mono text-xs leading-6 text-ink sm:text-[13px]"><span class="select-none text-vermilion">$ </span><span class="syn-module">curl</span> <span class="syn-atom">-fsSL</span> <span class="syn-string">https://broodagent.com/install.sh</span> | <span class="syn-module">sh</span>
+<span class="select-none text-vermilion">$ </span><span class="syn-module">brood</span> <span class="syn-comment"># picks up existing API keys &amp; CLI logins (or: brood login)</span></pre>
+      </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-rule pt-6 font-mono text-[11px] text-ink-muted">
+      <span>Brood Agent · MIT License</span>
+      <a
+        href={BRAND.githubUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="hover:text-ink"
+      >
+        github.com/dextermiguel/brood ↗
+      </a>
+    </footer>
+  </div>
+</Base>
+
+<script>
+  const root = document.documentElement;
+  const toggle = document.querySelector<HTMLButtonElement>("[data-theme-toggle]");
+  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
+
+  const currentTheme = () => {
+    const attr = root.getAttribute("data-theme");
+    if (attr === "dark" || attr === "light") return attr;
+    return prefersDark.matches ? "dark" : "light";
+  };
+
+  toggle?.addEventListener("click", () => {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("brood-theme", next); } catch {}
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((btn) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const label = btn.textContent?.trim() || "Copy";
+    btn.addEventListener("click", async () => {
+      const value = btn.dataset.copy;
+      if (!value) return;
+      try {
+        await navigator.clipboard.writeText(value);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      btn.textContent = "Copied";
+      clearTimeout(timer);
+      timer = setTimeout(() => (btn.textContent = label), 1500);
+    });
+  });
+</script>

@@ -1,0 +1,206 @@
+---
+// Visual explanation of Brood's conversation projection:
+// Conversation history (immutable, left) -> Projection sent to model (right).
+// Auto-cycles calmly through 3 phases, or click any phase to inspect.
+---
+
+<figure
+  class="prune-diagram mt-5 rounded-md border border-rule bg-paper-2/55 p-4 sm:p-5"
+  data-prune-diagram
+  data-phase="0"
+>
+  <div class="grid gap-4 sm:grid-cols-2 sm:gap-5">
+    <!-- Left: Canonical conversation history (source of truth) -->
+    <div>
+      <div class="mb-2.5 flex items-baseline justify-between font-mono text-[11px]">
+        <span class="font-medium text-ink">Conversation history</span>
+        <span class="text-ink-muted">immutable</span>
+      </div>
+      <div class="flex flex-col gap-1.5 font-mono text-[11px]">
+        <div class="flex items-center justify-between rounded border border-rule/80 bg-paper/75 px-2.5 py-1.5 text-ink-muted">
+          <span>System prompt</span>
+          <span class="text-[10px]">saved</span>
+        </div>
+        <div class="flex items-center justify-between rounded border border-rule/80 bg-paper/75 px-2.5 py-1.5 text-ink-muted">
+          <span>Turn 1 · findings</span>
+          <span class="text-[10px]">saved</span>
+        </div>
+        <div class="hist-row-a flex items-center justify-between rounded border border-rule/80 bg-paper/75 px-2.5 py-1.5 text-ink-muted transition-colors duration-300">
+          <span>Raw log dump</span>
+          <span class="hist-badge-a text-[10px]">42k</span>
+        </div>
+        <div class="hist-row-b flex items-center justify-between rounded border border-rule/80 bg-paper/75 px-2.5 py-1.5 text-ink-muted transition-colors duration-300">
+          <span>Old file read</span>
+          <span class="hist-badge-b text-[10px]">18k</span>
+        </div>
+        <div class="flex items-center justify-between rounded border border-rule/80 bg-paper/75 px-2.5 py-1.5 text-ink-muted">
+          <span>Current turn</span>
+          <span class="text-[10px]">saved</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: Projection sent to model -->
+    <div class="border-t border-rule pt-4 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-5">
+      <div class="mb-2.5 flex items-baseline justify-between font-mono text-[11px]">
+        <span class="font-medium text-ink whitespace-nowrap">Model projection</span>
+        <span class="prune-tok text-vermilion whitespace-nowrap" data-tok-label>68k tok</span>
+      </div>
+      <div class="flex flex-col font-mono text-[11px]">
+        <div class="flex items-center justify-between rounded border border-rule bg-paper px-2.5 py-1.5">
+          <span class="text-ink">System prompt</span>
+          <span class="text-[10px] text-moss">cached</span>
+        </div>
+        <div class="mt-1.5 flex items-center justify-between rounded border border-rule bg-paper px-2.5 py-1.5">
+          <span class="text-ink">Turn 1 · findings</span>
+          <span class="text-[10px] text-ink-muted">included</span>
+        </div>
+        <div class="prune-row mt-1.5">
+          <div class="flex items-center justify-between rounded border border-vermilion/40 bg-vermilion/8 px-2.5 py-1.5">
+            <span class="text-ink">Raw log dump</span>
+            <span class="text-[10px] text-vermilion">42k</span>
+          </div>
+        </div>
+        <div class="prune-row mt-1.5">
+          <div class="flex items-center justify-between rounded border border-vermilion/40 bg-vermilion/8 px-2.5 py-1.5">
+            <span class="text-ink">Old file read</span>
+            <span class="text-[10px] text-vermilion">18k</span>
+          </div>
+        </div>
+        <div class="prune-recall-row mt-1.5">
+          <div class="flex items-center justify-between rounded border border-moss/60 bg-moss/12 px-2.5 py-1.5">
+            <span class="text-ink">Old file read</span>
+            <span class="text-[10px] text-moss">unpruned</span>
+          </div>
+        </div>
+        <div class="mt-1.5 flex items-center justify-between rounded border border-rule bg-paper px-2.5 py-1.5">
+          <span class="text-ink">Current turn</span>
+          <span class="text-[10px] text-ink-muted">active</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phase selector -->
+  <figcaption class="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-rule pt-3 font-mono text-[11px] text-ink-muted">
+    <button type="button" data-phase-btn="0" class="phase-btn cursor-pointer transition-colors hover:text-ink">
+      1. Full projection
+    </button>
+    <button type="button" data-phase-btn="1" class="phase-btn cursor-pointer transition-colors hover:text-ink">
+      2. LLM calls Brood.prune
+    </button>
+    <button type="button" data-phase-btn="2" class="phase-btn cursor-pointer transition-colors hover:text-ink">
+      3. LLM calls Brood.unprune
+    </button>
+  </figcaption>
+</figure>
+
+<style>
+  .prune-row,
+  .prune-recall-row {
+    overflow: hidden;
+    max-height: 40px;
+    opacity: 1;
+    transition: max-height 400ms cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 280ms ease,
+                margin-top 400ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Phase 0: full projection */
+  [data-prune-diagram][data-phase="0"] .prune-recall-row {
+    max-height: 0;
+    opacity: 0;
+    margin-top: 0;
+  }
+
+  /* Phase 1: excluded from projection, untouched in history */
+  [data-prune-diagram][data-phase="1"] .prune-row,
+  [data-prune-diagram][data-phase="1"] .prune-recall-row {
+    max-height: 0;
+    opacity: 0;
+    margin-top: 0;
+  }
+
+  [data-prune-diagram][data-phase="1"] .hist-row-a,
+  [data-prune-diagram][data-phase="1"] .hist-row-b {
+    border-style: dashed;
+    color: var(--fg-ink);
+  }
+
+  /* Phase 2: agent restores an older item back into the projection */
+  [data-prune-diagram][data-phase="2"] .prune-row {
+    max-height: 0;
+    opacity: 0;
+    margin-top: 0;
+  }
+
+  [data-prune-diagram][data-phase="2"] .hist-row-a {
+    border-style: dashed;
+  }
+
+  [data-prune-diagram][data-phase="2"] .hist-row-b {
+    border-color: color-mix(in srgb, var(--accent-moss) 65%, transparent);
+    background-color: color-mix(in srgb, var(--accent-moss) 12%, var(--bg-paper));
+    color: var(--fg-ink);
+  }
+
+  .phase-btn[aria-current="step"] {
+    color: var(--fg-ink);
+    font-weight: 600;
+    text-decoration: underline;
+    text-decoration-color: var(--accent-vermilion);
+    text-underline-offset: 4px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .prune-row,
+    .prune-recall-row {
+      transition: none;
+    }
+  }
+</style>
+
+<script>
+  const diagram = document.querySelector<HTMLElement>("[data-prune-diagram]");
+  if (diagram) {
+    const tokLabel = diagram.querySelector<HTMLElement>("[data-tok-label]");
+    const badgeA = diagram.querySelector<HTMLElement>(".hist-badge-a");
+    const badgeB = diagram.querySelector<HTMLElement>(".hist-badge-b");
+    const btns = Array.from(diagram.querySelectorAll<HTMLButtonElement>("[data-phase-btn]"));
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const labels = ["68k tok", "8k · cached", "12k · unpruned"];
+    let phase = reduced ? 1 : 0;
+    let paused = false;
+
+    const render = (p: number) => {
+      phase = p;
+      diagram.dataset.phase = String(p);
+      if (tokLabel) {
+        tokLabel.textContent = labels[p];
+        tokLabel.className = p === 0 ? "prune-tok text-vermilion" : "prune-tok text-moss";
+      }
+      if (badgeA) badgeA.textContent = p === 0 ? "42k" : "excluded";
+      if (badgeB) badgeB.textContent = p === 2 ? "re-projected →" : p === 1 ? "excluded" : "18k";
+      btns.forEach((b, idx) => {
+        if (idx === p) b.setAttribute("aria-current", "step");
+        else b.removeAttribute("aria-current");
+      });
+    };
+
+    render(phase);
+
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        paused = true;
+        render(Number(btn.dataset.phaseBtn ?? 0));
+      });
+    });
+
+    if (!reduced) {
+      setInterval(() => {
+        if (!paused) render((phase + 1) % 3);
+      }, 3000);
+    }
+  }
+</script>

@@ -1,0 +1,53 @@
+name: brood-gateway
+
+services:
+  gateway:
+    build:
+      context: .
+    image: brood-gateway:local
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      BROOD_GATEWAY_LISTEN: 0.0.0.0:7777
+      BROOD_GATEWAY_TOKEN_FILE: /run/secrets/brood-gateway-token
+      BROOD_GATEWAY_INSECURE: "1"
+      BROOD_STATE_DIR: /var/lib/brood
+      BROOD_PROJECT_ROOT: /workspace
+      # Optional: set OLLAMA_HOST to the URL the *container* can reach, e.g.
+      # http://host.docker.internal:11434 for Ollama on the Docker host.
+      OLLAMA_HOST: ${OLLAMA_HOST:-}
+      # Keep HOME in the volume: imported provider logins and any CLI added by
+      # `brood daemon install` live under it and must outlive the image.
+      HOME: /var/lib/brood/home
+      XDG_DATA_HOME: /var/lib/brood/xdg
+      ERL_CRASH_DUMP: /var/lib/brood/erl_crash.dump
+      ELIXIR_ERL_OPTIONS: +fnu
+    ports:
+      - "127.0.0.1:7777:7777"
+    secrets:
+      - source: brood_gateway_token
+        target: brood-gateway-token
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    volumes:
+      - brood-state:/var/lib/brood
+      - type: bind
+        source: ${BROOD_PROJECT_PATH:-.}
+        target: /workspace
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+secrets:
+  brood_gateway_token:
+    file: ${BROOD_GATEWAY_TOKEN_FILE:?set BROOD_GATEWAY_TOKEN_FILE to an absolute host path}
+
+volumes:
+  brood-state:

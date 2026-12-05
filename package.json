@@ -1,0 +1,6 @@
+{
+  "name": "brood-agent",
+  "private": true,
+  "license": "MIT",
+  "workspaces": ["ui", "site"]
+}

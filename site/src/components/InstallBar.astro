@@ -1,0 +1,16 @@
+---
+import { BRAND } from "../config/brand";
+---
+
+<div class="flex items-center gap-3 rounded-md border border-rule bg-paper-2/70 px-3.5 py-2.5">
+  <code class="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-xs text-ink sm:text-[13px]">
+    <span class="select-none text-vermilion">$ </span>{BRAND.installCmd}
+  </code>
+  <button
+    type="button"
+    data-copy={BRAND.installCmd}
+    class="shrink-0 cursor-pointer rounded bg-ink px-3 py-1 font-mono text-[11px] font-medium text-paper transition-colors hover:bg-vermilion"
+  >
+    Copy
+  </button>
+</div>

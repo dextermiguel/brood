@@ -1,0 +1,749 @@
+defmodule Brood.Server.CompactionTest do
+  use ExUnit.Case, async: false
+
+  alias Brood.Server.{
+    AgentMetadata,
+    AgentRepl,
+    Agents,
+    Compaction,
+    Conversation,
+    ConversationStore,
+    Dispatch
+  }
+
+  setup do
+    previous_inference = Application.get_env(:brood_server, :default_inference)
+
+    on_exit(fn ->
+      if is_nil(previous_inference) do
+        Application.delete_env(:brood_server, :default_inference)
+      else
+        Application.put_env(:brood_server, :default_inference, previous_inference)
+      end
+
+      Application.delete_env(:brood_server, :compaction_inference)
+      AgentMetadata.update_defaults(%{compact_ratio: nil})
+    end)
+
+    :ok
+  end
+
+  defp assert_eventually(fun, attempts \\ 80) do
+    if fun.() do
+      true
+    else
+      if attempts <= 0 do
+        flunk("condition was not met in time")
+      else
+        Process.sleep(25)
+        assert_eventually(fun, attempts - 1)
+      end
+    end
+  end
+
+  describe "Compaction.context_overflow?/1" do
+    test "recognizes context-length errors across major providers" do
+      assert Compaction.context_overflow?(
+               "OpenAI returned HTTP 400 (This model's maximum context length is 128000 tokens. context_length_exceeded)"
+             )
+
+      assert Compaction.context_overflow?(
+               "Anthropic returned HTTP 400 (prompt is too long: 215000 tokens > 200000 maximum)"
+             )
+
+      assert Compaction.context_overflow?(
+               "Google AI Studio returned HTTP 400 (The input token count exceeds the maximum number of tokens allowed)"
+             )
+
+      assert Compaction.context_overflow?(
+               "Antigravity returned HTTP 400 (Request exceeds the model's context window)"
+             )
+
+      assert Compaction.context_overflow?("OpenRouter returned HTTP 413 (payload too large)")
+      assert Compaction.context_overflow?("Claude Code: input is too long for this model")
+    end
+
+    test "does not misclassify auth, rate limit, or unrelated 400 errors" do
+      refute Compaction.context_overflow?("Anthropic returned HTTP 401 (invalid x-api-key)")
+      refute Compaction.context_overflow?("OpenAI returned HTTP 429 (rate limit reached)")
+      refute Compaction.context_overflow?("OpenAI returned HTTP 400 (invalid tool_call_id)")
+      refute Compaction.context_overflow?(nil)
+    end
+  end
+
+  describe "Compaction.fit_for_budget/2 and progressive summarization" do
+    test "chunks oversized transcripts and folds them progressively into one summary" do
+      {:ok, repl} = AgentRepl.start_link(name: nil, agent_id: "chunk-test")
+      parent = self()
+
+      # Build a history way over a 2_500-token summarizer budget.
+      messages =
+        for i <- 1..12 do
+          %{
+            role: if(rem(i, 2) == 1, do: "user", else: "assistant"),
+            text: "turn #{i}: " <> String.duplicate("detail-#{i} ", 400)
+          }
+        end
+
+      settings = %{
+        provider: "openai",
+        model: "gpt-5.2",
+        effort: "medium",
+        service_tier: "default",
+        fast_mode: false
+      }
+
+      Application.put_env(:brood_server, :compaction_inference, fn batch, focus ->
+        send(parent, {:chunk_call, length(batch), focus, List.first(batch).text})
+        {:ok, "### Goal\nChunk summary (#{length(batch)} msgs)"}
+      end)
+
+      assert {:ok, final} =
+               Compaction.summarize(
+                 messages,
+                 settings,
+                 [budget: 2_500, focus: "keep auth decisions"],
+                 "chunk-test",
+                 repl
+               )
+
+      assert final =~ "Chunk summary"
+
+      calls = drain_chunk_calls([])
+      assert length(calls) >= 2
+      # Subsequent chunks receive the prior rolling summary at the head.
+      assert Enum.at(calls, 1) |> elem(3) =~ "Prior rolling summary:"
+      assert List.last(calls) |> elem(2) == "keep auth decisions"
+    end
+
+    test "halves budget and retries when the summarizer provider rejects for context overflow" do
+      {:ok, repl} = AgentRepl.start_link(name: nil, agent_id: "retry-test")
+      counter = :counters.new(1, [:atomics])
+
+      messages =
+        for i <- 1..10 do
+          %{role: "user", text: "section #{i}: " <> String.duplicate("alpha ", 350)}
+        end
+
+      settings = %{
+        provider: "openai",
+        model: "gpt-5.2",
+        effort: "medium",
+        service_tier: "default",
+        fast_mode: false
+      }
+
+      Application.put_env(:brood_server, :compaction_inference, fn batch, _focus ->
+        attempt = :counters.get(counter, 1) + 1
+        :counters.put(counter, 1, attempt)
+
+        if attempt == 1 do
+          {:error, "OpenAI returned HTTP 400 (context_length_exceeded)"}
+        else
+          {:ok, "### Goal\nRecovered on attempt #{attempt} with #{length(batch)} msgs"}
+        end
+      end)
+
+      assert {:ok, summary} =
+               Compaction.summarize(messages, settings, [budget: 6_000], "retry-test", repl)
+
+      assert summary =~ "Recovered on attempt"
+      assert :counters.get(counter, 1) >= 2
+    end
+  end
+
+  describe "manual and RPC compaction" do
+    test "manual conversation.compact compacts in-place, preserves REPL bindings, and persists durably" do
+      {:ok, agent} = Agents.create()
+      on_exit(fn -> Agents.delete(agent.id) end)
+      :ok = Agents.subscribe(self())
+
+      Application.put_env(:brood_server, :default_inference, fn _messages ->
+        {:ok, %{text: "implemented feature", input_tokens: 40_000}}
+      end)
+
+      assert {:ok, _} = Agents.submit(agent.id, "Build the widget")
+
+      assert_eventually(fn ->
+        {:ok, %{status: "idle"}} = Agents.snapshot(agent.id)
+        true
+      end)
+
+      # Seed a live REPL binding and verify it survives compaction.
+      conv_pid = :sys.get_state(Agents).agents[agent.id]
+      repl = Conversation.repl(conv_pid)
+      assert {:ok, _} = AgentRepl.eval(repl, "surviving_binding = %{ok: true}")
+
+      parent = self()
+
+      Application.put_env(:brood_server, :compaction_inference, fn messages, focus ->
+        send(parent, {:compact_seen, messages, focus})
+        {:ok, "### Goal\nBuild the widget\n\n### Next action\nAdd tests"}
+      end)
+
+      assert %{conversation: %{status: "compacting"}} =
+               Dispatch.handle(%{
+                 "id" => "cmp-1",
+                 "method" => "conversation.compact",
+                 "params" => %{"agent_id" => agent.id, "focus" => "widget tests"}
+               })
+
+      assert_receive {:compact_seen, _messages, "widget tests"}, 3_000
+
+      assert_receive {:conversation_event, %{event: "conversation.compacting", agent_id: id}},
+                     3_000
+
+      assert id == agent.id
+
+      assert_receive {:conversation_event, %{event: "conversation.replaced", agent_id: ^id}},
+                     3_000
+
+      assert {:ok, snapshot} = Agents.snapshot(agent.id)
+      assert snapshot.status == "idle"
+
+      [summary, marker] = snapshot.messages
+      assert summary.role == "user"
+      assert summary.kind == "summary"
+      assert summary.text =~ "## Compacted conversation summary"
+      assert summary.text =~ "Build the widget"
+      assert summary.text =~ "surviving_binding"
+
+      assert marker.role == "system"
+      assert marker.kind == "compaction"
+      assert marker.text =~ "✂ Context compacted"
+
+      # Durable replay matches the compacted transcript.
+      assert {:ok, replayed} = ConversationStore.load(agent.id)
+      assert length(replayed) == 2
+      assert Enum.at(replayed, 0).kind == "summary"
+      assert Enum.at(replayed, 1).kind == "compaction"
+
+      # Live REPL binding is still bound in the same agent.
+      assert {:ok, "%{ok: true}"} = AgentRepl.eval(repl, "surviving_binding")
+    end
+  end
+
+  describe "automatic compaction and oversized-agent recovery" do
+    test "an agent already over 100% of its context window compacts on submit instead of bricking" do
+      {:ok, agent} = Agents.create()
+      on_exit(fn -> Agents.delete(agent.id) end)
+      parent = self()
+
+      # Set a small context limit so we can easily exceed 100%, and restore on exit.
+      assert {:ok, _} = Agents.update_metadata(agent.id, %{context_limit: 10_000})
+      on_exit(fn -> AgentMetadata.put_context_limit(agent.provider, agent.model, nil) end)
+
+      Application.put_env(:brood_server, :default_inference, fn messages ->
+        send(parent, {:inference_run, messages})
+        {:ok, %{text: "first reply", input_tokens: 15_000}}
+      end)
+
+      assert {:ok, _} = Agents.submit(agent.id, "initial prompt")
+      assert_receive {:inference_run, _}, 3_000
+
+      assert_eventually(fn ->
+        {:ok, %{status: "idle"}} = Agents.snapshot(agent.id)
+        true
+      end)
+
+      # Verify agent is now at 150% (15_000 / 10_000) — previously this permanently bricked submit!
+      assert {:ok, %{input_tokens: 15_000, context_limit: 10_000}} = Agents.snapshot(agent.id)
+
+      Application.put_env(:brood_server, :compaction_inference, fn _messages, _focus ->
+        send(parent, :compacted_oversized)
+        {:ok, "### Goal\nCarry on cleanly\n\n### Next action\nAnswer follow-up"}
+      end)
+
+      Application.put_env(:brood_server, :default_inference, fn messages ->
+        send(parent, {:post_compact_run, messages})
+        {:ok, %{text: "unbricked reply", input_tokens: 1_200}}
+      end)
+
+      assert {:ok, _} = Agents.submit(agent.id, "continue please")
+      assert_receive :compacted_oversized, 3_000
+      assert_receive {:post_compact_run, post_messages}, 3_000
+
+      assert Enum.any?(post_messages, &(&1[:kind] == "summary" and &1.text =~ "Carry on cleanly"))
+      assert List.last(post_messages).text == "continue please"
+
+      assert_eventually(fn ->
+        {:ok, snap} = Agents.snapshot(agent.id)
+        snap.status == "idle" and List.last(snap.messages).text == "unbricked reply"
+      end)
+    end
+
+    test "reactive context-overflow recovery compacts and retries once automatically" do
+      agent_id = "overflow-recover-#{System.unique_integer([:positive])}"
+      :ok = AgentMetadata.create(agent_id)
+      on_exit(fn -> File.rm_rf(Path.dirname(ConversationStore.path(agent_id))) end)
+
+      parent = self()
+      calls = :counters.new(1, [:atomics])
+
+      inference = fn messages ->
+        n = :counters.get(calls, 1) + 1
+        :counters.put(calls, 1, n)
+        send(parent, {:infer_attempt, n, messages})
+
+        cond do
+          n == 1 ->
+            {:ok, %{text: "first turn done", input_tokens: 100}}
+
+          n == 2 ->
+            # Unexpected overflow even though our estimate looked small.
+            {:error,
+             "Anthropic returned HTTP 400 (prompt is too long: 205000 tokens > 200000 maximum)"}
+
+          true ->
+            {:ok, %{text: "recovered after overflow", input_tokens: 800}}
+        end
+      end
+
+      Application.put_env(:brood_server, :compaction_inference, fn _messages, _focus ->
+        send(parent, :overflow_compacted)
+        {:ok, "### Goal\nSurvive overflow\n\n### Next action\nFinish answer"}
+      end)
+
+      {:ok, pid} =
+        Conversation.start_link(
+          name: nil,
+          agent_id: agent_id,
+          inference: inference,
+          store: false
+        )
+
+      assert {:ok, _} = Conversation.submit("turn 1", pid)
+      assert_receive {:infer_attempt, 1, _}, 3_000
+      assert_eventually(fn -> Conversation.snapshot(pid).status == "idle" end)
+
+      assert {:ok, _} = Conversation.submit("turn 2 triggers overflow", pid)
+      assert_receive {:infer_attempt, 2, _}, 3_000
+      assert_receive :overflow_compacted, 3_000
+      assert_receive {:infer_attempt, 3, retried_messages}, 3_000
+
+      assert Enum.any?(
+               retried_messages,
+               &(&1[:kind] == "summary" and &1.text =~ "Survive overflow")
+             )
+
+      assert List.last(retried_messages).text == "turn 2 triggers overflow"
+
+      assert_eventually(fn ->
+        snap = Conversation.snapshot(pid)
+        snap.status == "idle" and List.last(snap.messages).text == "recovered after overflow"
+      end)
+    end
+
+    test "messages queued during compaction survive journal rewrite and run right after" do
+      {:ok, agent} = Agents.create()
+      on_exit(fn -> Agents.delete(agent.id) end)
+      parent = self()
+
+      Application.put_env(:brood_server, :default_inference, fn messages ->
+        send(parent, {:ran, List.last(messages).text})
+        {:ok, %{text: "ack", input_tokens: 500}}
+      end)
+
+      assert {:ok, _} = Agents.submit(agent.id, "hello")
+      assert_receive {:ran, "hello"}, 3_000
+
+      assert_eventually(fn ->
+        {:ok, %{status: "idle"}} = Agents.snapshot(agent.id)
+        true
+      end)
+
+      # Hold compaction open while we queue a user message behind it.
+      gate = make_ref()
+
+      Application.put_env(:brood_server, :compaction_inference, fn _messages, _focus ->
+        send(parent, {:compacting_now, self(), gate})
+
+        receive do
+          {:release, ^gate} -> {:ok, "### Goal\nGreeted\n\n### Next action\nHandle follow-up"}
+        end
+      end)
+
+      assert {:ok, %{status: "compacting"}} = Agents.compact(agent.id)
+      assert_receive {:compacting_now, worker, ^gate}, 3_000
+
+      # User submits while compaction is in flight.
+      assert {:ok, %{status: "compacting", queue_count: 1}} =
+               Agents.submit(agent.id, "queued during compact")
+
+      send(worker, {:release, gate})
+
+      # Compaction finishes, re-journals the queued item, and immediately runs it.
+      assert_receive {:ran, "queued during compact"}, 3_000
+
+      assert_eventually(fn ->
+        {:ok, snap} = Agents.snapshot(agent.id)
+        snap.status == "idle" and snap.queue_count == 0
+      end)
+    end
+
+    test "Brood.compact defers during a live tool turn and compacts in-place at settle" do
+      {:ok, agent} = Agents.create()
+      on_exit(fn -> Agents.delete(agent.id) end)
+      parent = self()
+
+      Application.put_env(:brood_server, :compaction_inference, fn _messages, focus ->
+        send(parent, {:deferred_compact, focus})
+        {:ok, "### Goal\nDeferred compact\n\n### Next action\nDone"}
+      end)
+
+      Application.put_env(:brood_server, :default_inference, fn _messages ->
+        Process.put(:brood_agent_id, agent.id)
+        assert {:ok, %{accepted: true, deferred: true}} = Brood.compact("keep db notes")
+        {:ok, %{text: "wrapping up before compact", input_tokens: 1_000}}
+      end)
+
+      assert {:ok, _} = Agents.submit(agent.id, "run tool and compact")
+      assert_receive {:deferred_compact, "keep db notes"}, 3_000
+
+      assert_eventually(fn ->
+        {:ok, snap} = Agents.snapshot(agent.id)
+        snap.status == "idle" and Enum.any?(snap.messages, &(&1[:kind] == "summary"))
+      end)
+    end
+
+    test "mid-turn tool round crossing compact_ratio halts, compacts in-place, and resumes seamlessly" do
+      agent_id = "mid-turn-compact-#{System.unique_integer([:positive])}"
+      :ok = AgentMetadata.create(agent_id)
+      meta = AgentMetadata.load(agent_id)
+      :ok = AgentMetadata.update(agent_id, %{context_limit: 10_000})
+
+      on_exit(fn ->
+        AgentMetadata.put_context_limit(meta.provider, meta.model, nil)
+        File.rm_rf(Path.dirname(ConversationStore.path(agent_id)))
+      end)
+
+      parent = self()
+      calls = :counters.new(1, [:atomics])
+
+      inference = fn messages, _on_delta, on_tool, halt? ->
+        n = :counters.get(calls, 1) + 1
+        :counters.put(calls, 1, n)
+        send(parent, {:mid_turn_call, n, messages})
+
+        if n == 1 do
+          big_output = String.duplicate("x", 20_000)
+
+          on_tool.(%{
+            event: "tool.started",
+            tool: "elixir_repl",
+            call_id: "c1",
+            code: "big_read()"
+          })
+
+          on_tool.(%{
+            event: "tool.completed",
+            tool: "elixir_repl",
+            call_id: "c1",
+            code: "big_read()",
+            status: "success",
+            output: big_output
+          })
+
+          assert halt?.() == true
+          # Halted mid-turn with no final assistant reply yet.
+          {:ok, %{text: "", input_tokens: 9_500}}
+        else
+          {:ok, %{text: "finished after mid-turn compaction", input_tokens: 900}}
+        end
+      end
+
+      Application.put_env(:brood_server, :compaction_inference, fn _messages, _focus ->
+        send(parent, :mid_turn_compacted)
+        {:ok, "### Goal\nFinish big read\n\n### Next action\nReport findings"}
+      end)
+
+      {:ok, pid} =
+        Conversation.start_link(
+          name: nil,
+          agent_id: agent_id,
+          inference: inference,
+          store: false
+        )
+
+      assert {:ok, _} = Conversation.submit("inspect large log", pid)
+      assert_receive {:mid_turn_call, 1, _}, 3_000
+      assert_receive :mid_turn_compacted, 3_000
+      assert_receive {:mid_turn_call, 2, resumed_messages}, 3_000
+
+      assert Enum.any?(resumed_messages, fn msg ->
+               msg[:kind] == "summary" and msg.text =~ "Continue executing the in-progress work"
+             end)
+
+      assert_eventually(fn ->
+        snap = Conversation.snapshot(pid)
+
+        snap.status == "idle" and
+          List.last(snap.messages).text == "finished after mid-turn compaction"
+      end)
+    end
+  end
+
+  describe "cache-preserving forked compaction" do
+    setup do
+      prev_anth = System.get_env("ANTHROPIC_API_KEY")
+      prev_openai = System.get_env("OPENAI_API_KEY")
+      System.put_env("ANTHROPIC_API_KEY", "test-anth-key")
+      System.put_env("OPENAI_API_KEY", "test-openai-key")
+
+      on_exit(fn ->
+        case prev_anth do
+          nil -> System.delete_env("ANTHROPIC_API_KEY")
+          val -> System.put_env("ANTHROPIC_API_KEY", val)
+        end
+
+        case prev_openai do
+          nil -> System.delete_env("OPENAI_API_KEY")
+          val -> System.put_env("OPENAI_API_KEY", val)
+        end
+      end)
+
+      :ok
+    end
+
+    test "single-pass compaction forks live system prompt, tools, cache pin, and wire prefix" do
+      parent = self()
+      {:ok, repl} = AgentRepl.start_link([])
+
+      on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+
+      prompt_opts = [
+        role: "agent",
+        agent_name: "cache-agent",
+        channel: nil,
+        soul: "# Lesson\nKeep prefixes stable.",
+        skills: [],
+        mcp: []
+      ]
+
+      expected_system =
+        Brood.Server.Prompt.compose(
+          prompt_opts ++
+            [agent_id: "fork-agent-1", provider: "anthropic", model: "claude-sonnet-5"]
+        )
+
+      anth_fork_input = [
+        %{"role" => "user", "content" => [%{"type" => "text", "text" => "earlier question"}]},
+        %{"role" => "assistant", "content" => [%{"type" => "text", "text" => "earlier answer"}]}
+      ]
+
+      anth_transport = fn request ->
+        send(parent, {:anth_fork_req, request})
+
+        sse = anthropic_sse("### Goal\nPreserved")
+
+        request[:into].({:data, sse}, {nil, nil})
+        {:ok, %{status: 200}}
+      end
+
+      assert {:ok, "### Goal\nPreserved"} =
+               Compaction.summarize(
+                 [
+                   %{role: "user", text: "earlier question"},
+                   %{role: "assistant", text: "earlier answer"}
+                 ],
+                 %{
+                   provider: "anthropic",
+                   model: "claude-sonnet-5",
+                   effort: "medium",
+                   service_tier: nil,
+                   fast_mode: false
+                 },
+                 [
+                   context_limit: 200_000,
+                   fork_input: anth_fork_input,
+                   prompt_opts: prompt_opts,
+                   request: anth_transport
+                 ],
+                 "fork-agent-1",
+                 repl
+               )
+
+      assert_receive {:anth_fork_req, anth_req}
+
+      assert anth_req[:json][:system] == [
+               %{type: "text", text: expected_system, cache_control: %{type: "ephemeral"}}
+             ]
+
+      assert length(anth_req[:json][:tools]) == 1
+      assert anth_req[:json][:tool_choice] == %{type: "none"}
+      assert Enum.take(anth_req[:json][:messages], 2) == anth_fork_input
+
+      # Same cache-prefix preservation on OpenAI Responses (keeps brood-<id>, not -compact).
+      openai_fork_input = [
+        %{type: "message", role: "user", content: [%{type: "input_text", text: "hi"}]},
+        %{type: "message", role: "assistant", content: [%{type: "output_text", text: "hello"}]}
+      ]
+
+      openai_transport = fn request ->
+        send(parent, {:openai_fork_req, request})
+
+        sse = openai_sse("### Goal\nOpenAI preserved")
+
+        request[:into].({:data, sse}, {nil, nil})
+        {:ok, %{status: 200}}
+      end
+
+      assert {:ok, "### Goal\nOpenAI preserved"} =
+               Compaction.summarize(
+                 [%{role: "user", text: "hi"}, %{role: "assistant", text: "hello"}],
+                 %{
+                   provider: "openai",
+                   model: "gpt-5.4",
+                   effort: "medium",
+                   service_tier: nil,
+                   fast_mode: false
+                 },
+                 [
+                   context_limit: 200_000,
+                   fork_input: openai_fork_input,
+                   prompt_opts: prompt_opts,
+                   request: openai_transport
+                 ],
+                 "fork-agent-2",
+                 repl
+               )
+
+      assert_receive {:openai_fork_req, oai_req}
+      assert oai_req[:json][:prompt_cache_key] == "brood-fork-agent-2"
+      assert length(oai_req[:json][:tools]) == 1
+      assert oai_req[:json][:tool_choice] == "none"
+      assert Enum.take(oai_req[:json][:input], 2) == openai_fork_input
+    end
+
+    test "falls back to standalone tool-free compaction if a provider rejects tool_choice none" do
+      parent = self()
+      {:ok, repl} = AgentRepl.start_link([])
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+
+      transport = fn request ->
+        n = Agent.get_and_update(calls, &{&1 + 1, &1 + 1})
+        send(parent, {:fallback_req, n, request})
+
+        if n == 1 do
+          {:ok,
+           %{status: 400, body: %{"error" => %{"message" => "tool_choice none unsupported"}}}}
+        else
+          sse = openai_sse("### Goal\nFallback worked")
+
+          request[:into].({:data, sse}, {nil, nil})
+          {:ok, %{status: 200}}
+        end
+      end
+
+      assert {:ok, "### Goal\nFallback worked"} =
+               Compaction.summarize(
+                 [%{role: "user", text: "hi"}, %{role: "assistant", text: "hello"}],
+                 %{
+                   provider: "openai",
+                   model: "gpt-5.4",
+                   effort: "medium",
+                   service_tier: nil,
+                   fast_mode: false
+                 },
+                 [context_limit: 200_000, request: transport],
+                 "fallback-agent",
+                 repl
+               )
+
+      assert_receive {:fallback_req, 1, first}
+      assert first[:json][:tool_choice] == "none"
+      assert first[:json][:prompt_cache_key] == "brood-fallback-agent"
+
+      assert_receive {:fallback_req, 2, second}
+      assert second[:json][:tools] == []
+      refute Map.has_key?(second[:json], :tool_choice)
+      assert second[:json][:prompt_cache_key] == "brood-fallback-agent-compact"
+      assert second[:json][:instructions] == Compaction.summarizer_instructions()
+    end
+
+    test "allow_fork?: false goes straight to standalone tool-free path (overflow recovery)" do
+      parent = self()
+      {:ok, repl} = AgentRepl.start_link([])
+      on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+
+      transport = fn request ->
+        send(parent, {:no_fork_req, request})
+
+        sse = openai_sse("### Goal\nRecovered")
+
+        request[:into].({:data, sse}, {nil, nil})
+        {:ok, %{status: 200}}
+      end
+
+      assert {:ok, "### Goal\nRecovered"} =
+               Compaction.summarize(
+                 [%{role: "user", text: "hi"}, %{role: "assistant", text: "hello"}],
+                 %{
+                   provider: "openai",
+                   model: "gpt-5.4",
+                   effort: "medium",
+                   service_tier: nil,
+                   fast_mode: false
+                 },
+                 [context_limit: 200_000, allow_fork?: false, request: transport],
+                 "overflow-agent",
+                 repl
+               )
+
+      assert_receive {:no_fork_req, req}
+      assert req[:json][:tools] == []
+      refute Map.has_key?(req[:json], :tool_choice)
+      assert req[:json][:prompt_cache_key] == "brood-overflow-agent-compact"
+    end
+  end
+
+  defp anthropic_sse(text) do
+    start =
+      Jason.encode!(%{
+        type: "content_block_start",
+        index: 0,
+        content_block: %{type: "text", text: ""}
+      })
+
+    delta =
+      Jason.encode!(%{
+        type: "content_block_delta",
+        index: 0,
+        delta: %{type: "text_delta", text: text}
+      })
+
+    done =
+      Jason.encode!(%{
+        type: "message_delta",
+        usage: %{input_tokens: 50},
+        delta: %{stop_reason: "end_turn"}
+      })
+
+    "event: content_block_start\ndata: #{start}\n\nevent: content_block_delta\ndata: #{delta}\n\nevent: message_delta\ndata: #{done}\n\n"
+  end
+
+  defp openai_sse(text) do
+    delta = Jason.encode!(%{type: "response.output_text.delta", delta: text})
+
+    completed =
+      Jason.encode!(%{
+        type: "response.completed",
+        response: %{
+          model: "gpt-5.4",
+          usage: %{input_tokens: 40, output_tokens: 10},
+          output: [%{type: "message", content: [%{type: "output_text", text: text}]}]
+        }
+      })
+
+    "data: #{delta}\n\ndata: #{completed}\n\n"
+  end
+
+  defp drain_chunk_calls(acc) do
+    receive do
+      {:chunk_call, _, _, _} = call -> drain_chunk_calls([call | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+end

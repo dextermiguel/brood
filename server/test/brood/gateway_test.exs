@@ -1,0 +1,175 @@
+defmodule Brood.Server.GatewayTest do
+  use ExUnit.Case, async: false
+
+  alias Brood.Server.Gateway.{Router, Runtime, Session}
+
+  setup do
+    unless Process.whereis(Runtime) do
+      start_supervised!({Runtime, endpoint: "ws://127.0.0.1:3031/socket"})
+    end
+
+    :ok
+  end
+
+  test "local WebSocket session emits ready and dispatches requests" do
+    assert {:ok, state} = Session.init(authentication: :local)
+    assert_receive :send_ready
+    assert {:push, {:text, ready_json}, state} = Session.handle_info(:send_ready, state)
+
+    assert %{"type" => "event", "event" => "ready", "protocol_version" => 2} =
+             Jason.decode!(ready_json)
+
+    request = Jason.encode!(%{type: "request", id: "version", method: "server.version"})
+    assert {:ok, state} = Session.handle_in({request, opcode: :text}, state)
+    assert_receive {:response, "version", result}
+
+    assert {:push, {:text, response_json}, _state} =
+             Session.handle_info({:response, "version", result}, state)
+
+    assert %{
+             "type" => "response",
+             "id" => "version",
+             "result" => %{"version" => version}
+           } = Jason.decode!(response_json)
+
+    assert is_binary(version)
+  end
+
+  test "remote session requires the configured token before ready" do
+    token = String.duplicate("a", 32)
+    digest = :crypto.hash(:sha256, token)
+    assert {:ok, state} = Session.init(authentication: :remote, token_digest: digest)
+    assert_receive :send_authentication_required
+
+    assert {:push, {:text, challenge_json}, state} =
+             Session.handle_info(:send_authentication_required, state)
+
+    assert %{"type" => "event", "event" => "authentication.required", "method" => "token"} =
+             Jason.decode!(challenge_json)
+
+    refute_receive :send_ready
+
+    bad = Jason.encode!(%{type: "authenticate", token: "wrong"})
+
+    assert {:stop, :normal, {1008, "authentication failed"}, ^state} =
+             Session.handle_in({bad, opcode: :text}, state)
+
+    good = Jason.encode!(%{type: "authenticate", token: token})
+    assert {:ok, authenticated} = Session.handle_in({good, opcode: :text}, state)
+    assert authenticated.authenticated?
+    assert_receive :send_ready
+  end
+
+  test "scope filters roster events inside the WebSocket session" do
+    assert {:ok, state} = Session.init(authentication: :local)
+
+    scope =
+      Jason.encode!(%{
+        type: "request",
+        id: "scope",
+        method: "session.scope",
+        params: %{root: "/work/one"}
+      })
+
+    assert {:reply, :ok, {:text, _response}, scoped} =
+             Session.handle_in({scope, opcode: :text}, state)
+
+    event = %{
+      event: "agents.updated",
+      agents: [
+        %{id: "one", project_root: "/work/one"},
+        %{id: "two", project_root: "/work/two"}
+      ]
+    }
+
+    assert {:push, {:text, json}, _state} =
+             Session.handle_info({:conversation_event, event}, scoped)
+
+    assert %{"agents" => [%{"id" => "one"}]} = Jason.decode!(json)
+  end
+
+  @tag :tmp_dir
+  test "Elixir gateway client authenticates and calls the real WebSocket handler", %{tmp_dir: tmp} do
+    token = String.duplicate("b", 32)
+    token_file = Path.join(tmp, "token")
+    File.write!(token_file, token)
+
+    bandit =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Bandit,
+           plug: {Router, authentication: :remote, token_digest: :crypto.hash(:sha256, token)},
+           ip: :loopback,
+           port: 0,
+           startup_log: false},
+          id: :gateway_test_bandit
+        )
+      )
+
+    assert {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    endpoint = "ws://127.0.0.1:#{port}/socket"
+
+    assert {:ok, %{"version" => version}} =
+             Brood.Server.GatewayClient.call(endpoint, token_file, "server.version")
+
+    assert is_binary(version)
+  end
+
+  test "router serves the packaged SPA fallback" do
+    conn =
+      Plug.Test.conn(:get, "/agents/example")
+      |> Router.call(Router.init(authentication: :local))
+
+    assert conn.status == 200
+
+    assert Plug.Conn.get_resp_header(conn, "content-type")
+           |> Enum.any?(&String.starts_with?(&1, "text/html"))
+
+    assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+  end
+
+  test "router rejects a cross-origin WebSocket upgrade" do
+    conn =
+      Plug.Test.conn(:get, "/socket")
+      |> Plug.Conn.put_req_header("origin", "https://attacker.example")
+      |> Router.call(Router.init(authentication: :local))
+
+    assert conn.status == 403
+  end
+
+  test "missing bun disables Vite without crashing the daemon" do
+    previous_path = System.get_env("PATH")
+    System.put_env("PATH", "")
+
+    on_exit(fn ->
+      if previous_path, do: System.put_env("PATH", previous_path), else: System.delete_env("PATH")
+    end)
+
+    assert :ignore = Brood.Server.Gateway.Vite.start_link([])
+  end
+
+  @tag :tmp_dir
+  test "Runtime writes runtime.json on start and removes it on terminate", %{tmp_dir: tmp} do
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      System.put_env("BROOD_STATE_DIR", Application.fetch_env!(:brood_server, :test_state_dir))
+    end)
+
+    runtime_file = Path.join(tmp, "runtime.json")
+    refute File.exists?(runtime_file)
+
+    _pid =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Runtime, name: :lifecycle_runtime, endpoint: "ws://127.0.0.1:3999/socket"},
+          id: :lifecycle_runtime
+        )
+      )
+
+    assert File.exists?(runtime_file)
+
+    stop_supervised(:lifecycle_runtime)
+    refute File.exists?(runtime_file)
+  end
+end
