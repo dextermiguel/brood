@@ -1,4 +1,4 @@
-module github.com/dextermiguel/brood-agent/client
+module github.com/dextermiguel/brood/client
 
 go 1.27.4
 

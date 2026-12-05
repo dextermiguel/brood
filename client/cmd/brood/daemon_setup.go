@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultDaemonImage        = "ghcr.io/dextermiguel/brood-agent:latest"
+	defaultDaemonImage        = "ghcr.io/dextermiguel/brood:latest"
 	daemonContainerName       = "brood-gateway"
 	daemonStateVolume         = "brood-state"
 	defaultDaemonSetupAddress = "127.0.0.1:7777"
@@ -65,7 +65,7 @@ Host and port (--address):
 
 Image (--image):
   The container image to run. Defaults to
-  ghcr.io/dextermiguel/brood-agent:latest; pin a versioned tag or digest
+  ghcr.io/dextermiguel/brood:latest; pin a versioned tag or digest
   for production.
 
 State and updates:
