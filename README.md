@@ -51,7 +51,7 @@ Named, durable agent lanes supervised by one Elixir/OTP daemon. Lanes pass real 
 
 ### ✂️ Self-pruning context
 
-Every tool result carries its token cost. Agents read their own footprint and call `Brood.prune/1` to drop noisy, failed, or superseded outputs from future provider input — the durable JSONL transcript is never rewritten. When headroom runs out, `Brood.handoff/1` passes the lane to a fresh successor.
+Every tool result carries its token cost. Agents read their own footprint and call `Brood.prune/1` to drop noisy, failed, or superseded outputs from future provider input — the durable JSONL transcript is never rewritten (so `Brood.unprune/1` can pull them back anytime). When headroom runs low, `Brood.compact/1` compacts the conversation in place while keeping REPL bindings and todos intact.
 
 </td>
 </tr>
@@ -176,7 +176,7 @@ Every lane is a supervised process with its own transcript, `SOUL.md` memory, to
 | **Agent lanes** | Durable named agents with per-lane memory and automatic parent reporting | `Brood.spawn/3`, `Brood.agents/1` |
 | **Messaging** | Asynchronous lane-to-lane messages with hop limits to prevent loops | `Brood.send/3` |
 | **Worktrees** | Isolated `brood/<id>` branches for workers whose edits would collide | `worktree: true` |
-| **Context hygiene** | Per-call token accounting, pruning, and successor handoff | `Brood.prune/1`, `Brood.handoff/1` |
+| **Context hygiene** | Per-call token accounting, reversible pruning, and in-place compaction | `Brood.prune/1`, `Brood.unprune/1`, `Brood.compact/1` |
 | **Monitors** | Persisted timers and shell-condition watches that cost nothing until they fire | `Scheduler.watch/3`, `Scheduler.every/4` |
 | **Extensions** | Drop `.ex` modules into `~/.brood/extensions/` or `.agents/extensions/`, reload live under a fault-isolated supervisor | `Brood.extensions_reload/0` |
 | **Surfaces** | Keyboard-first Go TUI, browser/desktop UI, Telegram | `brood`, `brood web` |
