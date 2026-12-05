@@ -61,6 +61,8 @@ func providerLabel(id string) string {
 		return "Claude Code"
 	case "muse_code":
 		return "Muse Code"
+	case "antigravity":
+		return "Antigravity"
 	case "openai":
 		return "OpenAI API"
 	case "anthropic":

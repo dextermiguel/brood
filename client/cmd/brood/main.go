@@ -53,6 +53,9 @@ func main() {
 	if parsed.kind == commandMesh && parsed.mesh.action == "init" {
 		os.Exit(runMeshInit(parsed.mesh))
 	}
+	if parsed.kind == commandSetup {
+		os.Exit(runSetupCommand(os.Stderr))
+	}
 	if parsed.kind == commandDaemon {
 		switch parsed.daemonAction {
 		case "setup":
@@ -67,6 +70,19 @@ func main() {
 			os.Exit(runDaemonInstall(parsed.install))
 		}
 		os.Exit(runDaemonCommand(parsed.daemonAction))
+	}
+
+	// On interactive first launch (before onboarding.json exists), let the user
+	// choose Native vs. Docker before starting a local daemon.
+	onboardingBannerShown := false
+	var firstRunPrompts *promptReader
+	if parsed.kind == commandTerminal && shouldRunFirstLaunchRuntimeStep(parsed.local) {
+		firstRunPrompts = newPromptReader(os.Stdin)
+		fmt.Fprint(os.Stderr, renderOnboardingBanner())
+		onboardingBannerShown = true
+		if code := runRuntimeStep(os.Stderr, firstRunPrompts, true); code != 0 {
+			os.Exit(code)
+		}
 	}
 
 	backend, err := startBackend()
@@ -96,7 +112,7 @@ func main() {
 	// The terminal never opens without a usable provider: an agent with no
 	// provider cannot do anything, and a chat prompt that silently fails is
 	// worse than instructions.
-	if code := gate(backend, os.Stderr); code != 0 {
+	if code := gateWithOptions(backend, os.Stderr, onboardingBannerShown, firstRunPrompts); code != 0 {
 		backend.Close()
 		os.Exit(code)
 	}

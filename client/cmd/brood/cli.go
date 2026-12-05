@@ -15,6 +15,7 @@ Usage:
   brood --agent <id>          Open the terminal directly on a specific agent session
   brood --local               Ignore any remote daemon for this run and use the
                               local one; the way back when a remote is broken
+  brood setup                 Run the interactive onboarding and setup workflow
   brood login [provider]      Store a credential for a provider (prompts)
   brood login <provider> --api-key -
                                  Read the key (or Ollama host) from stdin
@@ -135,6 +136,7 @@ type commandKind int
 const (
 	commandTerminal commandKind = iota
 	commandHelp
+	commandSetup
 	commandLogin
 	commandLogout
 	commandAuthStatus
@@ -231,6 +233,12 @@ func parseArgs(args []string) (command, error) {
 
 	case "--version", "version":
 		return command{kind: commandVersion}, nil
+
+	case "setup":
+		if len(args) != 1 {
+			return command{}, fmt.Errorf("setup takes no arguments")
+		}
+		return command{kind: commandSetup}, nil
 
 	case "login":
 		parsed := command{kind: commandLogin}
@@ -393,6 +401,8 @@ func parseDaemonArgs(args []string) (command, error) {
 // runCommand executes everything that is not the interactive terminal.
 func runCommand(b *backend, parsed command) int {
 	switch parsed.kind {
+	case commandSetup:
+		return runSetup(b, os.Stderr)
 	case commandLogin:
 		return runLogin(b, parsed.login)
 	case commandLogout:

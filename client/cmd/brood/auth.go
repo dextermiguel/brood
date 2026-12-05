@@ -104,20 +104,25 @@ func sourceLabel(status providerStatus) string {
 	case "grok_build":
 		return "Grok Build login"
 	case "claude_code_subscription":
-		return "Claude Code login"
+		return "via claude CLI (claude -p)"
 	case "claude_code_credentials":
-		return "Claude Code credentials"
+		return "Claude Code credentials (claude -p)"
 	// Naming the billing model is the point: this is the case where Claude Code
 	// is installed but signed out, so runs quietly bill the user's API key.
 	case "claude_code_api_key":
 		return "ANTHROPIC_API_KEY (metered)"
 	case "muse_code_subscription":
-		return "Muse Code login"
+		return "via muse CLI (muse exec)"
 	// Naming the billing model is the point, as with Claude Code: this is
 	// the case where Muse Code is installed but signed out, so runs
 	// quietly bill the user's API key.
 	case "muse_code_api_key":
 		return "META_API_KEY (metered)"
+	case "ambient":
+		if status.Provider == "antigravity" {
+			return "via agy CLI"
+		}
+		return "detected on this machine"
 	case "":
 		return "not configured"
 	default:
@@ -393,6 +398,10 @@ func renderAuthStatus(report *authReport) string {
 // else it fails with instructions, because a headless caller cannot answer a
 // prompt.
 func gate(b *backend, out io.Writer) int {
+	return gateWithOptions(b, out, false, nil)
+}
+
+func gateWithOptions(b *backend, out io.Writer, bannerAlreadyShown bool, prompts *promptReader) int {
 	// An unreported handshake must not brick the client: fail open and let the
 	// existing in-terminal availability hint do its job.
 	if b.auth == nil {
@@ -405,9 +414,17 @@ func gate(b *backend, out io.Writer) int {
 	firstRun := !b.onboarded
 	b.firstRun = firstRun
 	if firstRun {
-		fmt.Fprint(out, welcomeGuideFor(b.auth, b.remote))
+		if bannerAlreadyShown {
+			fmt.Fprint(out, welcomeBodyFor(b.auth, b.remote))
+		} else {
+			fmt.Fprint(out, welcomeGuideFor(b.auth, b.remote))
+		}
 	} else {
 		fmt.Fprint(out, setupGuideFor(b.auth, b.remote))
+	}
+
+	if prompts == nil {
+		prompts = newPromptReader(os.Stdin)
 	}
 
 	if !b.auth.Configured {
@@ -415,10 +432,10 @@ func gate(b *backend, out io.Writer) int {
 			return 1
 		}
 		fmt.Fprint(out, "\nSet up a provider now? [Y/n] ")
-		if !confirmed() {
+		if !prompts.confirmDefaultYes() {
 			return 1
 		}
-		if code := runLogin(b, loginRequest{}); code != 0 {
+		if code := runProviderLogin(b); code != 0 {
 			return code
 		}
 		// The store changed underneath the handshake, so re-read it before deciding.
@@ -434,7 +451,7 @@ func gate(b *backend, out io.Writer) int {
 	}
 
 	if firstRun && interactiveTerminal() && b.auth.Configured {
-		offerTypeSafe(b, out)
+		offerTypeSafeWithPrompts(b, out, prompts)
 	}
 
 	if firstRun {
@@ -442,6 +459,9 @@ func gate(b *backend, out io.Writer) int {
 			fmt.Fprintln(out, "could not record onboarding:", err)
 			// Still open: the user is configured, and a durable write failure
 			// must not strand them outside the terminal they just set up.
+		}
+		if interactiveTerminal() {
+			fmt.Fprint(out, renderOnboardingSummary(true))
 		}
 	}
 	return 0
@@ -455,26 +475,23 @@ func welcomeGuide(report *authReport) string {
 }
 
 func welcomeGuideFor(report *authReport, remote bool) string {
-	var out strings.Builder
-	out.WriteString("Welcome to Brood Agent.\n\n")
+	return renderOnboardingBanner() + welcomeBodyFor(report, remote)
+}
 
+func welcomeBodyFor(report *authReport, remote bool) string {
+	var out strings.Builder
 	if report != nil && report.Store == "invalid" {
 		out.WriteString(setupGuideFor(report, remote))
 		return out.String()
 	}
 
 	if report != nil && report.Configured {
-		where := "on this machine"
-		if remote {
-			where = "on the remote daemon this terminal uses"
-		}
-		out.WriteString("A provider is already configured " + where + ":\n\n")
-		out.WriteString(renderAuthStatus(report))
-		out.WriteString("\nYou are ready to open the terminal.\n")
+		out.WriteString(renderConfiguredProviders(report, remote))
 		return out.String()
 	}
 
-	// No usable provider yet: the rest of the guide is the ordinary setup path.
+	// No usable provider yet: lead with Step 2 and the ordinary setup path.
+	out.WriteString(setupStepStyle.Render("2 / 3") + "  " + setupTitleStyle.Render("Model providers") + "\n\n")
 	out.WriteString(setupGuideFor(report, remote))
 	return out.String()
 }
@@ -507,16 +524,28 @@ var runTypeSafeLogin = func(b *backend) int {
 }
 
 func offerTypeSafe(b *backend, out io.Writer) {
-	fmt.Fprint(out, "\nAdd a TypeSafe API key for approvals? [y/N] ")
-	if !confirmedYes() {
+	offerTypeSafeWithPrompts(b, out, newPromptReader(os.Stdin))
+}
+
+func offerTypeSafeWithPrompts(b *backend, out io.Writer, prompts *promptReader) {
+	intro, alreadyConfigured := renderTypeSafeIntro(b.auth)
+	fmt.Fprint(out, intro)
+	if alreadyConfigured {
+		return
+	}
+	fmt.Fprint(out, "  Set up TypeSafe AI auto-classification? [y/N] ")
+	if !prompts.confirmDefaultNo() {
+		fmt.Fprintln(out, setupDimStyle.Render("  Skipped — enable anytime with `brood login typesafe` or `brood setup`."))
 		return
 	}
 	if runTypeSafeLogin(b) != 0 {
 		return
 	}
 	if err := persistApproveDefault(b); err != nil {
-		fmt.Fprintln(out, "could not set approve default:", err)
+		fmt.Fprintln(out, "  could not set approve default:", err)
+		return
 	}
+	fmt.Fprintln(out, "  "+setupOKStyle.Render("✓")+" Auto-approval mode enabled (TypeSafe AI).")
 }
 
 func persistApproveDefault(b *backend) error {
