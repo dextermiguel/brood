@@ -14,6 +14,9 @@ defmodule Brood.Server.OpenRouter do
   @model "openai/gpt-5.2"
 
   @models_url "https://openrouter.ai/api/v1/models"
+  @app_referer "https://broodagent.com"
+  @app_title "Brood Agent"
+  @app_categories "cli-agent,programming-app"
 
   @doc false
   def list_models(opts \\ []) do
@@ -96,7 +99,10 @@ defmodule Brood.Server.OpenRouter do
       headers: fn credential ->
         [
           {"authorization", "Bearer #{credential.key}"},
-          {"user-agent", "brood/0.1"}
+          {"user-agent", "brood/0.1"},
+          {"http-referer", @app_referer},
+          {"x-openrouter-title", @app_title},
+          {"x-openrouter-categories", @app_categories}
         ]
       end,
       # Route to the fastest available provider for the model: provider.sort

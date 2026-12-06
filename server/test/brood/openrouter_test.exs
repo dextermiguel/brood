@@ -410,6 +410,34 @@ defmodule Brood.Server.OpenRouterTest do
     assert Enum.any?(second_msg.content, &(&1[:type] == "input_image"))
   end
 
+  test "sends OpenRouter app attribution headers for Brood Agent on inference requests" do
+    parent = self()
+
+    transport = fn request ->
+      send(parent, {:or_headers, request[:headers]})
+      request[:into].({:data, final_response()}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok, %{text: "done"}} =
+             OpenRouter.complete(
+               [%{role: "user", text: "hi"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               request: transport
+             )
+
+    assert_receive {:or_headers, headers}
+    assert {"http-referer", "https://broodagent.com"} in headers
+    assert {"x-openrouter-title", "Brood Agent"} in headers
+    assert {"x-openrouter-categories", "cli-agent,programming-app"} in headers
+    GenServer.stop(repl)
+  end
+
   defp first_response do
     ~s(data: {"type":"response.completed","response":{"model":"openai/gpt-5.2","usage":{"input_tokens":1},"output":[{"type":"function_call","name":"elixir_repl","call_id":"call_1","arguments":"{\\"code\\":\\"1 + 1\\"}"}]}}\n\n)
   end

@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "astro dev --host 0.0.0.0 --port 8765",
     "build": "astro build",
-    "preview": "astro preview --host 0.0.0.0 --port 8765"
+    "preview": "astro preview --host 0.0.0.0 --port 8765",
+    "test": "bun test",
+    "analytics": "bun run scripts/analytics.ts"
   },
   "dependencies": {
     "astro": "^5.16.0"

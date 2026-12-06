@@ -4,16 +4,31 @@
   "main": "worker/index.ts",
   "compatibility_date": "2026-01-01",
   "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
     "run_worker_first": [
+      "/",
+      "/index.html",
       "/install.sh",
       "/latest/*",
       "/nightly/*",
       "/releases/*"
     ]
   },
+  // Enable Analytics Engine once in Cloudflare Dashboard
+  // (https://dash.cloudflare.com/acc5e35a500a65a40b57291fc0410088/workers/analytics-engine),
+  // then uncomment this binding and re-run `wrangler deploy` to enable SQL API queries:
+  // "analytics_engine_datasets": [
+  //   {
+  //     "binding": "ANALYTICS",
+  //     "dataset": "broodagent_site"
+  //   }
+  // ],
   "r2_buckets": [
     {
       "binding": "RELEASES",
