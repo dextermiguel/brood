@@ -1,0 +1,244 @@
+---
+// Animated iex terminal showing file renaming using the prior `files` binding,
+// with a 2-row file strip transitioning draft.txt -> 2026-draft.txt and notes.txt -> 2026-notes.txt.
+---
+
+<figure
+  class="not-prose repl-rename-diagram mt-5 rounded-md border border-rule bg-paper-2/55 p-4 sm:p-5"
+  data-repl-rename
+  data-stage="done"
+>
+  <div class="mb-2.5 flex items-baseline justify-between gap-2 font-mono text-[11px]">
+    <span class="font-medium text-ink">iex · side effects</span>
+    <span class="repl-rename-status text-moss whitespace-nowrap" data-rename-status aria-hidden="true">2 renamed</span>
+  </div>
+
+  <div
+    class="relative overflow-hidden rounded border border-rule bg-paper px-3.5 py-3 font-mono text-[11.5px] leading-[1.6] text-ink sm:text-[12px]"
+    role="img"
+    aria-label='Elixir REPL evaluating for f <- files, do: File.rename!(f, "2026-" <> f), returning [:ok, :ok], and renaming draft.txt and notes.txt to 2026-draft.txt and 2026-notes.txt'
+  >
+    <div class="rename-scroll min-h-[3.3rem] overflow-x-auto sm:min-h-[3.5rem]" data-rename-scroll aria-hidden="true">
+      <div class="flex items-center whitespace-nowrap">
+        <span class="mr-2 select-none font-medium text-moss">iex(2)&gt;</span>
+        <span data-rename-typed>for f &lt;- files, do: File.rename!(f, "2026-" &lt;&gt; f)</span>
+        <span class="rename-cursor ml-0.5 inline-block h-[1.05em] w-[0.52em] align-middle bg-vermilion"></span>
+      </div>
+      <div class="rename-result mt-0.5 whitespace-nowrap text-ink-muted">
+        [<span class="syn-atom">:ok</span>, <span class="syn-atom">:ok</span>]
+      </div>
+    </div>
+    <span class="rename-fade pointer-events-none absolute inset-y-0 right-0 w-6 sm:hidden" aria-hidden="true" />
+  </div>
+
+  <!-- Compact 2-row filesystem strip -->
+  <div class="mt-3 grid gap-1.5 font-mono text-[11px] sm:grid-cols-2" aria-hidden="true">
+    <div class="rename-file-row flex items-center justify-between gap-2 rounded border border-rule bg-paper px-3 py-1.5 transition-colors duration-300">
+      <span class="truncate">
+        <span class="rename-old text-ink-muted">draft.txt</span>
+        <span class="rename-arrow mx-1.5 text-ink-muted">→</span>
+        <span class="rename-new font-medium text-moss">2026-draft.txt</span>
+      </span>
+      <span class="rename-tag shrink-0 text-[10px] text-moss" data-file-tag="0">renamed</span>
+    </div>
+
+    <div class="rename-file-row flex items-center justify-between gap-2 rounded border border-rule bg-paper px-3 py-1.5 transition-colors duration-300">
+      <span class="truncate">
+        <span class="rename-old text-ink-muted">notes.txt</span>
+        <span class="rename-arrow mx-1.5 text-ink-muted">→</span>
+        <span class="rename-new font-medium text-moss">2026-notes.txt</span>
+      </span>
+      <span class="rename-tag shrink-0 text-[10px] text-moss" data-file-tag="1">renamed</span>
+    </div>
+  </div>
+
+  <figcaption class="mt-3.5 border-t border-rule pt-3 font-mono text-[11px] text-ink-muted">
+    Reuses <code class="text-ink">files</code> from the prior turn and renames both files on disk.
+  </figcaption>
+</figure>
+
+<style>
+.rename-fade {
+    background: linear-gradient(to left, var(--bg-paper), transparent);
+  }
+
+  .rename-scroll {
+    scrollbar-width: none;
+  }
+
+  .rename-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .rename-result,
+  .rename-arrow,
+  .rename-new,
+  .rename-old {
+    transition: opacity 280ms ease, color 280ms ease;
+  }
+
+  [data-repl-rename][data-stage="typing"] .rename-result {
+    opacity: 0;
+    visibility: hidden;
+  }
+
+  [data-repl-rename][data-stage="typing"] .rename-arrow,
+  [data-repl-rename][data-stage="typing"] .rename-new {
+    opacity: 0;
+  }
+
+  [data-repl-rename][data-stage="typing"] .rename-old {
+    color: var(--fg-ink);
+  }
+
+  [data-repl-rename][data-stage="done"] .rename-result {
+    opacity: 1;
+    visibility: visible;
+  }
+
+  [data-repl-rename][data-stage="done"] .rename-old {
+    text-decoration: line-through;
+    opacity: 0.75;
+  }
+
+  [data-repl-rename][data-stage="done"] .rename-file-row {
+    border-color: color-mix(in srgb, var(--accent-moss) 55%, var(--bd-rule));
+    background-color: color-mix(in srgb, var(--accent-moss) 8%, var(--bg-paper));
+  }
+
+  [data-repl-rename][data-stage="typing"] .rename-cursor {
+    display: inline-block;
+  }
+
+  [data-repl-rename][data-stage="done"] .rename-cursor {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .rename-result,
+    .rename-arrow,
+    .rename-new,
+    .rename-old {
+      transition: none;
+    }
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-repl-rename]").forEach((root) => {
+    const typedEl = root.querySelector<HTMLElement>("[data-rename-typed]");
+    const statusEl = root.querySelector<HTMLElement>("[data-rename-status]");
+    const scrollEl = root.querySelector<HTMLElement>("[data-rename-scroll]");
+    const tags = Array.from(root.querySelectorAll<HTMLElement>("[data-file-tag]"));
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const fullCmd = 'for f <- files, do: File.rename!(f, "2026-" <> f)';
+    let timers: number[] = [];
+    let running = false;
+
+    const clearTimers = () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers = [];
+    };
+
+    const schedule = (fn: () => void, ms: number) => {
+      timers.push(window.setTimeout(fn, ms));
+    };
+
+    const setStatus = (text: string, tone: "muted" | "vermilion" | "moss") => {
+      if (!statusEl) return;
+      statusEl.textContent = text;
+      const toneClass =
+        tone === "moss"
+          ? "text-moss"
+          : tone === "vermilion"
+            ? "text-vermilion"
+            : "text-ink-muted";
+      statusEl.className = `repl-rename-status whitespace-nowrap ${toneClass}`;
+    };
+
+    const showDone = () => {
+      root.dataset.stage = "done";
+      if (typedEl) typedEl.textContent = fullCmd;
+      setStatus("2 renamed", "moss");
+      tags.forEach((t) => {
+        t.textContent = "renamed";
+        t.className = "rename-tag shrink-0 text-[10px] text-moss";
+      });
+    };
+
+    if (reduced) {
+      showDone();
+      return;
+    }
+
+    const runCycle = () => {
+      clearTimers();
+      root.dataset.stage = "typing";
+      if (typedEl) typedEl.textContent = "";
+      if (scrollEl) scrollEl.scrollLeft = 0;
+      setStatus("2 files", "muted");
+      tags.forEach((t) => {
+        t.textContent = "on disk";
+        t.className = "rename-tag shrink-0 text-[10px] text-ink-muted";
+      });
+
+      const stepMs = 34;
+      for (let i = 1; i <= fullCmd.length; i++) {
+        schedule(() => {
+          if (typedEl) typedEl.textContent = fullCmd.slice(0, i);
+          if (scrollEl) scrollEl.scrollLeft = scrollEl.scrollWidth;
+        }, 420 + i * stepMs);
+      }
+
+      const evalAt = 420 + fullCmd.length * stepMs + 280;
+      schedule(() => setStatus("renaming…", "vermilion"), evalAt - 180);
+      schedule(showDone, evalAt);
+      schedule(() => { if (running) runCycle(); }, evalAt + 3800);
+    };
+
+    const start = () => {
+      if (running) return;
+      running = true;
+      runCycle();
+    };
+
+    const stop = () => {
+      if (!running) return;
+      running = false;
+      clearTimers();
+      showDone();
+    };
+
+let inView = !("IntersectionObserver" in window);
+    let sectionActive = true;
+
+    const syncRun = () => {
+      if (inView && sectionActive) start();
+      else stop();
+    };
+
+    root.addEventListener("brood:visibility", (ev) => {
+      sectionActive = Boolean((ev as CustomEvent<{ active: boolean }>).detail?.active);
+      if (!sectionActive) {
+        stop();
+      } else if (inView) {
+        stop();
+        start();
+      }
+    });
+
+    if ("IntersectionObserver" in window) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          syncRun();
+        },
+        { threshold: 0.1 }
+      );
+      obs.observe(root);
+    } else {
+      syncRun();
+    }
+  });
+</script>

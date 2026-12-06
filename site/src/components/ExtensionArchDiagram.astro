@@ -1,0 +1,360 @@
+---
+// Animated BEAM / OTP supervision architecture diagram showing `Brood.extensions_reload/0`
+// recompiling and reloading all userland extensions in place (`Scheduler` v1 -> v2 · restarted,
+// `Board` process restarted, `PullRequest` & `Herdr` modules recompiled) while Brood Daemon,
+// Agent REPLs, and MCP Supervisor remain online with 0 downtime.
+// Loops calmly while visible and active; pauses off-screen / hidden; static final state under reduced motion.
+---
+
+<figure
+  class="not-prose extension-arch-diagram mt-5 rounded-md border border-rule bg-paper-2/55 p-4 sm:p-5"
+  data-extension-arch
+  data-phase="3"
+>
+  <!-- Outer Daemon header -->
+  <div class="mb-2.5 flex items-baseline justify-between gap-2 font-mono text-[11px]">
+    <span class="inline-flex min-w-0 items-center gap-2">
+      <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-moss" aria-hidden="true"></span>
+      <span class="truncate font-semibold text-ink">Brood Daemon</span>
+      <span class="hidden text-[10px] text-ink-muted sm:inline">BEAM / OTP Supervisor</span>
+    </span>
+    <span class="shrink-0 whitespace-nowrap text-[10.5px] text-moss">live · 0 downtime</span>
+  </div>
+
+  <!-- Outer Daemon supervision frame -->
+  <div
+    class="rounded border border-rule bg-paper/80 p-3 font-mono sm:p-3.5"
+    role="img"
+    aria-label="Brood Daemon BEAM OTP supervision tree: Agent REPL edits .agents/extensions/scheduler.ex and calls Brood.extensions_reload/0, reloading all userland extensions under Extensions Supervisor (Scheduler v2 and Board processes restarted; PullRequest and Herdr modules recompiled) while Brood Daemon, Agent REPLs, and MCP Supervisor stay online with zero downtime"
+  >
+    <div aria-hidden="true">
+      <!-- Top row: Agent REPL + MCP Supervisor -->
+      <div class="grid gap-2.5 sm:grid-cols-2">
+        <div class="ext-repl rounded border border-rule bg-paper px-3 py-2 transition-colors duration-300">
+          <div class="flex items-baseline justify-between gap-2 text-[11px]">
+            <span class="font-medium text-ink">Agent REPL</span>
+            <span class="ext-repl-state shrink-0 whitespace-nowrap text-[10px] text-moss" data-ext-repl-state>
+              connected
+            </span>
+          </div>
+          <div class="ext-repl-cmd mt-1 truncate text-[10px] text-moss" data-ext-repl-cmd>
+            &#123;:ok, [%&#123;name: "scheduler", …&#125;, …]&#125;
+          </div>
+        </div>
+
+        <div class="rounded border border-rule bg-paper px-3 py-2">
+          <div class="flex items-baseline justify-between gap-2 text-[11px]">
+            <span class="font-medium text-ink">MCP Supervisor</span>
+            <span class="shrink-0 whitespace-nowrap text-[10px] text-moss">live</span>
+          </div>
+          <div class="mt-1 truncate text-[10px] text-ink-muted">
+            Brood.Server.MCP · reloadable live
+          </div>
+        </div>
+      </div>
+
+      <!-- Connector from Agent REPL into Extensions Supervisor -->
+      <div class="flex items-center justify-center gap-2 py-1.5">
+        <div class="relative h-4 w-px bg-rule">
+          <span class="ext-pulse-dot"></span>
+        </div>
+        <span class="ext-flow-label truncate text-[10px] text-ink-muted transition-colors duration-200" data-ext-flow>
+          Brood.extensions_reload/0 · ok
+        </span>
+      </div>
+
+      <!-- Extensions Supervisor -->
+      <div class="ext-sup rounded border border-rule bg-paper p-2.5 transition-colors duration-300 sm:p-3">
+        <div class="flex items-baseline justify-between gap-2 text-[10.5px]">
+          <span class="min-w-0 truncate">
+            <span class="font-medium text-ink">Extensions Supervisor</span>
+            <span class="ml-1.5 hidden text-[10px] text-ink-muted sm:inline">DynamicSupervisor</span>
+          </span>
+          <span class="shrink-0 whitespace-nowrap text-[10px] text-ink-muted"><span class="hidden sm:inline">~/.brood/</span>extensions/*.ex</span>
+        </div>
+
+        <!-- 4 userland extensions: 2 supervised processes + 2 pure modules -->
+        <div class="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div class="ext-mod-box ext-mod-primary rounded border border-rule bg-paper-2/40 px-2.5 py-1.5 transition-colors duration-300">
+            <div class="truncate text-[10.5px] font-medium text-ink">Scheduler</div>
+            <div class="ext-mod-state mt-0.5 truncate text-[10px] text-moss" data-ext-sched-state>
+              v2 · restarted
+            </div>
+          </div>
+
+          <div class="ext-mod-box rounded border border-rule bg-paper-2/40 px-2.5 py-1.5 transition-colors duration-300">
+            <div class="truncate text-[10.5px] font-medium text-ink">Board</div>
+            <div class="ext-mod-state mt-0.5 truncate text-[10px] text-moss" data-ext-board-state>
+              restarted
+            </div>
+          </div>
+
+          <div class="ext-mod-box rounded border border-rule bg-paper-2/40 px-2.5 py-1.5 transition-colors duration-300">
+            <div class="truncate text-[10.5px] font-medium text-ink">PullRequest</div>
+            <div class="ext-mod-state mt-0.5 truncate text-[10px] text-moss" data-ext-pr-state>
+              module · reloaded
+            </div>
+          </div>
+
+          <div class="ext-mod-box rounded border border-rule bg-paper-2/40 px-2.5 py-1.5 transition-colors duration-300">
+            <div class="truncate text-[10.5px] font-medium text-ink">Herdr</div>
+            <div class="ext-mod-state mt-0.5 truncate text-[10px] text-moss" data-ext-herdr-state>
+              module · reloaded
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <figcaption class="mt-3.5 border-t border-rule pt-3 font-mono text-[11px] text-ink-muted">
+    Reloads all userland extensions in place while the daemon, agent REPLs, and MCP stay online.
+  </figcaption>
+</figure>
+
+<style>
+  .ext-pulse-dot {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    width: 5px;
+    height: 5px;
+    border-radius: 9999px;
+    transform: translateX(-50%);
+    opacity: 0;
+    background-color: var(--accent-vermilion);
+  }
+
+  /* Phase 1: Agent REPL patches .agents/extensions/scheduler.ex */
+  [data-extension-arch][data-phase="1"] .ext-repl {
+    border-color: color-mix(in srgb, var(--accent-vermilion) 55%, var(--bd-rule));
+    background-color: color-mix(in srgb, var(--accent-vermilion) 5%, var(--bg-paper));
+  }
+
+  /* Phase 2: Brood.extensions_reload/0 reloads all extensions under Extensions Supervisor */
+  [data-extension-arch][data-phase="2"] .ext-repl,
+  [data-extension-arch][data-phase="2"] .ext-sup {
+    border-color: color-mix(in srgb, var(--accent-vermilion) 55%, var(--bd-rule));
+  }
+
+  [data-extension-arch][data-phase="2"] .ext-flow-label {
+    color: var(--accent-vermilion);
+  }
+
+  [data-extension-arch][data-phase="2"] .ext-pulse-dot {
+    opacity: 1;
+    animation: ext-dot-travel 950ms ease-in-out infinite;
+  }
+
+  [data-extension-arch][data-phase="2"] .ext-mod-box {
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--accent-vermilion) 55%, var(--bd-rule));
+    background-color: color-mix(in srgb, var(--accent-vermilion) 5%, var(--bg-paper));
+  }
+
+  /* Phase 3: Extensions reloaded (Scheduler v2 + Board restarted; modules recompiled) */
+  [data-extension-arch][data-phase="3"] .ext-mod-box {
+    border-color: color-mix(in srgb, var(--accent-moss) 45%, var(--bd-rule));
+    background-color: color-mix(in srgb, var(--accent-moss) 5%, var(--bg-paper));
+  }
+
+  [data-extension-arch][data-phase="3"] .ext-mod-primary {
+    border-color: color-mix(in srgb, var(--accent-moss) 70%, var(--bd-rule));
+  }
+
+  [data-extension-arch][data-phase="3"] .ext-flow-label {
+    color: var(--accent-moss);
+  }
+
+  @keyframes ext-dot-travel {
+    0% { transform: translate(-50%, 0); opacity: 0.25; }
+    40% { opacity: 1; }
+    100% { transform: translate(-50%, 11px); opacity: 0.25; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ext-repl,
+    .ext-sup,
+    .ext-mod-box,
+    .ext-flow-label {
+      transition: none;
+    }
+
+    .ext-pulse-dot {
+      animation: none !important;
+      opacity: 0 !important;
+    }
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-extension-arch]").forEach((root) => {
+    const replStateEl = root.querySelector<HTMLElement>("[data-ext-repl-state]");
+    const replCmdEl = root.querySelector<HTMLElement>("[data-ext-repl-cmd]");
+    const flowEl = root.querySelector<HTMLElement>("[data-ext-flow]");
+    const schedStateEl = root.querySelector<HTMLElement>("[data-ext-sched-state]");
+    const boardStateEl = root.querySelector<HTMLElement>("[data-ext-board-state]");
+    const prStateEl = root.querySelector<HTMLElement>("[data-ext-pr-state]");
+    const herdrStateEl = root.querySelector<HTMLElement>("[data-ext-herdr-state]");
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const phases = [
+      {
+        phase: "0",
+        replState: "connected",
+        replTone: "text-moss",
+        replCmd: "elixir_repl · session active",
+        replCmdTone: "text-ink-muted",
+        flow: "Brood.extensions_reload/0",
+        sched: "v1 · process",
+        board: "process",
+        pr: "module",
+        herdr: "module",
+        modTone: "text-ink-muted",
+        duration: 1800,
+      },
+      {
+        phase: "1",
+        replState: "patching…",
+        replTone: "text-vermilion",
+        replCmd: 'Brood.edit(".agents/extensions/scheduler.ex", …)',
+        replCmdTone: "text-ink",
+        flow: "scheduler.ex updated",
+        sched: "v1 · process",
+        board: "process",
+        pr: "module",
+        herdr: "module",
+        modTone: "text-ink-muted",
+        duration: 1600,
+      },
+      {
+        phase: "2",
+        replState: "reloading…",
+        replTone: "text-vermilion",
+        replCmd: "Brood.extensions_reload()",
+        replCmdTone: "text-vermilion",
+        flow: "reloading all extensions…",
+        sched: "reloading…",
+        board: "reloading…",
+        pr: "recompiling…",
+        herdr: "recompiling…",
+        modTone: "text-vermilion",
+        duration: 1600,
+      },
+      {
+        phase: "3",
+        replState: "connected",
+        replTone: "text-moss",
+        replCmd: '{:ok, [%{name: "scheduler", …}, …]}',
+        replCmdTone: "text-moss",
+        flow: "Brood.extensions_reload/0 · ok",
+        sched: "v2 · restarted",
+        board: "restarted",
+        pr: "module · reloaded",
+        herdr: "module · reloaded",
+        modTone: "text-moss",
+        duration: 2800,
+      },
+    ];
+
+    let stepIdx = 3;
+    let timer: number | null = null;
+    let running = false;
+
+    const setMod = (el: HTMLElement | null, text: string, tone: string) => {
+      if (!el) return;
+      el.textContent = text;
+      el.className = `ext-mod-state mt-0.5 truncate text-[10px] ${tone}`;
+    };
+
+    const render = (idx: number) => {
+      stepIdx = idx;
+      const spec = phases[idx];
+      root.dataset.phase = spec.phase;
+      if (replStateEl) {
+        replStateEl.textContent = spec.replState;
+        replStateEl.className = `ext-repl-state shrink-0 whitespace-nowrap text-[10px] ${spec.replTone}`;
+      }
+      if (replCmdEl) {
+        replCmdEl.textContent = spec.replCmd;
+        replCmdEl.className = `ext-repl-cmd mt-1 truncate text-[10px] ${spec.replCmdTone}`;
+      }
+      if (flowEl) {
+        flowEl.textContent = spec.flow;
+      }
+      setMod(schedStateEl, spec.sched, spec.modTone);
+      setMod(boardStateEl, spec.board, spec.modTone);
+      setMod(prStateEl, spec.pr, spec.modTone);
+      setMod(herdrStateEl, spec.herdr, spec.modTone);
+    };
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (!running) return;
+      timer = window.setTimeout(() => {
+        if (!running) return;
+        const next = (stepIdx + 1) % phases.length;
+        render(next);
+        scheduleNext();
+      }, phases[stepIdx].duration);
+    };
+
+    const start = () => {
+      if (reduced || running) return;
+      running = true;
+      render(0);
+      scheduleNext();
+    };
+
+    const stop = () => {
+      running = false;
+      clearTimer();
+      render(3);
+    };
+
+    if (reduced) {
+      render(3);
+      return;
+    }
+
+    let inView = !("IntersectionObserver" in window);
+    let sectionActive = true;
+
+    const syncRun = () => {
+      if (inView && sectionActive && !document.hidden) start();
+      else stop();
+    };
+
+    root.addEventListener("brood:visibility", (ev) => {
+      sectionActive = Boolean((ev as CustomEvent<{ active: boolean }>).detail?.active);
+      if (!sectionActive) {
+        stop();
+      } else if (inView && !document.hidden) {
+        stop();
+        start();
+      }
+    });
+
+    document.addEventListener("visibilitychange", syncRun);
+
+    if ("IntersectionObserver" in window) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          syncRun();
+        },
+        { threshold: 0.1 }
+      );
+      obs.observe(root);
+    } else {
+      syncRun();
+    }
+  });
+</script>

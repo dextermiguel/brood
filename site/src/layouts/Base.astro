@@ -27,6 +27,7 @@ const {
     <meta property="og:url" content={`https://${BRAND.domain}`} />
     <title>{title}</title>
     <script is:inline>
+      document.documentElement.classList.add("js");
       try {
         var t = localStorage.getItem("brood-theme");
         if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t);

@@ -1,0 +1,214 @@
+---
+// Animated bash terminal showing typing `iex` and entering Interactive Elixir.
+// Loops calmly while visible; pauses offscreen; shows ready state under prefers-reduced-motion.
+---
+
+<figure
+  class="not-prose repl-boot-diagram mt-5 rounded-md border border-rule bg-paper-2/55 p-4 sm:p-5"
+  data-repl-boot
+  data-stage="ready"
+>
+  <div class="mb-2.5 flex items-baseline justify-between gap-2 font-mono text-[11px]">
+    <span class="font-medium text-ink">bash · ~/project</span>
+    <span class="repl-status text-moss whitespace-nowrap" data-repl-status aria-hidden="true">iex ready</span>
+  </div>
+
+  <div
+    class="rounded border border-rule bg-paper px-3.5 py-3 font-mono text-[11.5px] leading-[1.6] text-ink sm:text-[12px]"
+    role="img"
+    aria-label="Terminal typing iex at a bash prompt and starting Interactive Elixir (1.20.2) at an iex(1) prompt"
+  >
+    <div class="min-h-[5.5rem] sm:min-h-[5.75rem]" aria-hidden="true">
+      <div class="flex items-center">
+        <span class="mr-2 select-none text-ink-muted">$</span>
+        <span data-repl-typed>iex</span>
+        <span class="repl-cursor repl-cursor-bash ml-0.5 inline-block h-[1.05em] w-[0.52em] align-middle bg-vermilion"></span>
+      </div>
+
+      <div class="repl-banner mt-1 space-y-0.5 text-[9.5px] leading-[1.55] text-ink-muted sm:text-[11px]">
+        <div class="truncate">Erlang/OTP 28 [erts-16.4] [64-bit] [smp:8:8]</div>
+        <div class="truncate">Interactive Elixir (1.20.2) - press Ctrl+C to exit</div>
+      </div>
+
+      <div class="repl-prompt mt-1.5 flex items-center">
+        <span class="mr-2 font-medium text-moss">iex(1)&gt;</span>
+        <span class="repl-cursor repl-cursor-iex inline-block h-[1.05em] w-[0.52em] align-middle bg-vermilion"></span>
+      </div>
+    </div>
+  </div>
+
+  <figcaption class="mt-3.5 border-t border-rule pt-3 font-mono text-[11px] text-ink-muted">
+    Starting <code class="text-ink">iex</code> drops you into a live Elixir REPL.
+  </figcaption>
+</figure>
+
+<style>
+  .repl-banner,
+  .repl-prompt {
+    transition: opacity 240ms ease, transform 240ms ease;
+  }
+
+  [data-repl-boot][data-stage="typing"] .repl-banner,
+  [data-repl-boot][data-stage="typing"] .repl-prompt {
+    opacity: 0;
+    transform: translateY(2px);
+    visibility: hidden;
+  }
+
+  [data-repl-boot][data-stage="booting"] .repl-banner {
+    opacity: 1;
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  [data-repl-boot][data-stage="booting"] .repl-prompt {
+    opacity: 0;
+    transform: translateY(2px);
+    visibility: hidden;
+  }
+
+  [data-repl-boot][data-stage="ready"] .repl-banner,
+  [data-repl-boot][data-stage="ready"] .repl-prompt {
+    opacity: 1;
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  [data-repl-boot][data-stage="typing"] .repl-cursor-bash {
+    display: inline-block;
+  }
+
+  [data-repl-boot]:not([data-stage="typing"]) .repl-cursor-bash {
+    display: none;
+  }
+
+  [data-repl-boot][data-stage="ready"] .repl-cursor-iex {
+    display: inline-block;
+    animation: repl-blink 1.1s steps(1, end) infinite;
+  }
+
+  [data-repl-boot]:not([data-stage="ready"]) .repl-cursor-iex {
+    display: none;
+  }
+
+  @keyframes repl-blink {
+    0%, 54% { opacity: 0.9; }
+    55%, 100% { opacity: 0.15; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .repl-banner,
+    .repl-prompt {
+      transition: none;
+    }
+
+    [data-repl-boot][data-stage="ready"] .repl-cursor-iex {
+      animation: none;
+      opacity: 0.85;
+    }
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-repl-boot]").forEach((root) => {
+    const typedEl = root.querySelector<HTMLElement>("[data-repl-typed]");
+    const statusEl = root.querySelector<HTMLElement>("[data-repl-status]");
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let timers: number[] = [];
+    let running = false;
+
+    const clearTimers = () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers = [];
+    };
+
+    const schedule = (fn: () => void, ms: number) => {
+      timers.push(window.setTimeout(fn, ms));
+    };
+
+    const setStatus = (text: string, tone: "muted" | "vermilion" | "moss") => {
+      if (!statusEl) return;
+      statusEl.textContent = text;
+      const toneClass =
+        tone === "moss"
+          ? "text-moss"
+          : tone === "vermilion"
+            ? "text-vermilion"
+            : "text-ink-muted";
+      statusEl.className = `repl-status whitespace-nowrap ${toneClass}`;
+    };
+
+    const showReady = () => {
+      root.dataset.stage = "ready";
+      if (typedEl) typedEl.textContent = "iex";
+      setStatus("iex ready", "moss");
+    };
+
+    if (reduced) {
+      showReady();
+      return;
+    }
+
+    const runCycle = () => {
+      clearTimers();
+      root.dataset.stage = "typing";
+      if (typedEl) typedEl.textContent = "";
+      setStatus("shell", "muted");
+
+      schedule(() => { if (typedEl) typedEl.textContent = "i"; }, 550);
+      schedule(() => { if (typedEl) typedEl.textContent = "ie"; }, 760);
+      schedule(() => { if (typedEl) typedEl.textContent = "iex"; }, 970);
+      schedule(() => {
+        root.dataset.stage = "booting";
+        setStatus("starting iex…", "vermilion");
+      }, 1450);
+      schedule(showReady, 1950);
+      schedule(() => { if (running) runCycle(); }, 6100);
+    };
+
+    const start = () => {
+      if (running) return;
+      running = true;
+      runCycle();
+    };
+
+    const stop = () => {
+      if (!running) return;
+      running = false;
+      clearTimers();
+      showReady();
+    };
+
+    let inView = !("IntersectionObserver" in window);
+    let sectionActive = true;
+
+    const syncRun = () => {
+      if (inView && sectionActive) start();
+      else stop();
+    };
+
+    root.addEventListener("brood:visibility", (ev) => {
+      sectionActive = Boolean((ev as CustomEvent<{ active: boolean }>).detail?.active);
+      if (!sectionActive) {
+        stop();
+      } else if (inView) {
+        stop();
+        start();
+      }
+    });
+
+    if ("IntersectionObserver" in window) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          syncRun();
+        },
+        { threshold: 0.1 }
+      );
+      obs.observe(root);
+    } else {
+      syncRun();
+    }
+  });
+</script>

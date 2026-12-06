@@ -1,0 +1,866 @@
+---
+import Base from "./Base.astro";
+import { BRAND } from "../config/brand";
+import markLight from "../assets/brood-mark-light.svg?raw";
+import markDark from "../assets/brood-mark-dark.svg?raw";
+
+interface Props {
+  frontmatter?: {
+    title?: string;
+    description?: string;
+  };
+}
+
+const { frontmatter = {} } = Astro.props;
+
+// Partition rendered MDX slot into Hero (before first <h2>) and numbered <h2> sections at build time.
+// Keeps index.mdx 100% plain Markdown with zero FOUC or duplicated prose.
+const slotHtml = await Astro.slots.render("default");
+const firstH2 = slotHtml.search(/<h2\b/i);
+const heroHtml = firstH2 === -1 ? slotHtml : slotHtml.slice(0, firstH2);
+const restHtml = firstH2 === -1 ? "" : slotHtml.slice(firstH2);
+
+const rawSections = restHtml
+  ? restHtml.split(/(?=<h2\b)/i).filter((s) => s.trim().length > 0)
+  : [];
+
+const sections = rawSections.map((html, idx) => {
+  const h2Match = html.match(/<h2\b([^>]*)>([\s\S]*?)<\/h2>/i);
+  const attrs = h2Match?.[1] ?? "";
+  const idMatch = attrs.match(/\bid="([^"]+)"/i);
+  const rawTitle = (h2Match?.[2] ?? `Section ${idx + 1}`).replace(/<[^>]+>/g, "").trim();
+  const title = rawTitle
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+  const id =
+    idMatch?.[1] ??
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+  // Avoid duplicate IDs by moving id onto the enclosing <section>
+  const cleanedHtml = h2Match
+    ? html.replace(/<h2\b([^>]*?)\s+id="[^"]*"([^>]*)>/i, "<h2$1$2>")
+    : html;
+  return {
+    index: idx,
+    num: String(idx + 1).padStart(2, "0"),
+    id,
+    title,
+    html: cleanedHtml,
+  };
+});
+
+const totalStr = String(sections.length).padStart(2, "0");
+const firstSection = sections[0];
+const secondSection = sections[1];
+---
+
+<Base title={frontmatter.title} description={frontmatter.description}>
+  <div
+    class="split-shell mx-auto max-w-2xl px-5 py-10 sm:px-6 sm:py-14 lg:mx-0 lg:grid lg:h-dvh lg:max-w-none lg:grid-cols-[clamp(340px,29vw,430px)_minmax(0,1fr)] lg:overflow-hidden lg:p-0"
+    data-split-shell
+  >
+    <!-- Left Rail (fixed desktop sidebar; stacks naturally on mobile <1024px) -->
+    <aside class="split-rail lg:flex lg:h-dvh lg:flex-col lg:border-r lg:border-rule lg:bg-paper-2/20">
+      <!-- Top bar -->
+      <header class="flex items-center justify-between gap-3 border-b border-rule pb-5 lg:shrink-0 lg:px-6 lg:py-4">
+        <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <a href={import.meta.env.BASE_URL} class="inline-flex items-center gap-2 text-ink no-underline">
+            <span class="mark-light h-6 w-6 shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full" aria-hidden="true" set:html={markLight} />
+            <span class="mark-dark h-6 w-6 shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full" aria-hidden="true" set:html={markDark} />
+            <span class="font-mono text-xs font-semibold tracking-[0.12em] uppercase whitespace-nowrap">Brood Agent</span>
+          </a>
+          <span class="font-mono text-[10.5px] text-ink-muted whitespace-nowrap">
+            (made by <a href="https://dextermiguel.com" target="_blank" rel="noopener noreferrer" class="underline decoration-rule underline-offset-2 transition-colors hover:text-ink hover:decoration-ink">Dexter Miguel</a>)
+          </span>
+        </div>
+        <div class="flex shrink-0 items-center gap-2.5 font-mono text-xs text-ink-muted">
+          <button
+            type="button"
+            data-theme-toggle
+            aria-label="Toggle color theme"
+            title="Toggle color theme"
+            class="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border border-transparent text-ink-muted transition-colors hover:border-rule hover:text-ink lg:h-7 lg:w-7"
+          >
+            <!-- Moon (shown in light mode) -->
+            <svg class="icon-moon h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+            <!-- Sun (shown in dark mode) -->
+            <svg class="icon-sun h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2" /><path d="M12 20v2" />
+              <path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" />
+              <path d="M2 12h2" /><path d="M20 12h2" />
+              <path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+            </svg>
+          </button>
+          <a
+            href={BRAND.githubUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex min-h-[36px] items-center whitespace-nowrap transition-colors hover:text-vermilion lg:min-h-0"
+          >
+            GitHub ↗
+          </a>
+        </div>
+      </header>
+
+      <!-- Rail scrollable body (Hero + InstallBar + Desktop TOC) -->
+      <div class="rail-body pt-9 pb-2 lg:flex-1 lg:overflow-y-auto lg:px-6 lg:py-6">
+        <div class="md-prose rail-hero" set:html={heroHtml} />
+
+        {sections.length > 0 && (
+          <nav
+            aria-label="Sections"
+            class="mt-6 hidden border-t border-rule pt-4 lg:block"
+          >
+            <ol class="flex flex-col gap-0.5 font-mono text-[11px]">
+              {sections.map((sec) => (
+                <li>
+                  <a
+                    href={`#${sec.id}`}
+                    data-toc-link
+                    data-section-target={sec.index}
+                    aria-current={sec.index === 0 ? "location" : undefined}
+                    class="toc-link flex items-baseline gap-2.5 rounded-r border-l-2 border-transparent px-2.5 py-1.5 text-ink-muted no-underline transition-colors hover:bg-paper-2/50 hover:text-ink"
+                  >
+                    <span class="toc-num shrink-0 tabular-nums text-[10px] text-ink-muted">
+                      {sec.num}
+                    </span>
+                    <span class="min-w-0 truncate">{sec.title}</span>
+                  </a>
+                </li>
+              ))}
+            </ol>
+          </nav>
+        )}
+      </div>
+
+      <!-- Desktop left-rail pinned footer -->
+      <footer class="hidden shrink-0 items-center justify-between gap-3 px-6 py-3.5 font-mono text-[11px] text-ink-muted lg:flex">
+        <span>Made by <a href="https://dextermiguel.com" target="_blank" rel="noopener noreferrer" class="underline decoration-rule underline-offset-2 transition-colors hover:text-ink hover:decoration-ink">Dexter Miguel</a></span>
+        <span class="whitespace-nowrap">MIT License</span>
+      </footer>
+    </aside>
+
+    <!-- Right Pane (active section reader + bottom scroll-progress dock on desktop) -->
+    <div class="split-right lg:flex lg:h-dvh lg:min-w-0 lg:flex-col">
+      <main
+        tabindex="-1"
+        class="split-scroller pb-10 focus:outline-none lg:flex-1 lg:overflow-y-auto lg:px-10 lg:py-12 xl:px-14"
+        data-split-scroller
+      >
+        <div class="mx-auto w-full max-w-2xl">
+          {sections.map((sec) => (
+            <section
+              id={sec.id}
+              class="split-section md-prose"
+              data-split-section
+              data-section-index={sec.index}
+              data-section-title={sec.title}
+              data-active={sec.index === 0 ? "true" : "false"}
+            >
+              <div class="mb-2 hidden font-mono text-[11px] tabular-nums text-vermilion lg:block">
+                {sec.num} / {totalStr}
+              </div>
+              <Fragment set:html={sec.html} />
+            </section>
+          ))}
+        </div>
+      </main>
+
+      <!-- Desktop bottom scroll-progress dock (no Previous/Next buttons) -->
+      {sections.length > 1 && (
+        <div
+          class="hidden shrink-0 border-t border-rule bg-paper/95 backdrop-blur-sm lg:block"
+          data-split-dock
+        >
+          <div class="h-[2px] w-full overflow-hidden bg-rule" aria-hidden="true">
+            <div
+              class="dock-progress h-full w-full bg-vermilion"
+              data-dock-progress
+              style="transform: scaleX(0); transform-origin: left;"
+            />
+          </div>
+          <button
+            type="button"
+            data-dock-action
+            class="flex w-full cursor-pointer items-center justify-between gap-4 px-8 py-3 text-left font-mono text-[11px] transition-colors hover:bg-paper-2/45 xl:px-14"
+          >
+            <span class="flex min-w-0 items-baseline gap-2.5">
+              <span class="shrink-0 font-medium tabular-nums text-ink" data-dock-step>
+                01 / {totalStr}
+              </span>
+              <span class="truncate text-ink-muted" data-dock-current>
+                {firstSection?.title}
+              </span>
+            </span>
+            <span class="dock-hint shrink-0 whitespace-nowrap text-ink-muted transition-colors" data-dock-hint>
+              Scroll to continue <span class="text-ink">→ {secondSection?.title}</span>
+            </span>
+          </button>
+        </div>
+      )}
+
+      <!-- Mobile footer (shown only below lg:) -->
+      <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-rule pt-4 font-mono text-[11px] text-ink-muted lg:hidden">
+        <span class="inline-flex items-center gap-1">Made by <a href="https://dextermiguel.com" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-[36px] items-center underline decoration-rule underline-offset-2 transition-colors hover:text-ink hover:decoration-ink">Dexter Miguel</a></span>
+        <span class="whitespace-nowrap">MIT License</span>
+      </footer>
+    </div>
+  </div>
+</Base>
+
+<script>
+  // Theme toggle
+  const root = document.documentElement;
+  const toggle = document.querySelector<HTMLButtonElement>("[data-theme-toggle]");
+  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
+
+  const currentTheme = () => {
+    const attr = root.getAttribute("data-theme");
+    if (attr === "dark" || attr === "light") return attr;
+    return prefersDark.matches ? "dark" : "light";
+  };
+
+  toggle?.addEventListener("click", () => {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("brood-theme", next); } catch {}
+  });
+
+  // Desktop & iPad landscape full-screen split controller (wheel + touch pull-to-advance)
+  const shell = document.querySelector<HTMLElement>("[data-split-shell]");
+  const railBody = document.querySelector<HTMLElement>(".rail-body");
+  const rightPane = document.querySelector<HTMLElement>(".split-right");
+  const scroller = document.querySelector<HTMLElement>("[data-split-scroller]");
+  const sections = Array.from(document.querySelectorAll<HTMLElement>("[data-split-section]"));
+  const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>("[data-toc-link]"));
+  const progressBar = document.querySelector<HTMLElement>("[data-dock-progress]");
+  const dockStep = document.querySelector<HTMLElement>("[data-dock-step]");
+  const dockCurrent = document.querySelector<HTMLElement>("[data-dock-current]");
+  const dockHint = document.querySelector<HTMLElement>("[data-dock-hint]");
+  const dockAction = document.querySelector<HTMLButtonElement>("[data-dock-action]");
+
+  if (shell && rightPane && scroller && sections.length > 0) {
+    // Match Tailwind lg: breakpoint (64rem) identically regardless of browser root font size
+    const desktopMQ = window.matchMedia("(min-width: 64rem)");
+    const reducedMQ = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+    const DIAGRAM_SEL =
+      "[data-repl-boot], [data-repl-assign], [data-repl-rename], [data-brood-chain], [data-massive-output], [data-prune-diagram], [data-swarm-diagram], [data-extension-arch]";
+
+    const total = sections.length;
+    const totalStr = String(total).padStart(2, "0");
+
+    let activeIndex = 0;
+    let charge = 0; // -THRESHOLD .. +THRESHOLD (wheel) or scaled by activeThreshold
+    let activeThreshold = 220;
+    let chargeDir: -1 | 0 | 1 = 0;
+    let cooldownUntil = 0;
+    let inertiaLockedDir: -1 | 0 | 1 = 0;
+    let inertiaHardCapUntil = 0;
+    let lastWheelAt = 0;
+    let lastAbsDy = 0;
+    let decayTimer: number | null = null;
+
+    const WHEEL_THRESHOLD = 220;
+    const MAX_DELTA = 110;
+    const COOLDOWN_MS = 420;
+    const INERTIA_GAP_MS = 120;
+    const INERTIA_HARD_CAP_MS = 1100;
+    const DECAY_IDLE_MS = 750;
+    const TOUCH_THRESHOLD = 110;
+
+    const notifySectionDiagrams = (sec: HTMLElement, active: boolean) => {
+      sec.querySelectorAll<HTMLElement>(DIAGRAM_SEL).forEach((el) => {
+        el.dispatchEvent(new CustomEvent("brood:visibility", { detail: { active } }));
+      });
+    };
+
+    const makeSpan = (text: string, className?: string) => {
+      const span = document.createElement("span");
+      if (className) span.className = className;
+      span.textContent = text;
+      return span;
+    };
+
+    const setHint = (dir: -1 | 0 | 1) => {
+      if (!dockHint) return;
+      const prevSec = sections[activeIndex - 1];
+      const nextSec = sections[activeIndex + 1];
+      const prevTitle = prevSec?.dataset.sectionTitle ?? "";
+      const nextTitle = nextSec?.dataset.sectionTitle ?? "";
+
+      if (dir === -1 && prevSec) {
+        dockHint.replaceChildren(
+          makeSpan("↑ Previous:", "text-vermilion"),
+          document.createTextNode(" "),
+          makeSpan(prevTitle, "text-ink")
+        );
+        return;
+      }
+      if (dir === 1 && nextSec) {
+        dockHint.replaceChildren(
+          makeSpan("Continue →", "text-vermilion"),
+          document.createTextNode(" "),
+          makeSpan(nextTitle, "text-ink")
+        );
+        return;
+      }
+      if (nextSec) {
+        dockHint.replaceChildren(
+          document.createTextNode("Scroll to continue "),
+          makeSpan(`→ ${nextTitle}`, "text-ink")
+        );
+      } else if (prevSec) {
+        dockHint.replaceChildren(
+          document.createTextNode("End · "),
+          makeSpan(`↑ Scroll up for ${prevTitle}`, "text-ink")
+        );
+      } else {
+        dockHint.textContent = "";
+      }
+    };
+
+    const renderCharge = () => {
+      if (!progressBar) return;
+      const ratio = Math.min(1, Math.abs(charge) / activeThreshold);
+      progressBar.style.transformOrigin = charge < 0 ? "right" : "left";
+      progressBar.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      if (ratio > 0.02) {
+        setHint(charge < 0 ? -1 : 1);
+      } else {
+        setHint(0);
+      }
+    };
+
+    const resetCharge = () => {
+      charge = 0;
+      chargeDir = 0;
+      activeThreshold = WHEEL_THRESHOLD;
+      if (decayTimer !== null) {
+        window.clearTimeout(decayTimer);
+        decayTimer = null;
+      }
+      renderCharge();
+    };
+
+    const scheduleDecay = () => {
+      if (decayTimer !== null) window.clearTimeout(decayTimer);
+      decayTimer = window.setTimeout(() => {
+        decayTimer = null;
+        charge = 0;
+        chargeDir = 0;
+        renderCharge();
+      }, DECAY_IDLE_MS);
+    };
+
+    const goTo = (
+      nextIndex: number,
+      opts: {
+        updateHash?: boolean;
+        scrollPos?: "top" | "bottom" | "none";
+        fromWheelDir?: -1 | 1;
+        focusScroller?: boolean;
+      } = {}
+    ) => {
+      const clamped = Math.max(0, Math.min(total - 1, nextIndex));
+      const prevIndex = activeIndex;
+      activeIndex = clamped;
+
+      resetCharge();
+
+      if (opts.fromWheelDir) {
+        const now = performance.now();
+        cooldownUntil = now + COOLDOWN_MS;
+        inertiaLockedDir = opts.fromWheelDir;
+        inertiaHardCapUntil = now + INERTIA_HARD_CAP_MS;
+      }
+
+      sections.forEach((sec, idx) => {
+        const isActive = idx === activeIndex;
+        sec.dataset.active = isActive ? "true" : "false";
+        if (desktopMQ.matches) {
+          if (isActive && (idx !== prevIndex || opts.fromWheelDir)) {
+            notifySectionDiagrams(sec, true);
+          } else if (!isActive) {
+            notifySectionDiagrams(sec, false);
+          }
+        }
+      });
+
+      tocLinks.forEach((link, idx) => {
+        if (idx === activeIndex) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      });
+
+      const currentSec = sections[activeIndex];
+      const numStr = String(activeIndex + 1).padStart(2, "0");
+      if (dockStep) dockStep.textContent = `${numStr} / ${totalStr}`;
+      if (dockCurrent) dockCurrent.textContent = currentSec?.dataset.sectionTitle ?? "";
+      setHint(0);
+
+      if (desktopMQ.matches) {
+        const pos = opts.scrollPos ?? "top";
+        if (pos === "top") {
+          scroller.scrollTop = 0;
+        } else if (pos === "bottom") {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+        if (opts.focusScroller) {
+          scroller.focus({ preventScroll: true });
+        }
+      }
+
+      if (opts.updateHash && currentSec?.id) {
+        const nextHash = `#${currentSec.id}`;
+        if (window.location.hash !== nextHash) {
+          try {
+            window.history.replaceState(null, "", nextHash);
+          } catch {}
+        }
+      }
+    };
+
+    // Resolve initial section or nested heading from URL hash (e.g. #how-does-it-work)
+    const syncFromHash = () => {
+      const hash = window.location.hash.replace(/^#/, "");
+      if (!hash) return false;
+      const targetEl = document.getElementById(hash);
+      if (!targetEl) return false;
+      const idx = sections.findIndex((s) => s === targetEl || s.contains(targetEl));
+      if (idx === -1) return false;
+      const isNested = targetEl !== sections[idx];
+      goTo(idx, { updateHash: false, scrollPos: isNested ? "none" : "top" });
+      if (isNested) {
+        targetEl.scrollIntoView({ behavior: reducedMQ.matches ? "auto" : "smooth", block: "start" });
+      }
+      return true;
+    };
+
+    if (!syncFromHash()) {
+      goTo(0, { updateHash: false, scrollPos: "none" });
+      if (desktopMQ.matches) {
+        sections.forEach((sec, idx) => notifySectionDiagrams(sec, idx === 0));
+      }
+    }
+
+    window.addEventListener("hashchange", () => {
+      syncFromHash();
+    });
+
+    // TOC click navigation
+    tocLinks.forEach((link) => {
+      link.addEventListener("click", (ev) => {
+        if (!desktopMQ.matches) return;
+        ev.preventDefault();
+        const target = Number(link.dataset.sectionTarget ?? 0);
+        goTo(target, { updateHash: true, scrollPos: "top", focusScroller: true });
+      });
+    });
+
+    // Clicking bottom dock advances to next (or previous on last section)
+    dockAction?.addEventListener("click", () => {
+      if (activeIndex < total - 1) {
+        goTo(activeIndex + 1, { updateHash: true, scrollPos: "top", focusScroller: true });
+      } else if (activeIndex > 0) {
+        goTo(activeIndex - 1, { updateHash: true, scrollPos: "top", focusScroller: true });
+      }
+    });
+
+    const isInsideHorizontalScroller = (node: EventTarget | null) => {
+      let el = node instanceof HTMLElement ? node : null;
+      while (el && el !== scroller && el !== railBody && el !== document.body) {
+        if (el.scrollWidth > el.clientWidth + 1) {
+          const ox = window.getComputedStyle(el).overflowX;
+          if (ox === "auto" || ox === "scroll") return true;
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
+
+    // Keyboard navigation on desktop
+    window.addEventListener("keydown", (ev) => {
+      if (!desktopMQ.matches) return;
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+      if (ev.key === "ArrowRight") {
+        if (isInsideHorizontalScroller(ev.target)) return;
+        if (activeIndex < total - 1) {
+          ev.preventDefault();
+          goTo(activeIndex + 1, { updateHash: true, scrollPos: "top", focusScroller: true });
+        }
+      } else if (ev.key === "ArrowLeft") {
+        if (isInsideHorizontalScroller(ev.target)) return;
+        if (activeIndex > 0) {
+          ev.preventDefault();
+          goTo(activeIndex - 1, { updateHash: true, scrollPos: "top", focusScroller: true });
+        }
+      } else if (ev.key === "PageDown") {
+        const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+        if (atBottom && activeIndex < total - 1) {
+          ev.preventDefault();
+          goTo(activeIndex + 1, { updateHash: true, scrollPos: "top", focusScroller: true });
+        } else if (!atBottom && document.activeElement !== scroller) {
+          ev.preventDefault();
+          scroller.focus({ preventScroll: true });
+          scroller.scrollBy({
+            top: Math.round(scroller.clientHeight * 0.88),
+            behavior: reducedMQ.matches ? "auto" : "smooth",
+          });
+        }
+      } else if (ev.key === "PageUp") {
+        const atTop = scroller.scrollTop <= 2;
+        if (atTop && activeIndex > 0) {
+          ev.preventDefault();
+          goTo(activeIndex - 1, { updateHash: true, scrollPos: "bottom", focusScroller: true });
+        } else if (!atTop && document.activeElement !== scroller) {
+          ev.preventDefault();
+          scroller.focus({ preventScroll: true });
+          scroller.scrollBy({
+            top: -Math.round(scroller.clientHeight * 0.88),
+            behavior: reducedMQ.matches ? "auto" : "smooth",
+          });
+        }
+      }
+    });
+
+    // Wheel scroll-to-advance attached to .split-right (works over scroller AND bottom dock)
+    rightPane.addEventListener(
+      "wheel",
+      (ev) => {
+        if (!desktopMQ.matches) return;
+        if (ev.ctrlKey) return; // Never hijack browser pinch-zoom / Ctrl+wheel
+        if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return; // Never cancel horizontal code scrolling
+        if (Math.abs(ev.deltaY) < 0.5) return;
+
+        let dy = ev.deltaY;
+        if (ev.deltaMode === 1) dy *= 24;
+        else if (ev.deltaMode === 2) dy *= scroller.clientHeight;
+
+        const dir: -1 | 1 = dy > 0 ? 1 : -1;
+        const absDy = Math.abs(dy);
+        const now = performance.now();
+        const gap = now - lastWheelAt;
+        const prevAbsDy = lastAbsDy;
+        lastWheelAt = now;
+        lastAbsDy = absDy;
+
+        // Check inertia lock BEFORE inside-section scrolling so leftover momentum
+        // never bleeds into the newly entered section, while releasing cleanly on pause,
+        // direction reversal, fresh acceleration (after cooldown), or hard cap.
+        if (inertiaLockedDir === dir) {
+          const freshGesture =
+            now >= cooldownUntil &&
+            (gap >= INERTIA_GAP_MS || absDy > prevAbsDy + 4 || now >= inertiaHardCapUntil);
+          if (!freshGesture) {
+            ev.preventDefault();
+            return;
+          }
+          inertiaLockedDir = 0;
+        } else if (inertiaLockedDir !== 0) {
+          // Direction reversed: release inertia lock immediately
+          inertiaLockedDir = 0;
+        }
+
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const atTop = scroller.scrollTop <= 2;
+        const atBottom = scroller.scrollTop >= maxScroll - 2;
+
+        // Priority 1: Internal scrolling inside a tall section (clamp overshoot to prevent Safari bounce)
+        if ((dir === 1 && !atBottom) || (dir === -1 && !atTop)) {
+          if (charge !== 0) resetCharge();
+          const projected = scroller.scrollTop + dy;
+          if (!scroller.contains(ev.target as Node)) {
+            scroller.scrollTop = Math.max(0, Math.min(maxScroll, projected));
+            ev.preventDefault();
+            return;
+          }
+          if (dir === 1 && projected >= maxScroll) {
+            scroller.scrollTop = maxScroll;
+            ev.preventDefault();
+          } else if (dir === -1 && projected <= 0) {
+            scroller.scrollTop = 0;
+            ev.preventDefault();
+          }
+          return;
+        }
+
+        // Priority 2: Boundary with no adjacent section -> prevent Safari rubber-band overscroll
+        if ((dir === 1 && activeIndex >= total - 1) || (dir === -1 && activeIndex <= 0)) {
+          ev.preventDefault();
+          if (charge !== 0) resetCharge();
+          return;
+        }
+
+        // At a valid section boundary: charge bottom progress bar
+        ev.preventDefault();
+
+        if (now < cooldownUntil) {
+          return;
+        }
+
+        activeThreshold = WHEEL_THRESHOLD;
+        const clampedMag = Math.min(MAX_DELTA, absDy);
+        if (chargeDir !== 0 && chargeDir !== dir) {
+          charge = 0;
+        }
+        chargeDir = dir;
+        charge += dir * clampedMag;
+
+        if (dir === 1 && charge >= WHEEL_THRESHOLD) {
+          goTo(activeIndex + 1, { updateHash: true, scrollPos: "top", fromWheelDir: 1 });
+          return;
+        }
+        if (dir === -1 && charge <= -WHEEL_THRESHOLD) {
+          goTo(activeIndex - 1, { updateHash: true, scrollPos: "bottom", fromWheelDir: -1 });
+          return;
+        }
+
+        renderCharge();
+        scheduleDecay();
+      },
+      { passive: false }
+    );
+
+    // iPad landscape / touch screen pull-to-advance on .split-right (>= 64rem)
+    let touchActive = false;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchLastY = 0;
+    let touchHorizontal = false;
+    let touchPulling = false;
+    let touchFlipped = false;
+    let touchStartedAtTop = false;
+    let touchStartedAtBottom = false;
+
+    rightPane.addEventListener(
+      "touchstart",
+      (ev) => {
+        if (!desktopMQ.matches) return;
+        if (ev.touches.length !== 1) {
+          touchActive = false;
+          if (touchPulling) resetCharge();
+          touchPulling = false;
+          return;
+        }
+        const t = ev.touches[0];
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        touchActive = true;
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+        touchLastY = t.clientY;
+        touchHorizontal = false;
+        touchPulling = false;
+        touchFlipped = false;
+        touchStartedAtTop = scroller.scrollTop <= 2;
+        touchStartedAtBottom = scroller.scrollTop >= maxScroll - 2;
+      },
+      { passive: true }
+    );
+
+    rightPane.addEventListener(
+      "touchmove",
+      (ev) => {
+        if (!desktopMQ.matches || !touchActive) return;
+        if (ev.touches.length !== 1) {
+          touchActive = false;
+          if (touchPulling) resetCharge();
+          touchPulling = false;
+          return;
+        }
+
+        const t = ev.touches[0];
+        const curX = t.clientX;
+        const curY = t.clientY;
+        const dy = touchLastY - curY; // > 0 when dragging finger UP (scroll down / next)
+        touchLastY = curY;
+
+        // Once flipped during this drag, eat remaining movement until finger lifts
+        if (touchFlipped) {
+          ev.preventDefault();
+          return;
+        }
+
+        // Preserve horizontal drags inside code/install bars when not already pulling vertically
+        if (!touchPulling) {
+          const totalDx = Math.abs(curX - touchStartX);
+          const totalDy = Math.abs(curY - touchStartY);
+          if (touchHorizontal || (totalDx > 6 && totalDx > totalDy * 1.2)) {
+            touchHorizontal = true;
+            return;
+          }
+        }
+
+        if (Math.abs(dy) < 0.5) return;
+
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const atTop = scroller.scrollTop <= 2;
+        const atBottom = scroller.scrollTop >= maxScroll - 2;
+
+        // If already pulling a charge, allow pulling back to cancel smoothly
+        if (touchPulling) {
+          ev.preventDefault();
+          activeThreshold = TOUCH_THRESHOLD;
+          const prevDir = chargeDir;
+          charge += dy;
+
+          // If user pulled back past 0, cancel pull cleanly
+          if ((prevDir === 1 && charge <= 0) || (prevDir === -1 && charge >= 0)) {
+            touchPulling = false;
+            resetCharge();
+            return;
+          }
+
+          if (prevDir === 1 && charge >= TOUCH_THRESHOLD) {
+            touchFlipped = true;
+            touchPulling = false;
+            goTo(activeIndex + 1, { updateHash: true, scrollPos: "top" });
+            return;
+          }
+          if (prevDir === -1 && charge <= -TOUCH_THRESHOLD) {
+            touchFlipped = true;
+            touchPulling = false;
+            goTo(activeIndex - 1, { updateHash: true, scrollPos: "bottom" });
+            return;
+          }
+
+          renderCharge();
+          return;
+        }
+
+        const dir: -1 | 1 = dy > 0 ? 1 : -1;
+
+        // Only start a boundary pull when the gesture began at that boundary
+        // (prevents un-cancellable iOS Safari momentum from bleeding into the next section)
+        if ((dir === 1 && (!atBottom || !touchStartedAtBottom)) || (dir === -1 && (!atTop || !touchStartedAtTop))) {
+          return;
+        }
+
+        // At top of Page 1 dragging down or bottom of last page dragging up -> stop iPad Safari rubber-band
+        if ((dir === 1 && activeIndex >= total - 1) || (dir === -1 && activeIndex <= 0)) {
+          ev.preventDefault();
+          return;
+        }
+
+        // Start boundary pull-to-advance
+        ev.preventDefault();
+        touchPulling = true;
+        activeThreshold = TOUCH_THRESHOLD;
+        chargeDir = dir;
+        charge = dy;
+        renderCharge();
+      },
+      { passive: false }
+    );
+
+    const endTouch = () => {
+      if (!touchActive) return;
+      touchActive = false;
+      if (touchPulling && !touchFlipped) {
+        const ratio = Math.abs(charge) / TOUCH_THRESHOLD;
+        const dir = chargeDir;
+        touchPulling = false;
+        if (ratio >= 0.75 && dir === 1 && activeIndex < total - 1) {
+          goTo(activeIndex + 1, { updateHash: true, scrollPos: "top" });
+          return;
+        }
+        if (ratio >= 0.75 && dir === -1 && activeIndex > 0) {
+          goTo(activeIndex - 1, { updateHash: true, scrollPos: "bottom" });
+          return;
+        }
+        resetCharge();
+      } else {
+        touchPulling = false;
+      }
+      touchFlipped = false;
+    };
+
+    rightPane.addEventListener("touchend", endTouch, { passive: true });
+    rightPane.addEventListener("touchcancel", () => {
+      touchActive = false;
+      touchPulling = false;
+      touchFlipped = false;
+      resetCharge();
+    }, { passive: true });
+
+    // Left rail Safari/iPad boundary overscroll guards (wheel + touch)
+    if (railBody) {
+      railBody.addEventListener(
+        "wheel",
+        (ev) => {
+          if (!desktopMQ.matches) return;
+          if (ev.ctrlKey) return;
+          if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return;
+          const maxScroll = Math.max(0, railBody.scrollHeight - railBody.clientHeight);
+          if (maxScroll <= 1) {
+            ev.preventDefault();
+            return;
+          }
+          if ((ev.deltaY < 0 && railBody.scrollTop <= 0) || (ev.deltaY > 0 && railBody.scrollTop >= maxScroll)) {
+            ev.preventDefault();
+          }
+        },
+        { passive: false }
+      );
+
+      let railTouchY = 0;
+      let railTouchX = 0;
+      railBody.addEventListener(
+        "touchstart",
+        (ev) => {
+          if (ev.touches.length !== 1) return;
+          railTouchX = ev.touches[0].clientX;
+          railTouchY = ev.touches[0].clientY;
+        },
+        { passive: true }
+      );
+      railBody.addEventListener(
+        "touchmove",
+        (ev) => {
+          if (!desktopMQ.matches || ev.touches.length !== 1) return;
+          const curX = ev.touches[0].clientX;
+          const curY = ev.touches[0].clientY;
+          const dx = Math.abs(curX - railTouchX);
+          const dy = railTouchY - curY; // > 0 dragging up (scroll down)
+          railTouchX = curX;
+          railTouchY = curY;
+          if (dx > Math.abs(dy) * 1.2) return; // preserve horizontal InstallBar scroll
+          const maxScroll = Math.max(0, railBody.scrollHeight - railBody.clientHeight);
+          if (maxScroll <= 1) {
+            ev.preventDefault();
+            return;
+          }
+          if ((dy < 0 && railBody.scrollTop <= 0) || (dy > 0 && railBody.scrollTop >= maxScroll)) {
+            ev.preventDefault();
+          }
+        },
+        { passive: false }
+      );
+    }
+
+    // Sync animation visibility when crossing the 64rem breakpoint
+    desktopMQ.addEventListener("change", (e) => {
+      resetCharge();
+      if (e.matches) {
+        sections.forEach((sec, idx) => notifySectionDiagrams(sec, idx === activeIndex));
+      } else {
+        sections.forEach((sec) => notifySectionDiagrams(sec, true));
+      }
+    });
+
+    // Respect reduced motion on progress bar CSS transitions
+    if (reducedMQ.matches && progressBar) {
+      progressBar.style.transition = "none";
+    }
+  }
+</script>

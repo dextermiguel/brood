@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source "../pages";
 
 :root {
   --bg-paper: #f6f4ef;
@@ -6,7 +7,7 @@
   --fg-ink: #121215;
   --fg-ink-muted: #57554f;
   --bd-rule: #dbd7cd;
-  --accent-vermilion: #d93821;
+  --accent-vermilion: #c23019;
   --accent-moss: #3f7540;
   --syn-comment: #76736b;
   --syn-string: #9a4f12;
@@ -90,6 +91,13 @@
 
   code, pre {
     font-family: var(--font-mono);
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
+
+  .font-mono {
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
   }
 }
 
@@ -114,3 +122,281 @@
 :root[data-theme="dark"] .icon-sun { display: inline-flex; }
 :root[data-theme="dark"] .mark-light,
 :root[data-theme="dark"] .icon-moon { display: none; }
+
+/* Markdown page prose (scoped out of .not-prose figures & diagrams) */
+.md-prose > :first-child {
+  margin-top: 0;
+}
+
+.md-prose h1:where(:not(.not-prose, .not-prose *)) {
+  font-size: 1.9375rem;
+  line-height: 1.12;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+  color: var(--fg-ink);
+}
+
+@media (min-width: 640px) {
+  .md-prose h1:where(:not(.not-prose, .not-prose *)) {
+    font-size: 2.375rem;
+  }
+}
+
+.md-prose h1:where(:not(.not-prose, .not-prose *)) + p:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 1.125rem;
+  font-size: 1rem;
+  line-height: 1.65;
+  color: color-mix(in srgb, var(--fg-ink) 76%, var(--bg-paper));
+}
+
+@media (min-width: 640px) {
+  .md-prose h1:where(:not(.not-prose, .not-prose *)) + p:where(:not(.not-prose, .not-prose *)) {
+    font-size: 1.0625rem;
+  }
+}
+
+.md-prose h2:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 2.25rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--bd-rule);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--fg-ink);
+}
+
+@media (min-width: 640px) {
+  .md-prose h2:where(:not(.not-prose, .not-prose *)) {
+    font-size: 1rem;
+  }
+}
+
+.md-prose h3:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 1.5rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg-ink);
+}
+
+.md-prose p:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 0.75rem;
+  font-size: 0.90625rem;
+  line-height: 1.68;
+  color: var(--fg-ink-muted);
+}
+
+@media (min-width: 640px) {
+  .md-prose p:where(:not(.not-prose, .not-prose *)) {
+    font-size: 0.9375rem;
+  }
+}
+
+.md-prose a:where(:not(.not-prose, .not-prose *)) {
+  color: var(--fg-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--bd-rule);
+  text-underline-offset: 3px;
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+
+.md-prose a:where(:not(.not-prose, .not-prose *)):hover {
+  text-decoration-color: var(--fg-ink);
+}
+
+.md-prose strong:where(:not(.not-prose, .not-prose *)) {
+  font-weight: 600;
+  color: var(--fg-ink);
+}
+
+.md-prose ul:where(:not(.not-prose, .not-prose *)),
+.md-prose ol:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 0.75rem;
+  padding-left: 1.25rem;
+  color: var(--fg-ink-muted);
+  font-size: 0.90625rem;
+  line-height: 1.68;
+}
+
+.md-prose ul:where(:not(.not-prose, .not-prose *)) { list-style-type: disc; }
+.md-prose ol:where(:not(.not-prose, .not-prose *)) { list-style-type: decimal; }
+
+.md-prose li:where(:not(.not-prose, .not-prose *)) + li:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 0.35rem;
+}
+
+.md-prose :not(pre) > code:where(:not(.not-prose, .not-prose *)) {
+  font-size: 0.85em;
+  color: var(--fg-ink);
+}
+
+.md-prose pre:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 1rem;
+  overflow-x: auto;
+  border-radius: 0.375rem;
+  border: 1px solid var(--bd-rule);
+  background-color: color-mix(in srgb, var(--bg-paper-2) 70%, transparent);
+  padding: 0.75rem 1rem;
+  font-size: 0.75rem;
+  line-height: 1.5rem;
+  color: var(--fg-ink);
+}
+
+@media (min-width: 640px) {
+  .md-prose pre:where(:not(.not-prose, .not-prose *)) {
+    font-size: 0.78125rem;
+  }
+}
+
+.md-prose blockquote:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 1rem;
+  border-left: 2px solid var(--bd-rule);
+  padding-left: 1rem;
+  color: var(--fg-ink-muted);
+  font-style: italic;
+}
+
+.md-prose hr:where(:not(.not-prose, .not-prose *)) {
+  margin: 2rem 0;
+  border: 0;
+  border-top: 1px solid var(--bd-rule);
+}
+
+.md-prose table:where(:not(.not-prose, .not-prose *)) {
+  margin-top: 1rem;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.md-prose th:where(:not(.not-prose, .not-prose *)),
+.md-prose td:where(:not(.not-prose, .not-prose *)) {
+  border-bottom: 1px solid var(--bd-rule);
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  text-align: left;
+  color: var(--fg-ink-muted);
+}
+
+.md-prose th:where(:not(.not-prose, .not-prose *)) {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--fg-ink);
+}
+
+/* Shiki dual-theme colors tied to site light/dark theme */
+.astro-code,
+.astro-code span {
+  color: var(--shiki-light);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .astro-code,
+  :root:not([data-theme="light"]) .astro-code span {
+    color: var(--shiki-dark);
+  }
+}
+
+:root[data-theme="dark"] .astro-code,
+:root[data-theme="dark"] .astro-code span {
+  color: var(--shiki-dark);
+}
+
+/* Desktop full-screen split layout (>= 64rem, matching Tailwind lg:) */
+@media (min-width: 64rem) {
+  html.js .split-section[data-active="false"] {
+    display: none;
+  }
+
+  .split-section[data-active="true"] {
+    animation: split-section-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .split-section > h2:first-of-type {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+    font-size: 1.375rem;
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+  }
+
+  /* Compact, balanced hero scale inside the fixed left rail */
+  .rail-hero h1:where(:not(.not-prose, .not-prose *)) {
+    font-size: 1.4375rem;
+    line-height: 1.16;
+    letter-spacing: -0.03em;
+  }
+
+  .rail-hero h1:where(:not(.not-prose, .not-prose *)) + p:where(:not(.not-prose, .not-prose *)) {
+    margin-top: 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.6;
+  }
+
+  .rail-hero .install-bar {
+    margin-top: 1.125rem;
+  }
+
+  .rail-hero .install-bar-fade {
+    display: block;
+  }
+
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  .rail-body,
+  .split-scroller {
+    scroll-behavior: auto;
+    overscroll-behavior: none;
+    overscroll-behavior-y: none;
+    scrollbar-width: thin;
+    scrollbar-color: var(--bd-rule) transparent;
+  }
+}
+
+@media (min-width: 80rem) {
+  .rail-hero h1:where(:not(.not-prose, .not-prose *)) {
+    font-size: 1.625rem;
+  }
+}
+
+.toc-link[aria-current="location"] {
+  border-left-color: var(--accent-vermilion);
+  background-color: color-mix(in srgb, var(--bg-paper-2) 75%, transparent);
+  color: var(--fg-ink);
+  font-weight: 500;
+}
+
+.toc-link[aria-current="location"] .toc-num {
+  color: var(--accent-vermilion);
+  font-weight: 600;
+}
+
+.dock-progress {
+  transition: transform 90ms linear;
+}
+
+@keyframes split-section-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .split-section[data-active="true"] {
+    animation: none;
+  }
+
+  .dock-progress {
+    transition: none;
+  }
+}

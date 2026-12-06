@@ -1,4 +1,5 @@
 import { defineConfig } from "astro/config";
+import mdx from "@astrojs/mdx";
 import tailwindcss from "@tailwindcss/vite";
 
 const rawBase = process.env.ASTRO_BASE ?? "/";
@@ -9,6 +10,17 @@ if (base !== "/" && !base.endsWith("/")) base = `${base}/`;
 export default defineConfig({
   output: "static",
   base,
+  integrations: [mdx()],
+  markdown: {
+    shikiConfig: {
+      themes: {
+        light: "github-light",
+        dark: "github-dark",
+      },
+      defaultColor: false,
+    },
+  },
+
   server: {
     host: true,
     port: 8765,

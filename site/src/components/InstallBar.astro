@@ -1,16 +1,202 @@
 ---
 import { BRAND } from "../config/brand";
+
+interface Line {
+  prompt?: string;
+  code: string;
+  comment?: string;
+}
+
+interface Props {
+  command?: string;
+  lines?: Line[];
+  copyText?: string;
+  label?: string;
+  class?: string;
+}
+
+const {
+  command = BRAND.installCmd,
+  lines,
+  copyText,
+  label = "sh",
+  class: className = "",
+} = Astro.props;
+
+const renderedLines: Line[] = lines ?? [{ prompt: "$", code: command }];
+const textToCopy =
+  copyText ??
+  renderedLines
+    .map((l) => (l.comment ? `${l.code} ${l.comment}` : l.code))
+    .join("\n");
+const isFramed = renderedLines.length > 1 || Boolean(renderedLines[0]?.comment);
 ---
 
-<div class="flex items-center gap-3 rounded-md border border-rule bg-paper-2/70 px-3.5 py-2.5">
-  <code class="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-xs text-ink sm:text-[13px]">
-    <span class="select-none text-vermilion">$ </span>{BRAND.installCmd}
-  </code>
-  <button
-    type="button"
-    data-copy={BRAND.installCmd}
-    class="shrink-0 cursor-pointer rounded bg-ink px-3 py-1 font-mono text-[11px] font-medium text-paper transition-colors hover:bg-vermilion"
-  >
-    Copy
-  </button>
+<div
+  class:list={[
+    "not-prose install-bar group relative rounded-md border border-rule bg-paper-2/75 transition-colors focus-within:border-ink/40",
+    isFramed ? "overflow-hidden" : "flex items-center gap-2.5 px-3 py-2 sm:gap-3 sm:px-3.5 sm:py-2.5",
+    className,
+  ]}
+  data-install-bar
+>
+  {isFramed ? (
+    <>
+      <div class="flex items-center justify-between gap-3 border-b border-rule/80 bg-paper-2/50 px-3.5 py-1.5 sm:px-4 sm:py-2">
+        <span class="font-mono text-[10.5px] text-ink-muted">{label}</span>
+        <button
+          type="button"
+          data-copy={textToCopy}
+          class="install-copy-btn inline-flex min-h-[36px] min-w-[4.75rem] shrink-0 cursor-pointer items-center justify-center rounded border border-rule bg-paper px-3 py-1 text-center font-mono text-[11px] font-medium text-ink transition-colors hover:border-ink/40 hover:bg-ink hover:text-paper lg:min-h-0 lg:px-2.5 lg:py-0.5"
+        >
+          Copy
+        </button>
+      </div>
+      <div class="relative">
+        <div class="install-bar-code space-y-1 overflow-x-auto px-3.5 py-3 pr-6 font-mono text-[11.5px] leading-[1.65] text-ink sm:px-4 sm:pr-4 sm:text-[12.5px]">
+          {renderedLines.map((line) => (
+            <div class={line.comment ? "whitespace-normal" : "whitespace-nowrap"}>
+              <span class="whitespace-nowrap">
+                {line.prompt && (
+                  <span class="mr-2 select-none text-vermilion">{line.prompt}</span>
+                )}
+                <span>{line.code}</span>
+              </span>
+              {line.comment && (
+                <span class="mt-0.5 block pl-[1.15rem] text-[10.5px] leading-[1.5] text-ink-muted sm:mt-0 sm:inline sm:pl-1.5 sm:text-[11.5px]">
+                  {line.comment}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+        <span
+          class="install-bar-fade pointer-events-none absolute inset-y-0 right-0 w-6 sm:hidden"
+          aria-hidden="true"
+        />
+      </div>
+    </>
+  ) : (
+    <>
+      <div class="relative min-w-0 flex-1">
+        <code class="install-bar-code block overflow-x-auto whitespace-nowrap pr-3 font-mono text-[11.5px] leading-6 text-ink sm:pr-0 sm:text-[13px]">
+          <span class="select-none text-vermilion">$ </span>{renderedLines[0].code}
+        </code>
+        <span
+          class="install-bar-fade pointer-events-none absolute inset-y-0 right-0 w-6 sm:hidden"
+          aria-hidden="true"
+        />
+      </div>
+      <button
+        type="button"
+        data-copy={textToCopy}
+        class="install-copy-btn inline-flex min-h-[36px] min-w-[4.75rem] shrink-0 cursor-pointer items-center justify-center rounded bg-ink px-3 py-1 text-center font-mono text-[11px] font-medium text-paper transition-colors hover:bg-vermilion lg:min-h-0"
+      >
+        Copy
+      </button>
+    </>
+  )}
+  <span class="sr-only" aria-live="polite" data-copy-live></span>
 </div>
+
+<style>
+  .install-bar {
+    box-shadow: 0 1px 0 0 color-mix(in srgb, var(--fg-ink) 5%, transparent);
+  }
+
+  .install-bar-code {
+    scrollbar-width: none;
+  }
+
+  .install-bar-code::-webkit-scrollbar {
+    display: none;
+  }
+
+  .install-bar-fade {
+    background: linear-gradient(
+      to left,
+      color-mix(in srgb, var(--bg-paper-2) 85%, var(--bg-paper)),
+      transparent
+    );
+  }
+
+  .install-copy-btn[data-copied="true"] {
+    background-color: var(--accent-moss);
+    border-color: var(--accent-moss);
+    color: var(--bg-paper);
+  }
+
+  .install-copy-btn[data-copied="error"] {
+    background-color: var(--accent-vermilion);
+    border-color: var(--accent-vermilion);
+    color: var(--bg-paper);
+  }
+</style>
+
+<script>
+  const copyFallback = (text: string): boolean => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+    return ok;
+  };
+
+  document.querySelectorAll<HTMLElement>("[data-install-bar]").forEach((bar) => {
+    const btn = bar.querySelector<HTMLButtonElement>("[data-copy]");
+    const live = bar.querySelector<HTMLElement>("[data-copy-live]");
+    if (!btn || btn.dataset.copyBound === "true") return;
+    btn.dataset.copyBound = "true";
+
+    let timer: number | undefined;
+    const defaultLabel = btn.textContent?.trim() || "Copy";
+
+    btn.addEventListener("click", async () => {
+      const value = btn.dataset.copy ?? "";
+      if (!value) return;
+
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value);
+          copied = true;
+        } else {
+          copied = copyFallback(value);
+        }
+      } catch {
+        copied = copyFallback(value);
+      }
+
+      if (copied) {
+        btn.dataset.copied = "true";
+        btn.textContent = "Copied ✓";
+        if (live) live.textContent = "Copied command to clipboard.";
+      } else {
+        btn.dataset.copied = "error";
+        btn.textContent = "Copy failed";
+        if (live) live.textContent = "Could not copy automatically. Select the command text to copy.";
+      }
+
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        delete btn.dataset.copied;
+        btn.textContent = defaultLabel;
+        if (live) live.textContent = "";
+      }, 1800);
+    });
+  });
+</script>

@@ -10,6 +10,7 @@
     "analytics": "bun run scripts/analytics.ts"
   },
   "dependencies": {
+    "@astrojs/mdx": "^4",
     "astro": "^5.16.0"
   },
   "devDependencies": {

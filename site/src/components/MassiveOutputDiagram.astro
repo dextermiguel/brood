@@ -1,0 +1,304 @@
+---
+// Height-constrained animation of a single tool call (call_04) returning a massive
+// flood of noisy log/test output, climbing toward 42k tok and threading into PruneDiagram below.
+// Pauses offscreen via IntersectionObserver and sleeps during the 2.6s hold (no idle rAF spin).
+const logLines = [
+  { kind: "cmd", text: "$ mix test --trace" },
+  { kind: "muted", text: "Compiling 47 files (.ex) — generated brood app" },
+  { kind: "warn", text: "warning: variable \"conn\" is unused (lib/brood/server/router.ex:84)" },
+  { kind: "muted", text: "12:04:11.008 [debug] QUERY OK db=0.8ms queue=0.1ms idle=992ms" },
+  { kind: "muted", text: "SELECT m0.\"id\", m0.\"path\", m0.\"sha\", m0.\"ts\" FROM \"mutations\" AS m0" },
+  { kind: "muted", text: "12:04:11.019 [debug] GenServer Brood.Server.Session #PID<0.412.0> handle_info/2" },
+  { kind: "muted", text: "  state: %{turn: 14, tokens: 18420, cache_read: 14200, provider: :anthropic}" },
+  { kind: "muted", text: "  payload: <<123, 34, 116, 121, 112, 101, 34, 58, 34, 100, 101, 108, 116, 97...>>" },
+  { kind: "muted", text: "12:04:11.044 [info] Brood.Server.TranscriptTest" },
+  { kind: "muted", text: "  * test appends tool_result frame with metadata (14.2ms)" },
+  { kind: "muted", text: "  * test replays 400-line JSONL log without drift (88.6ms)" },
+  { kind: "muted", text: "12:04:11.138 [debug] HTTP/2 200 OK x-request-id=req_01J9XK2M8Q9P04V7N5" },
+  { kind: "muted", text: "  headers: [{\"content-type\", \"text/event-stream\"}, {\"cf-ray\", \"8f3a91c0-SJC\"}]" },
+  { kind: "muted", text: "  chunk[001]: data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"...\"}}" },
+  { kind: "muted", text: "  chunk[002]: data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"...\"}}" },
+  { kind: "muted", text: "  chunk[003]: data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"...\"}}" },
+  { kind: "warn", text: "12:04:11.290 [warning] Retrying transient socket read (attempt 1/3, 40ms)" },
+  { kind: "muted", text: "12:04:11.334 [debug] Supervisor Brood.Server.Supervisor started child #PID<0.519.0>" },
+  { kind: "muted", text: "  child_spec: %{id: Brood.Server.Worker, restart: :transient, shutdown: 5000}" },
+  { kind: "muted", text: "12:04:11.401 [debug] Eval sandbox captured 18,940 bytes from stdout fd=1" },
+  { kind: "muted", text: "  trace[048]: (elixir 1.20.2) lib/enum.ex:987: Enum.\"-each/2-lists^foreach/1-0-\"/2" },
+  { kind: "muted", text: "  trace[049]: (brood 0.6.12) lib/brood/server/repl.ex:214: Brood.Server.Repl.eval/3" },
+  { kind: "muted", text: "  trace[050]: (stdlib 6.2) gen_server.erl:2345: :gen_server.try_handle_call/4" },
+  { kind: "muted", text: "12:04:11.498 [debug] QUERY OK db=1.4ms queue=0.3ms idle=814ms" },
+  { kind: "muted", text: "SELECT p0.\"id\", p0.\"role\", p0.\"content\" FROM \"events\" AS p0 LIMIT 500" },
+  { kind: "muted", text: "  row[001..250]: %{\"bytes\" => 4120, \"call_id\" => \"call_04\", \"pruned\" => false}" },
+  { kind: "muted", text: "  row[251..500]: %{\"bytes\" => 6890, \"call_id\" => \"call_04\", \"pruned\" => false}" },
+  { kind: "warn", text: "12:04:11.612 [warning] Output buffer exceeded 64 KB; continuing stream..." },
+  { kind: "muted", text: "12:04:11.645 [debug] Brood.Server.MeshTest — broadcasting roster heartbeat (node=dev)" },
+  { kind: "muted", text: "  peers: [\"work-laptop\", \"build-box\"] latency_ms: %{dev: 0.4, build: 11.2}" },
+  { kind: "muted", text: "  frames_rx: 4102 frames_tx: 4099 bytes_total: 168420" },
+  { kind: "muted", text: "12:04:11.790 [debug] Dumping raw stderr capture (lines 1,201..1,840)..." },
+  { kind: "muted", text: "  [stderr] +0.012s spawn_port /usr/bin/git status --porcelain=v2 --branch" },
+  { kind: "muted", text: "  [stderr] +0.029s spawn_port /usr/bin/git diff --stat HEAD" },
+  { kind: "muted", text: "  [stderr] +0.088s beam.smp scheduler[4] gc_minor reclaimed=1428 words" },
+  { kind: "muted", text: "  [stderr] +0.114s beam.smp scheduler[7] gc_major reclaimed=9842 words" },
+  { kind: "muted", text: "Finished in 4.8 seconds (1.9s async, 2.9s sync) — 142 tests, 0 failures" },
+  { kind: "alert", text: "<tool-context call_id=\"call_04\" tokens=\"42,180\" />" },
+];
+---
+
+<figure
+  class="not-prose massive-output-diagram mt-5 rounded-md border border-rule bg-paper-2/55 p-4 sm:p-5"
+  data-massive-output
+>
+  <div class="mb-2.5 flex items-center justify-between gap-2 font-mono text-[11px]">
+    <div class="flex min-w-0 items-center gap-1.5">
+      <span class="shrink-0 font-medium text-ink">elixir_repl</span>
+      <span class="shrink-0 rounded border border-vermilion/40 bg-vermilion/8 px-1.5 py-0.25 text-[10px] text-vermilion">
+        call_04
+      </span>
+      <span class="truncate text-ink-muted">Brood.sh("mix test --trace")</span>
+    </div>
+    <span
+      class="shrink-0 font-semibold tabular-nums text-vermilion whitespace-nowrap"
+      data-massive-tok
+      aria-hidden="true"
+    >
+      42k tok
+    </span>
+  </div>
+
+  <!-- Height-constrained viewport clipping the log flood -->
+  <div
+    class="relative h-44 overflow-hidden rounded border border-rule bg-paper sm:h-48"
+    role="img"
+    aria-label="Height-constrained tool output from call_04 overflowing with 1,840 lines of raw mix test logs totaling 42,180 tokens"
+  >
+    <div
+      class="massive-track px-3 py-2.5 font-mono text-[10.5px] leading-[1.48] sm:text-[11px]"
+      data-massive-track
+      aria-hidden="true"
+    >
+      {logLines.map((line) => (
+        <div
+          class:list={[
+            "truncate",
+            line.kind === "cmd" && "font-medium text-ink",
+            line.kind === "warn" && "text-vermilion",
+            line.kind === "alert" && "mt-1 font-medium text-vermilion",
+            line.kind === "muted" && "text-ink-muted",
+          ]}
+        >
+          {line.text}
+        </div>
+      ))}
+    </div>
+
+    <div
+      class="massive-fade-top pointer-events-none absolute inset-x-0 top-0 h-5 opacity-0 transition-opacity duration-200"
+      data-massive-fade-top
+      aria-hidden="true"
+    />
+    <div
+      class="massive-fade-bottom pointer-events-none absolute inset-x-0 bottom-0 h-8"
+      aria-hidden="true"
+    />
+  </div>
+
+  <!-- Thin context pressure bar -->
+  <div class="mt-2.5 h-[2px] w-full overflow-hidden rounded-full bg-rule" aria-hidden="true">
+    <div
+      class="h-full origin-left bg-vermilion"
+      data-massive-bar
+      style="transform: scaleX(1);"
+    />
+  </div>
+
+  <figcaption class="mt-3 border-t border-rule pt-3 font-mono text-[11px] text-ink-muted">
+    <div class="truncate tabular-nums" data-massive-meta>
+      1,840 lines · raw log dump sitting in context
+    </div>
+    <div
+      class="massive-tag mt-1 overflow-x-auto whitespace-nowrap tabular-nums text-[9.5px] text-ink sm:text-[10.5px]"
+      data-massive-tag
+    >
+      &lt;tool-context call_id="call_04" tokens="42,180" /&gt;
+    </div>
+  </figcaption>
+</figure>
+
+<style>
+  .massive-track {
+    will-change: transform;
+  }
+
+  .massive-fade-top {
+    background: linear-gradient(to bottom, var(--bg-paper), transparent);
+  }
+
+  .massive-fade-bottom {
+    background: linear-gradient(to top, var(--bg-paper), transparent);
+  }
+
+  .massive-tag {
+    scrollbar-width: none;
+  }
+
+  .massive-tag::-webkit-scrollbar {
+    display: none;
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-massive-output]").forEach((root) => {
+    const track = root.querySelector<HTMLElement>("[data-massive-track]");
+    const tokEl = root.querySelector<HTMLElement>("[data-massive-tok]");
+    const barEl = root.querySelector<HTMLElement>("[data-massive-bar]");
+    const metaEl = root.querySelector<HTMLElement>("[data-massive-meta]");
+    const tagEl = root.querySelector<HTMLElement>("[data-massive-tag]");
+    const fadeTop = root.querySelector<HTMLElement>("[data-massive-fade-top]");
+    const viewport = track?.parentElement ?? null;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (!track || !viewport) return;
+
+    const STREAM_MS = 4600;
+    const HOLD_MS = 2600;
+
+    let rafId: number | null = null;
+    let holdTimer: number | null = null;
+    let running = false;
+    let startTime = 0;
+
+    let prevTok = "";
+    let prevMeta = "";
+    let prevTag = "";
+    let prevFade = "";
+
+    const maxOffset = () => Math.max(0, track.scrollHeight - viewport.clientHeight + 8);
+
+    const formatTok = (progress: number) => {
+      const k = Math.max(0.4, progress * 42);
+      return k >= 10 ? `${Math.round(k)}k tok` : `${k.toFixed(1)}k tok`;
+    };
+
+    const renderProgress = (p: number) => {
+      const clamped = Math.max(0, Math.min(1, p));
+      const eased = clamped < 0.15
+        ? (clamped / 0.15) * 0.08
+        : 0.08 + ((clamped - 0.15) / 0.85) * 0.92;
+
+      const offset = maxOffset() * eased;
+      track.style.transform = `translateY(${-offset.toFixed(1)}px)`;
+
+      const nextFade = offset > 4 ? "1" : "0";
+      if (fadeTop && nextFade !== prevFade) {
+        prevFade = nextFade;
+        fadeTop.style.opacity = nextFade;
+      }
+
+      if (barEl) {
+        barEl.style.transform = `scaleX(${Math.max(0.03, clamped).toFixed(3)})`;
+      }
+
+      const nextTok = clamped >= 0.99 ? "42k tok" : formatTok(clamped);
+      if (tokEl && nextTok !== prevTok) {
+        prevTok = nextTok;
+        tokEl.textContent = nextTok;
+      }
+
+      // Quantize tag and line updates to ~20 steps/sec during stream to avoid per-frame formatting overhead
+      const bucket = clamped >= 0.99 ? 100 : Math.floor(clamped * 100);
+      const exactTok = bucket === 100 ? 42180 : Math.max(410, Math.round((bucket / 100) * 42180));
+      const nextTag = `<tool-context call_id="call_04" tokens="${exactTok.toLocaleString("en-US")}" />`;
+      if (tagEl && nextTag !== prevTag) {
+        prevTag = nextTag;
+        tagEl.textContent = nextTag;
+      }
+
+      const nextMeta =
+        bucket === 100
+          ? "1,840 lines · raw log dump sitting in context"
+          : `${Math.max(12, Math.round((bucket / 100) * 1840)).toLocaleString("en-US")} lines · streaming raw tool output…`;
+      if (metaEl && nextMeta !== prevMeta) {
+        prevMeta = nextMeta;
+        metaEl.textContent = nextMeta;
+      }
+    };
+
+    const stop = () => {
+      running = false;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (holdTimer !== null) {
+        window.clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+    };
+
+    const tick = (now: number) => {
+      if (!running) return;
+      const elapsed = now - startTime;
+      if (elapsed >= STREAM_MS) {
+        renderProgress(1);
+        rafId = null;
+        holdTimer = window.setTimeout(() => {
+          holdTimer = null;
+          if (!running) return;
+          startTime = performance.now();
+          rafId = window.requestAnimationFrame(tick);
+        }, HOLD_MS);
+        return;
+      }
+      renderProgress(elapsed / STREAM_MS);
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const start = () => {
+      if (running) return;
+      running = true;
+      startTime = performance.now();
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    if (reduced) {
+      renderProgress(1);
+      return;
+    }
+
+    let inView = !("IntersectionObserver" in window);
+    let sectionActive = true;
+
+    const syncRun = () => {
+      if (inView && sectionActive) {
+        start();
+      } else {
+        stop();
+        renderProgress(1);
+      }
+    };
+
+    root.addEventListener("brood:visibility", (ev) => {
+      sectionActive = Boolean((ev as CustomEvent<{ active: boolean }>).detail?.active);
+      if (!sectionActive) {
+        stop();
+        renderProgress(1);
+      } else if (inView) {
+        stop();
+        start();
+      }
+    });
+
+    if ("IntersectionObserver" in window) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          syncRun();
+        },
+        { threshold: 0.1 }
+      );
+      obs.observe(root);
+    } else {
+      syncRun();
+    }
+  });
+</script>

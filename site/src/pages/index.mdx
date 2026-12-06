@@ -1,0 +1,141 @@
+---
+layout: ../layouts/Page.astro
+---
+import InstallBar from "../components/InstallBar.astro";
+import ReplBootDiagram from "../components/ReplBootDiagram.astro";
+import ReplAssignDiagram from "../components/ReplAssignDiagram.astro";
+import ReplRenameDiagram from "../components/ReplRenameDiagram.astro";
+import BroodChainDiagram from "../components/BroodChainDiagram.astro";
+import MassiveOutputDiagram from "../components/MassiveOutputDiagram.astro";
+import PruneDiagram from "../components/PruneDiagram.astro";
+import ProviderSwarmDiagram from "../components/ProviderSwarmDiagram.astro";
+import ExtensionArchDiagram from "../components/ExtensionArchDiagram.astro";
+
+# Brood Agent is an extensible RLM code-mode harness.
+
+All tool calls run through a single tool with access to a [REPL](https://en.wikipedia.org/wiki/Read%E2%80%93eval%E2%80%93print_loop), which gives agents access to manage their context in the middle of a conversation.
+
+<InstallBar class="mt-6" />
+
+<div class="not-prose mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-ink-muted">
+  <span>macOS &amp; Linux</span>
+  <span aria-hidden="true">·</span>
+  <span>MIT License</span>
+</div>
+
+<div class="not-prose mt-4 border-l-2 border-rule pl-3 text-[12.5px] leading-relaxed text-ink-muted sm:text-[13px]">
+  Only a TUI is available now, but web and desktop surfaces are planned.
+</div>
+
+## Why Brood Agent?
+
+[The idea of RLM](https://alexzhang13.github.io/blog/2025/rlm/) has fascinated me since its proposal, but I didn't really have a harness to put those ideas into practice. So I built Brood Agent and have been using it as my daily driver for months.
+
+It:
+
+1. Gives LLM agents an Elixir REPL and **one tool** to access it: `elixir_repl`
+2. Runs a persistent daemon so you can access it from anywhere
+3. Provides agentic patterns, such as subagents, as first class citizens through the `Brood` API
+
+### How does it work?
+
+Every agent gets its own REPL. If you're new to REPLs, the simplest way to picture it is typing `bun` or `node` or **`iex`** (Elixir's REPL) into your terminal and being dropped into an interactive environment:
+
+<ReplBootDiagram />
+
+Once you're here, you can do things like assign values to variables:
+
+<ReplAssignDiagram />
+
+And perform actions, like renaming files:
+
+<ReplRenameDiagram />
+
+**This is the same thing Brood Agent does, but for every agent.** Agents are spun up with their own REPL and a rich Elixir (and Brood) API.
+
+## The power of Elixir in every tool call
+
+Elixir was a natural fit for a harness for several reasons:
+
+1. It supports dynamic runtime evaluation, so it's possible for an LLM to express intent in raw code.
+1. The language and API are expansive, so the agent can get creative in how it evaluates commands. An example: opening persistent SSH connections.
+1. It runs on BEAM, which allowed me to create a fault tolerant and supervised daemon that I can access from any surface.
+
+With a dedicated `Brood` API, the agent can now perform and chain operations with Elixir's expressiveness:
+
+<BroodChainDiagram />
+
+## Built for lower API costs
+
+Because `elixir_repl` always returns the output of the evaluation, agents can decide what to include in their outputs in tool calls.
+
+I take this a step further by providing agents the ability to modify their own conversations. Essentially, all conversations sent to model providers are actually **projections** on top of raw JSONL. In a nutshell, this means that agents can pick and choose what to send.
+
+For instance, say that a tool call results in a massive amount of output:
+
+<MassiveOutputDiagram />
+
+Agents can now mark certain tool calls as "pruned" using the `Brood.prune` API. These tool calls do not get sent in the projection. 
+
+<PruneDiagram />
+
+This allows the agent to proactively manage its context, resulting in significant token savings.
+
+## First-class support for every provider
+
+I didn't just want this to be my test bed for RLM. I wanted to prove that RLM was possible as a daily driver. To accomplish this, I needed the harness to be able to do the same things other harnesses do, or better, such as being model agnostic, and allowing the use of subagents.
+
+So I made Brood Agent so that you can both run local models using tools like Ollama or llama.cpp, but also your subscriptions such as Claude Code, Codex, Antigravity. This means you can easily have an orchestrator that runs on the latest Opus model, while spinning up subagents on your local model.
+
+<ProviderSwarmDiagram />
+
+When you install Brood Agent, it automatically picks up your existing API keys in the environment and detects what CLI tools you have installed. And switching models mid-conversation is (usually) seamless between providers.
+
+## Extensibility
+
+Because Brood Agent is built on Elixir, we can take advantage of some Elixir features, like hot swapping modules. This allowed me to implement and iterate on an extension system. And you can take advantage of these features too.
+
+As an example, the background task and scheduler modules are built on top of the extension system. As I found issues with these modules, I asked the agents to fix these issues, and then restart the modules on the fly.
+
+<ExtensionArchDiagram />
+
+This has other added benefits, like being able to setup and modify MCP servers without exiting the daemon. And because the source code for Brood Agent is available to the agent, it can diagnose and correct issues within Brood Agent.
+
+### Open-source
+
+The harness is MIT licensed and open source so feel free to look around. Brood Agent is also set up with feedback tooling so you can open GitHub Issues using agents.
+
+Here are the providers Brood Agent currently supports:
+
+- **APIs:** Anthropic · OpenAI · Google · xAI · OpenRouter · Fireworks · Meta · Z.ai · Tinfoil (with secure enclave)
+- **Local:** Ollama · llama.cpp · OpenAI-compatible
+- **Subscriptions:** Claude Code · Codex · Antigravity
+
+## Quickstart
+
+### Native install
+
+Prebuilt binaries are available for **macOS (Apple Silicon & Intel)** and **Linux (`x86_64`)**.
+
+<InstallBar
+  class="mt-4"
+  lines={[
+    { prompt: "$", code: "curl -fsSL https://broodagent.com/install.sh | sh" },
+    { prompt: "$", code: "brood", comment: "# picks up existing API keys & CLI logins (or: brood login)" },
+  ]}
+/>
+
+### Run the daemon in Docker
+
+Prefer to isolate the daemon in a container? Multi-arch images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/dextermiguel/brood`. Install the CLI, then run:
+
+<InstallBar
+  class="mt-4"
+  lines={[
+    { prompt: "$", code: "brood daemon setup docker", comment: "# starts ghcr.io/dextermiguel/brood:latest & connects this terminal" },
+  ]}
+/>
+
+Daemon state (agents, logins, and MCP config) persists in a `brood-state` Docker volume across container updates, and you can connect from any machine with `brood daemon connect`.
+
+There are plans to support web and desktop surfaces in the future.

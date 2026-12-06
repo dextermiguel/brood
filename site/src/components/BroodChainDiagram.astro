@@ -1,0 +1,289 @@
+---
+// Animated terminal diagram stepping through the user's 4-step Brood API chain
+// happening inside ONE `elixir_repl` tool call.
+// Auto-cycles calmly; click any step to inspect; full final state under prefers-reduced-motion.
+---
+
+<figure
+  class="not-prose brood-chain-diagram mt-5 rounded-md border border-rule bg-paper-2/55 p-4 sm:p-5"
+  data-brood-chain
+  data-step="3"
+>
+  <div class="mb-2.5 flex items-center justify-between gap-2 font-mono text-[11px]">
+    <span class="font-medium text-ink">elixir_repl</span>
+    <span class="rounded border border-moss/45 bg-moss/10 px-1.5 py-0.5 text-[10px] text-moss whitespace-nowrap">
+      1 tool call
+    </span>
+  </div>
+
+  <!-- Exact 4-step Elixir snippet (comments & code verbatim) -->
+  <div class="relative overflow-hidden rounded border border-rule bg-paper">
+  <div class="chain-code-scroll overflow-x-auto p-2 pr-5 font-mono text-[11px] leading-[1.58] sm:pr-2 sm:text-[11.5px]">
+    <div class="px-2 py-0.5 syn-comment whitespace-nowrap"># This is ONE tool call</div>
+
+    <div class="chain-block rounded px-2 py-1 transition-colors duration-200" data-chain-block="0">
+      <div class="syn-comment whitespace-nowrap"># Run a shell command and show test failures</div>
+      <div class="whitespace-nowrap text-ink">
+        &#123;out, _&#125; = <span class="syn-module">Brood</span>.sh(<span class="syn-string">"mix test --failed"</span>)
+      </div>
+    </div>
+
+    <div class="chain-block mt-1 rounded px-2 py-1 transition-colors duration-200" data-chain-block="1">
+      <div class="syn-comment whitespace-nowrap"># Grab the files that failed</div>
+      <div class="whitespace-nowrap text-ink">
+        files = <span class="syn-module">Regex</span>.scan(<span class="syn-string">~r/test\/\S+\.exs/</span>, out) |&gt; <span class="syn-module">Enum</span>.uniq()
+      </div>
+    </div>
+
+    <div class="chain-block mt-1 rounded px-2 py-1 transition-colors duration-200" data-chain-block="2">
+      <div class="syn-comment whitespace-nowrap"># For every one of those files, spawn a subagent to fix them</div>
+      <div class="whitespace-nowrap text-ink">
+        for [f] &lt;- files, do: <span class="syn-module">Brood</span>.spawn(<span class="syn-string">"implementer"</span>, <span class="syn-string">"fix #&#123;f&#125;"</span>, <span class="syn-atom">worktree:</span> <span class="syn-bool">true</span>)
+      </div>
+    </div>
+
+    <div class="chain-block mt-1 rounded px-2 py-1 transition-colors duration-200" data-chain-block="3">
+      <div class="syn-comment whitespace-nowrap"># In the tool call output, return how many agents were spawned</div>
+      <div class="whitespace-nowrap text-ink">
+        %&#123;<span class="syn-atom">spawned:</span> length(files)&#125;
+      </div>
+    </div>
+  </div>
+  <span class="chain-code-fade pointer-events-none absolute inset-y-0 right-0 w-6 sm:hidden" aria-hidden="true" />
+  </div>
+
+  <!-- Live execution tray showing what happened in this single eval -->
+  <div class="mt-3 rounded border border-rule bg-paper/85 px-3 py-2.5 font-mono text-[11px]">
+    <div class="flex items-center justify-between gap-2 text-[10.5px]">
+      <span class="chain-tray-label min-w-0 truncate text-ink-muted" data-chain-label>
+        return value · 1 tool call
+      </span>
+      <span class="chain-return shrink-0 font-semibold text-moss whitespace-nowrap" data-chain-return>
+        %&#123;spawned: 3&#125;
+      </span>
+    </div>
+
+    <!-- 3 worker / file chips -->
+    <div class="mt-2 grid gap-1.5 sm:grid-cols-3">
+      <div class="chain-chip flex items-center justify-between gap-2 rounded border border-rule bg-paper px-2.5 py-1.5 text-[10.5px] transition-all duration-300" data-chain-chip="0">
+        <span class="truncate text-ink">test/auth_test.exs</span>
+        <span class="chain-chip-badge shrink-0 text-[9.5px] text-moss" data-chip-badge="0">worktree</span>
+      </div>
+      <div class="chain-chip flex items-center justify-between gap-2 rounded border border-rule bg-paper px-2.5 py-1.5 text-[10.5px] transition-all duration-300" data-chain-chip="1">
+        <span class="truncate text-ink">test/router_test.exs</span>
+        <span class="chain-chip-badge shrink-0 text-[9.5px] text-moss" data-chip-badge="1">worktree</span>
+      </div>
+      <div class="chain-chip flex items-center justify-between gap-2 rounded border border-rule bg-paper px-2.5 py-1.5 text-[10.5px] transition-all duration-300" data-chain-chip="2">
+        <span class="truncate text-ink">test/sync_test.exs</span>
+        <span class="chain-chip-badge shrink-0 text-[9.5px] text-moss" data-chip-badge="2">worktree</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clickable step selector (matching PruneDiagram, no Pause/Replay clutter) -->
+  <figcaption class="mt-3.5 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-rule pt-2.5 font-mono text-[11px] text-ink-muted lg:gap-y-1.5 lg:pt-3">
+    <button type="button" data-chain-btn="0" class="chain-btn cursor-pointer py-1.5 transition-colors hover:text-ink lg:py-0">
+      1. Run tests
+    </button>
+    <button type="button" data-chain-btn="1" class="chain-btn cursor-pointer py-1.5 transition-colors hover:text-ink lg:py-0">
+      2. Extract files
+    </button>
+    <button type="button" data-chain-btn="2" class="chain-btn cursor-pointer py-1.5 transition-colors hover:text-ink lg:py-0">
+      3. Spawn agents
+    </button>
+    <button type="button" data-chain-btn="3" class="chain-btn cursor-pointer py-1.5 transition-colors hover:text-ink lg:py-0">
+      4. Return summary
+    </button>
+  </figcaption>
+</figure>
+
+<style>
+.chain-code-scroll {
+    scrollbar-width: none;
+  }
+
+  .chain-code-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .chain-code-fade {
+    background: linear-gradient(to left, var(--bg-paper), transparent);
+  }
+
+  .chain-block {
+    border-left: 2px solid transparent;
+  }
+
+  [data-brood-chain][data-step="0"] [data-chain-block="0"],
+  [data-brood-chain][data-step="1"] [data-chain-block="1"],
+  [data-brood-chain][data-step="2"] [data-chain-block="2"] {
+    border-left-color: var(--accent-vermilion);
+    background-color: color-mix(in srgb, var(--accent-vermilion) 7%, transparent);
+  }
+
+  [data-brood-chain][data-step="3"] [data-chain-block="3"] {
+    border-left-color: var(--accent-moss);
+    background-color: color-mix(in srgb, var(--accent-moss) 9%, transparent);
+  }
+
+  /* Step 0: running mix test --failed — chips dimmed pending extraction */
+  [data-brood-chain][data-step="0"] .chain-chip {
+    opacity: 0.35;
+  }
+
+  /* Step 1: files extracted in vermilion highlight */
+  [data-brood-chain][data-step="1"] .chain-chip {
+    opacity: 1;
+    border-color: color-mix(in srgb, var(--accent-vermilion) 45%, var(--bd-rule));
+    background-color: color-mix(in srgb, var(--accent-vermilion) 6%, var(--bg-paper));
+  }
+
+  /* Step 2 & 3: implementers spawned in isolated worktrees */
+  [data-brood-chain][data-step="2"] .chain-chip,
+  [data-brood-chain][data-step="3"] .chain-chip {
+    opacity: 1;
+    border-color: color-mix(in srgb, var(--accent-moss) 55%, var(--bd-rule));
+    background-color: color-mix(in srgb, var(--accent-moss) 8%, var(--bg-paper));
+  }
+
+  .chain-btn[aria-current="step"] {
+    color: var(--fg-ink);
+    font-weight: 600;
+    text-decoration: underline;
+    text-decoration-color: var(--accent-vermilion);
+    text-underline-offset: 4px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chain-block,
+    .chain-chip {
+      transition: none;
+    }
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-brood-chain]").forEach((root) => {
+    const labelEl = root.querySelector<HTMLElement>("[data-chain-label]");
+    const returnEl = root.querySelector<HTMLElement>("[data-chain-return]");
+    const badges = Array.from(root.querySelectorAll<HTMLElement>("[data-chip-badge]"));
+    const btns = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-chain-btn]"));
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const specs = [
+      {
+        label: 'Brood.sh("mix test --failed")',
+        ret: "3 failures captured",
+        retTone: "text-vermilion",
+        badge: "failed",
+        badgeTone: "text-ink-muted",
+      },
+      {
+        label: "Regex.scan |> Enum.uniq()",
+        ret: "3 files matched",
+        retTone: "text-vermilion",
+        badge: "matched",
+        badgeTone: "text-vermilion",
+      },
+      {
+        label: 'Brood.spawn("implementer", …)',
+        ret: "3 workers live",
+        retTone: "text-moss",
+        badge: "worktree",
+        badgeTone: "text-moss",
+      },
+      {
+        label: "return value · 1 tool call",
+        ret: "%{spawned: 3}",
+        retTone: "text-moss",
+        badge: "worktree",
+        badgeTone: "text-moss",
+      },
+    ];
+
+    let step = reduced ? 3 : 0;
+    let manual = false;
+    let timer: number | null = null;
+
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startTimer = () => {
+      if (reduced || manual || timer !== null) return;
+      timer = window.setInterval(() => {
+        render((step + 1) % 4);
+      }, 2600);
+    };
+
+    const render = (s: number) => {
+      step = s;
+      const spec = specs[s];
+      root.dataset.step = String(s);
+
+      if (labelEl) labelEl.textContent = spec.label;
+      if (returnEl) {
+        returnEl.textContent = spec.ret;
+        returnEl.className = `chain-return shrink-0 font-semibold whitespace-nowrap ${spec.retTone}`;
+      }
+      badges.forEach((b) => {
+        b.textContent = spec.badge;
+        b.className = `chain-chip-badge shrink-0 text-[9.5px] ${spec.badgeTone}`;
+      });
+      btns.forEach((b, idx) => {
+        if (idx === s) b.setAttribute("aria-current", "step");
+        else b.removeAttribute("aria-current");
+      });
+    };
+
+    render(step);
+
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        manual = true;
+        stopTimer();
+        render(Number(btn.dataset.chainBtn ?? 0));
+      });
+    });
+
+    let inView = !("IntersectionObserver" in window);
+    let sectionActive = true;
+
+    const syncTimer = () => {
+      if (reduced) return;
+      if (inView && sectionActive && !manual) startTimer();
+      else stopTimer();
+    };
+
+    root.addEventListener("brood:visibility", (ev) => {
+      sectionActive = Boolean((ev as CustomEvent<{ active: boolean }>).detail?.active);
+      if (reduced) return;
+      if (!sectionActive) {
+        stopTimer();
+      } else {
+        manual = false;
+        stopTimer();
+        render(0);
+        if (inView) startTimer();
+      }
+    });
+
+    if (!reduced) {
+      if ("IntersectionObserver" in window) {
+        const obs = new IntersectionObserver(
+          (entries) => {
+            inView = entries.some((e) => e.isIntersecting);
+            syncTimer();
+          },
+          { threshold: 0.1 }
+        );
+        obs.observe(root);
+      } else {
+        syncTimer();
+      }
+    }
+  });
+</script>
