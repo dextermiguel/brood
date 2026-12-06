@@ -88,4 +88,92 @@ defmodule Brood.Server.WorktreeStatsTest do
       File.rm_rf!(tmp)
     end
   end
+
+  @tag :tmp_dir
+  test "capture writes zero objects to .git/objects, handles large untracked binaries, same-size edits, and renames",
+       %{tmp_dir: tmp} do
+    {_, 0} = System.cmd("git", ["init", "-q"], cd: tmp)
+    {_, 0} = System.cmd("git", ["config", "user.email", "test@example.com"], cd: tmp)
+    {_, 0} = System.cmd("git", ["config", "user.name", "Test"], cd: tmp)
+    {_, 0} = System.cmd("git", ["config", "commit.gpgsign", "false"], cd: tmp)
+
+    File.write!(Path.join(tmp, "tracked.txt"), "aaa\n")
+    {_, 0} = System.cmd("git", ["add", "tracked.txt"], cd: tmp)
+    {_, 0} = System.cmd("git", ["commit", "-q", "-m", "init"], cd: tmp)
+
+    # Large untracked binary (> 256 KB) sitting in the worktree
+    File.write!(Path.join(tmp, "big.mp4"), :binary.copy(<<0, 1, 2, 3>>, 100_000))
+
+    objects_before = Path.wildcard(Path.join(tmp, ".git/objects/??/*")) |> Enum.sort()
+
+    # 1. Capture + same-size same-second edit on already-dirty tracked file
+    File.write!(Path.join(tmp, "tracked.txt"), "bbb\n")
+    c1 = WorktreeStats.capture(tmp)
+    File.write!(Path.join(tmp, "tracked.txt"), "ccc\n")
+    c2 = WorktreeStats.capture(tmp)
+    changes1 = WorktreeStats.changes(c1, c2)
+
+    assert changes1.files_changed == 1
+
+    assert [%{path: "tracked.txt", status: "modified", added: 1, removed: 1, patch: patch}] =
+             changes1.diff
+
+    assert patch =~ "-bbb"
+    assert patch =~ "+ccc"
+
+    # 2. Exact rename detected cleanly
+    c3 = WorktreeStats.capture(tmp)
+    File.rename!(Path.join(tmp, "tracked.txt"), Path.join(tmp, "renamed.txt"))
+    c4 = WorktreeStats.capture(tmp)
+    changes2 = WorktreeStats.changes(c3, c4)
+
+    assert [%{path: "renamed.txt", status: "renamed", patch: rpatch}] = changes2.diff
+    assert rpatch =~ "rename from tracked.txt"
+    assert rpatch =~ "rename to renamed.txt"
+
+    # Zero loose objects written into .git/objects across all captures/diffs!
+    objects_after = Path.wildcard(Path.join(tmp, ".git/objects/??/*")) |> Enum.sort()
+    assert objects_after == objects_before
+  end
+
+  @tag :tmp_dir
+  test "diff_contents ignores GIT_EXTERNAL_DIFF and unborn-HEAD commit of >256 files emits no false binary diffs",
+       %{tmp_dir: tmp} do
+    # I4: external diff helper must never break unified hunk parsing
+    prev_ext = System.get_env("GIT_EXTERNAL_DIFF")
+    System.put_env("GIT_EXTERNAL_DIFF", "/bin/true")
+
+    on_exit(fn ->
+      if prev_ext,
+        do: System.put_env("GIT_EXTERNAL_DIFF", prev_ext),
+        else: System.delete_env("GIT_EXTERNAL_DIFF")
+    end)
+
+    entry =
+      Brood.Server.WorktreeDiff.diff_contents("sample.txt", {:text, "old\n"}, {:text, "new\n"})
+
+    assert %{path: "sample.txt", status: "modified", added: 1, removed: 1, patch: patch} = entry
+    assert patch =~ "-old"
+    assert patch =~ "+new"
+
+    # I5: unborn-HEAD repo with >256 staged files committed in one eval -> 0 false binary changes
+    {_, 0} = System.cmd("git", ["init", "-q"], cd: tmp)
+    {_, 0} = System.cmd("git", ["config", "user.email", "test@example.com"], cd: tmp)
+    {_, 0} = System.cmd("git", ["config", "user.name", "Test"], cd: tmp)
+    {_, 0} = System.cmd("git", ["config", "commit.gpgsign", "false"], cd: tmp)
+
+    for i <- 1..270 do
+      File.write!(Path.join(tmp, "f#{i}.txt"), "line #{i}\n")
+    end
+
+    {_, 0} = System.cmd("git", ["add", "-A"], cd: tmp)
+
+    before_commit = WorktreeStats.capture(tmp)
+    {_, 0} = System.cmd("git", ["commit", "-q", "-m", "initial bulk commit"], cd: tmp)
+    after_commit = WorktreeStats.capture(tmp)
+
+    changes = WorktreeStats.changes(before_commit, after_commit)
+    assert changes.files_changed == 0
+    assert changes.diff == []
+  end
 end

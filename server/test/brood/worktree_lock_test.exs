@@ -496,7 +496,14 @@ defmodule Brood.Server.WorktreeLockTest do
     Process.sleep(150)
 
     task_b =
-      Task.async(fn -> AgentRepl.eval(repl_b, ":b_done", fn _ -> :ok end, stats: true) end)
+      Task.async(fn ->
+        AgentRepl.eval(
+          repl_b,
+          ~s|File.write!(Path.join(project_root, "b.txt"), "ok"); :b_done|,
+          fn _ -> :ok end,
+          stats: true
+        )
+      end)
 
     assert {:ok, b_output} = Task.await(task_b, 10_000)
     assert b_output =~ ":b_done"
@@ -504,6 +511,169 @@ defmodule Brood.Server.WorktreeLockTest do
     refute b_output =~ "detached"
 
     assert {:ok, _} = Task.await(task_a, 10_000)
+  end
+
+  @tag :tmp_dir
+  test "read-only evals bypass WorktreeLock while mutating closures still capture diffs", %{
+    tmp_dir: tmp
+  } do
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      System.put_env("BROOD_STATE_DIR", Application.fetch_env!(:brood_server, :test_state_dir))
+    end)
+
+    work = Path.join(tmp, "worktree")
+    File.mkdir_p!(work)
+    git!(work, ["init", "--quiet"])
+    git!(work, ["config", "user.email", "test@example.com"])
+    git!(work, ["config", "user.name", "WorktreeLock Test"])
+    File.write!(Path.join(work, "seed.txt"), "hello\n")
+    git!(work, ["add", "seed.txt"])
+    git!(work, ["commit", "--quiet", "-m", "seed"])
+
+    a_id = "wt-hold-#{System.unique_integer([:positive])}"
+    b_id = "wt-ro-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.update(a_id, %{project_root: work})
+    :ok = AgentMetadata.update(b_id, %{project_root: work})
+
+    {:ok, repl_a} = AgentRepl.start_link(agent_id: a_id, permission_mode: "allow_all")
+    {:ok, repl_b} = AgentRepl.start_link(agent_id: b_id, permission_mode: "allow_all")
+
+    # A holds WorktreeLock for 1.2s with a mutating eval.
+    task_a =
+      Task.async(fn ->
+        AgentRepl.eval(repl_a, "Process.sleep(1_200); :a_done", fn _ -> :ok end, stats: true)
+      end)
+
+    Process.sleep(150)
+
+    # B runs a read-only eval (including defining & calling a read-only closure):
+    # it must finish in << 1s without waiting for A's WorktreeLock.
+    {ro_us, {:ok, ro_out}} =
+      :timer.tc(fn ->
+        AgentRepl.eval(
+          repl_b,
+          ~s|read_fn = fn p -> File.read!(Path.join(project_root, p)) end; read_fn.("seed.txt")|,
+          fn _ -> :ok end,
+          stats: true
+        )
+      end)
+
+    assert ro_out =~ "hello"
+    assert div(ro_us, 1000) < 600
+
+    assert {:ok, _} = Task.await(task_a, 10_000)
+
+    # A mutating closure bound in a prior mutating eval must still take the lock
+    # and capture its diff when invoked in a later eval.
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl_b,
+               ~s|writer = fn -> File.write!(Path.join(project_root, "seed.txt"), "mutated\n") end; :ok|,
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    # Structs (non-Enumerable) and improper lists in bindings must never crash contains_fun?/2.
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl_b,
+               ~s{s = URI.parse("https://example.com"); imp = [:a | :b]; imp_nil = [:a | nil]; long_list = [1, 2, 3, 4, 5, 6, 7, 8]; :ok},
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    assert {:ok, _} = AgentRepl.eval(repl_b, "writer.()", fn _ -> :ok end, stats: true)
+    stats = WorktreeLock.take_stats(b_id)
+    assert stats.files_changed == 1
+    assert [%{path: "seed.txt", status: "modified"}] = stats.diff
+  end
+
+  @tag :tmp_dir
+  test "lock bypass fails closed on struct literals, carried-over imports, IO devices, and deeply nested closures",
+       %{tmp_dir: tmp} do
+    git!(tmp, ["init", "-q"])
+    git!(tmp, ["config", "user.email", "test@example.com"])
+    git!(tmp, ["config", "user.name", "Test"])
+    File.write!(Path.join(tmp, "a.txt"), "seed\n")
+    git!(tmp, ["add", "a.txt"])
+    git!(tmp, ["commit", "-q", "-m", "init"])
+
+    id = "agent-fail-closed-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.save(id, %{id: id, project_root: tmp, permission_mode: "allow_all"})
+    {:ok, repl} = start_supervised({AgentRepl, agent_id: id, project_root: tmp})
+
+    # 1. Struct literal %File.Stream{} write must still capture diffs (I1)
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl,
+               ~S|Enum.into(["from_struct\n"], %File.Stream{path: Path.join(project_root, "struct.txt"), modes: [:binary], raw: true, line_or_bytes: :line, node: node()}); :ok|,
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    s1 = WorktreeLock.take_stats(id)
+    assert s1.files_changed == 1
+    assert [%{path: "struct.txt", status: "added"}] = s1.diff
+
+    # 2. Deeply nested function (> depth 6) fails closed and captures later call (I2)
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl,
+               ~S|deep = [[[[[[[fn -> File.write!(Path.join(project_root, "deep.txt"), "deep\n") end]]]]]]]; :ok|,
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    _ = WorktreeLock.take_stats(id)
+
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl,
+               ~S|hd(hd(hd(hd(hd(hd(hd(deep))))))).(); :ok|,
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    s2 = WorktreeLock.take_stats(id)
+    assert s2.files_changed == 1
+    assert [%{path: "deep.txt", status: "added"}] = s2.diff
+
+    # 3. Clear deep binding, then import File in one eval and call bare write!/2 in next (I1)
+    assert {:ok, _} =
+             AgentRepl.eval(repl, "deep = nil; import File; :ok", fn _ -> :ok end, stats: true)
+
+    _ = WorktreeLock.take_stats(id)
+
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl,
+               ~S|write!(Path.join(project_root, "imported.txt"), "imp\n")|,
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    s3 = WorktreeLock.take_stats(id)
+    assert s3.files_changed == 1
+    assert [%{path: "imported.txt", status: "added"}] = s3.diff
+
+    # 4. Variable-module capture (`m = File; f = &m.write!/2; f.(...)`) must fail closed on a fresh REPL
+    id2 = "agent-cap-closed-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.save(id2, %{id: id2, project_root: tmp, permission_mode: "allow_all"})
+    {:ok, repl2} = start_supervised({AgentRepl, agent_id: id2, project_root: tmp}, id: :repl_cap)
+
+    assert {:ok, _} =
+             AgentRepl.eval(
+               repl2,
+               ~S|m = File; f = &m.write!/2; f.(Path.join(project_root, "captured.txt"), "cap\n"); :ok|,
+               fn _ -> :ok end,
+               stats: true
+             )
+
+    s4 = WorktreeLock.take_stats(id2)
+    assert s4.files_changed == 1
+    assert [%{path: "captured.txt", status: "added"}] = s4.diff
   end
 
   defp capture_window(dir, lock, work) do

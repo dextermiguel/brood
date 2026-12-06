@@ -163,10 +163,452 @@ defmodule Brood.Server.AgentRepl do
        checkpoint?: checkpoint?,
        detached: %{},
        eval_timeout: Keyword.get(options, :eval_timeout, @eval_timeout),
+       unsafe_fun_bindings: false,
        permission_mode: permission_mode(options, agent_id),
        request: Keyword.get(options, :request)
      }}
   end
+
+  @safe_read_brood_funs MapSet.new([
+                          :whoami,
+                          :read,
+                          :grep,
+                          :gather,
+                          :agents,
+                          :todos,
+                          :skills,
+                          :templates,
+                          :template,
+                          :models,
+                          :extensions,
+                          :worktrees,
+                          :inbox,
+                          :secrets,
+                          :repl_failures,
+                          :job_output
+                        ])
+
+  @safe_read_file_funs MapSet.new([
+                         :read,
+                         :read!,
+                         :ls,
+                         :ls!,
+                         :stat,
+                         :stat!,
+                         :lstat,
+                         :lstat!,
+                         :exists?,
+                         :dir?,
+                         :regular?,
+                         :cwd,
+                         :cwd!,
+                         :read_link,
+                         :read_link!
+                       ])
+
+  @safe_pure_modules MapSet.new([
+                       Path,
+                       String,
+                       List,
+                       Map,
+                       MapSet,
+                       Keyword,
+                       Tuple,
+                       Integer,
+                       Float,
+                       Regex,
+                       Jason,
+                       Base,
+                       URI,
+                       Date,
+                       Time,
+                       DateTime,
+                       NaiveDateTime,
+                       Access,
+                       Bitwise,
+                       Range,
+                       Version,
+                       Inspect
+                     ])
+
+  @safe_data_structs MapSet.new([
+                       MapSet,
+                       Date,
+                       Time,
+                       DateTime,
+                       NaiveDateTime,
+                       Range,
+                       URI,
+                       Regex,
+                       Version
+                     ])
+
+  # Note: `:<-` is intentionally omitted so `for ... into:` (which can write to
+  # forged collectables) is never treated as side-effect-free. `:__aliases__` is
+  # intentionally omitted so bare module values (`m = File`) cannot be assigned.
+  @safe_local_funs MapSet.new([
+                     :__block__,
+                     :{},
+                     :<<>>,
+                     :=,
+                     :^,
+                     :|,
+                     :->,
+                     :&,
+                     :|>,
+                     :if,
+                     :unless,
+                     :case,
+                     :cond,
+                     :with,
+                     :for,
+                     :try,
+                     :fn,
+                     :"::",
+                     :\\,
+                     :..,
+                     :..//,
+                     :+,
+                     :-,
+                     :*,
+                     :/,
+                     :==,
+                     :!=,
+                     :===,
+                     :!==,
+                     :<,
+                     :>,
+                     :<=,
+                     :>=,
+                     :and,
+                     :or,
+                     :not,
+                     :&&,
+                     :||,
+                     :!,
+                     :<>,
+                     :++,
+                     :--,
+                     :in,
+                     :length,
+                     :hd,
+                     :tl,
+                     :elem,
+                     :put_elem,
+                     :tuple_size,
+                     :map_size,
+                     :byte_size,
+                     :bit_size,
+                     :abs,
+                     :div,
+                     :rem,
+                     :max,
+                     :min,
+                     :round,
+                     :trunc,
+                     :ceil,
+                     :floor,
+                     :inspect,
+                     :to_string,
+                     :to_charlist,
+                     :is_atom,
+                     :is_binary,
+                     :is_bitstring,
+                     :is_boolean,
+                     :is_float,
+                     :is_function,
+                     :is_integer,
+                     :is_list,
+                     :is_map,
+                     :is_map_key,
+                     :is_nil,
+                     :is_number,
+                     :is_pid,
+                     :is_port,
+                     :is_reference,
+                     :is_struct,
+                     :is_tuple,
+                     :get_in,
+                     :put_in,
+                     :update_in,
+                     :get_and_update_in,
+                     :pop_in,
+                     :self,
+                     :node,
+                     :sigil_s,
+                     :sigil_S,
+                     :sigil_w,
+                     :sigil_W,
+                     :sigil_r,
+                     :sigil_R,
+                     :sigil_c,
+                     :sigil_C,
+                     :sigil_D,
+                     :sigil_T,
+                     :sigil_N,
+                     :sigil_U
+                   ])
+
+  @safe_kernel_remote_funs MapSet.new([
+                             :+,
+                             :-,
+                             :*,
+                             :/,
+                             :==,
+                             :!=,
+                             :===,
+                             :!==,
+                             :<,
+                             :>,
+                             :<=,
+                             :>=,
+                             :and,
+                             :or,
+                             :not,
+                             :&&,
+                             :||,
+                             :!,
+                             :<>,
+                             :++,
+                             :--,
+                             :in,
+                             :length,
+                             :hd,
+                             :tl,
+                             :elem,
+                             :put_elem,
+                             :tuple_size,
+                             :map_size,
+                             :byte_size,
+                             :bit_size,
+                             :abs,
+                             :div,
+                             :rem,
+                             :max,
+                             :min,
+                             :round,
+                             :trunc,
+                             :ceil,
+                             :floor,
+                             :inspect,
+                             :to_string,
+                             :to_charlist,
+                             :is_atom,
+                             :is_binary,
+                             :is_bitstring,
+                             :is_boolean,
+                             :is_float,
+                             :is_function,
+                             :is_integer,
+                             :is_list,
+                             :is_map,
+                             :is_map_key,
+                             :is_nil,
+                             :is_number,
+                             :is_pid,
+                             :is_port,
+                             :is_reference,
+                             :is_struct,
+                             :is_tuple,
+                             :get_in,
+                             :put_in,
+                             :update_in,
+                             :get_and_update_in,
+                             :pop_in
+                           ])
+
+  defp read_only_eval?(source, state) do
+    not Map.get(state, :unsafe_fun_bindings, false) and
+      default_env_only?(Map.get(state, :env)) and
+      side_effect_free?(source)
+  end
+
+  defp default_env_only?(%Macro.Env{functions: fns, macros: macros, aliases: aliases}) do
+    aliases == [] and
+      Enum.all?(fns, fn {mod, _} -> mod == Kernel end) and
+      Enum.all?(macros, fn {mod, _} -> mod in [Kernel, Kernel.SpecialForms] end)
+  end
+
+  defp default_env_only?(_), do: false
+
+  defp side_effect_free?(source) when is_binary(source) do
+    case Code.string_to_quoted(source) do
+      {:ok, ast} -> safe_ast?(ast)
+      _ -> false
+    end
+  end
+
+  defp side_effect_free?(_), do: false
+
+  # Strict fail-closed AST check for bypassing WorktreeLock / WorktreeStats.
+  # Unlike DangerClassifier.review/1 (which governs approval), any unrecognised
+  # call, struct literal, or dynamic dispatch returns false so mutating evals
+  # always take the worktree lock and attribute changes.
+  defp safe_ast?({:%, _meta, [mod_ast, {:%{}, _, kvs}]}) do
+    case resolve_module_alias(mod_ast) do
+      {:ok, mod} -> MapSet.member?(@safe_data_structs, mod) and safe_ast_list?(kvs)
+      :error -> false
+    end
+  end
+
+  defp safe_ast?({:%, _, _}), do: false
+
+  # Reject map literals forging `:__struct__` keys (prevents Access/protocol
+  # dispatch to arbitrary modules via forged struct maps).
+  defp safe_ast?({:%{}, _meta, kvs}) when is_list(kvs) do
+    not has_struct_key?(kvs) and safe_ast_list?(kvs)
+  end
+
+  # Function captures `&Mod.fun/arity` and `&local/arity` must resolve to an
+  # allowlisted module/function rather than falling into the map-field branch.
+  defp safe_ast?({:&, _meta, [{:/, _, [{{:., _, [target, fun]}, _, []}, arity]}]})
+       when is_atom(fun) and is_integer(arity) and arity >= 0 do
+    case resolve_module_alias(target) do
+      {:ok, mod} -> safe_remote_call?(mod, fun, arity)
+      :error -> false
+    end
+  end
+
+  defp safe_ast?({:&, _meta, [{:/, _, [{fun, _, ctx}, arity]}]})
+       when is_atom(fun) and is_atom(ctx) and is_integer(arity) and arity >= 0 do
+    MapSet.member?(@safe_local_funs, fun)
+  end
+
+  defp safe_ast?({:&, _meta, [{:/, _, _}]}), do: false
+
+  # Anonymous calls `f.(args)` are safe only when `read_only_eval?` has already
+  # verified `unsafe_fun_bindings == false` (no closures/devices/module atoms from
+  # non-read-only evals exist in bindings) and both `callee` and `args` are safe AST.
+  defp safe_ast?({{:., _, [callee]}, _, args}) when is_list(args),
+    do: safe_ast?(callee) and safe_ast_list?(args)
+
+  # Remote call `Mod.fun(args)` or map field access `map.key` (0-arg with no_parens).
+  defp safe_ast?({{:., dot_meta, [target, fun]}, call_meta, args})
+       when is_atom(fun) and is_list(args) do
+    case resolve_module_alias(target) do
+      {:ok, mod} ->
+        safe_remote_call?(mod, fun, length(args)) and safe_ast_list?(args)
+
+      :error ->
+        # Map field access `expr.field` parses as 0-arg dot call with `no_parens: true`.
+        args == [] and
+          (Keyword.get(call_meta, :no_parens, false) or Keyword.get(dot_meta, :no_parens, false)) and
+          safe_ast?(target)
+    end
+  end
+
+  # Local call or special form `name(args)`
+  defp safe_ast?({name, _meta, args}) when is_atom(name) and is_list(args) do
+    MapSet.member?(@safe_local_funs, name) and safe_ast_list?(args)
+  end
+
+  # Local variable reference `{var, meta, context}`
+  defp safe_ast?({var, _meta, ctx}) when is_atom(var) and is_atom(ctx), do: true
+
+  # 2-tuple (e.g. keyword pair or map entry in AST)
+  defp safe_ast?({a, b}), do: safe_ast?(a) and safe_ast?(b)
+
+  # Proper or improper list in AST
+  defp safe_ast?(list) when is_list(list), do: safe_ast_list?(list)
+
+  # Literals: reject standalone module atoms (e.g. `:init`, `:file`, `:"Elixir.File"`)
+  # so a module atom cannot be bound and invoked via `x.fun` map-field syntax.
+  defp safe_ast?(lit) when is_atom(lit), do: not module_atom?(lit)
+  defp safe_ast?(lit) when is_number(lit) or is_binary(lit), do: true
+  defp safe_ast?(_), do: false
+
+  defp has_struct_key?(kvs) do
+    Enum.any?(kvs, fn
+      {:__struct__, _} -> true
+      {"__struct__", _} -> true
+      {:|, _, [_base, updates]} when is_list(updates) -> has_struct_key?(updates)
+      _ -> false
+    end)
+  end
+
+  defp module_atom?(atom) when atom in [nil, true, false], do: false
+
+  defp module_atom?(atom) when is_atom(atom) do
+    :erlang.module_loaded(atom) or :code.which(atom) != :non_existing
+  end
+
+  defp safe_ast_list?([]), do: true
+  defp safe_ast_list?([h | t]), do: safe_ast?(h) and safe_ast_list?(t)
+  defp safe_ast_list?(improper), do: safe_ast?(improper)
+
+  defp resolve_module_alias({:__aliases__, _, parts}) when is_list(parts) do
+    if Enum.all?(parts, &is_atom/1) do
+      {:ok, Module.concat(parts)}
+    else
+      :error
+    end
+  end
+
+  defp resolve_module_alias(mod) when is_atom(mod) and not is_nil(mod), do: {:ok, mod}
+  defp resolve_module_alias(_), do: :error
+
+  defp safe_remote_call?(Brood, :mcp, 0), do: true
+  defp safe_remote_call?(Brood, fun, _arity), do: MapSet.member?(@safe_read_brood_funs, fun)
+  defp safe_remote_call?(File, fun, _arity), do: MapSet.member?(@safe_read_file_funs, fun)
+  defp safe_remote_call?(Enum, :into, _arity), do: false
+  defp safe_remote_call?(Enum, _fun, _arity), do: true
+  defp safe_remote_call?(Stream, fun, _arity), do: fun not in [:into, :run]
+  defp safe_remote_call?(IO, :puts, 1), do: true
+  defp safe_remote_call?(IO, :write, 1), do: true
+  defp safe_remote_call?(IO, :inspect, arity) when arity in [1, 2], do: true
+  defp safe_remote_call?(Kernel, fun, _arity), do: MapSet.member?(@safe_kernel_remote_funs, fun)
+  defp safe_remote_call?(String, fun, _arity) when fun in [:to_atom, :to_existing_atom], do: false
+  defp safe_remote_call?(List, fun, _arity) when fun in [:to_atom, :to_existing_atom], do: false
+  defp safe_remote_call?(Jason, fun, arity) when fun in [:decode, :decode!], do: arity == 1
+  defp safe_remote_call?(Access, :get, 2), do: true
+  defp safe_remote_call?(mod, _fun, _arity), do: MapSet.member?(@safe_pure_modules, mod)
+
+  defp next_unsafe_fun_bindings(prev_unsafe?, read_only?, binding) do
+    has_unsafe? =
+      try do
+        Enum.any?(binding, fn {_k, v} -> contains_unsafe_val?(v, 0) end)
+      rescue
+        _ -> true
+      end
+
+    cond do
+      not has_unsafe? -> false
+      not read_only? -> true
+      true -> prev_unsafe?
+    end
+  end
+
+  # Flag closures, live IO devices/ports, module atoms, and File.Stream handles;
+  # fail closed on depth limit.
+  defp contains_unsafe_val?(val, _depth)
+       when is_function(val) or is_pid(val) or is_port(val),
+       do: true
+
+  defp contains_unsafe_val?(%File.Stream{}, _depth), do: true
+  defp contains_unsafe_val?(val, _depth) when is_atom(val), do: module_atom?(val)
+  defp contains_unsafe_val?(_val, depth) when depth >= 6, do: true
+
+  defp contains_unsafe_val?(list, depth) when is_list(list),
+    do: list_contains_unsafe_val?(list, depth + 1)
+
+  defp contains_unsafe_val?(tuple, depth) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> list_contains_unsafe_val?(depth + 1)
+
+  defp contains_unsafe_val?(%_{} = struct, depth),
+    do: struct |> Map.from_struct() |> Map.to_list() |> list_contains_unsafe_val?(depth + 1)
+
+  defp contains_unsafe_val?(map, depth) when is_map(map),
+    do: map |> Map.to_list() |> list_contains_unsafe_val?(depth + 1)
+
+  defp contains_unsafe_val?(_val, _depth), do: false
+
+  defp list_contains_unsafe_val?([], _depth), do: false
+
+  defp list_contains_unsafe_val?([head | tail], depth),
+    do: contains_unsafe_val?(head, depth) or list_contains_unsafe_val?(tail, depth)
+
+  defp list_contains_unsafe_val?(improper_tail, depth),
+    do: contains_unsafe_val?(improper_tail, depth)
 
   defp permission_mode(options, agent_id) do
     cond do
@@ -447,6 +889,7 @@ defmodule Brood.Server.AgentRepl do
     parent = self()
     ref = make_ref()
     agent_id = Process.get(:brood_agent_id)
+    read_only? = read_only_eval?(source, state)
     hops = Process.get(:brood_hops)
     binding = refresh_kernel_bindings(state.binding, agent_id)
     env = state.env
@@ -497,23 +940,30 @@ defmodule Brood.Server.AgentRepl do
         eval_id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
         result =
-          WorktreeLock.with_lock(root, fn ->
-            # Restarts the caller's timeout budget: everything before this
-            # point was queueing, not evaluating.
+          if read_only? do
             send(parent, {:lock_acquired, ref})
-            before = Brood.Server.WorktreeStats.capture(root)
             result = run.()
-
-            stats =
-              Brood.Server.WorktreeStats.changes(
-                before,
-                Brood.Server.WorktreeStats.capture(root)
-              )
-
-            WorktreeLock.put_stats(agent_id, stats)
-            Brood.Server.WorktreeStats.attribute_changes(root, stats, eval_id)
+            WorktreeLock.put_stats(agent_id, %{files_changed: 0, lines_changed: 0, diff: []})
             result
-          end)
+          else
+            WorktreeLock.with_lock(root, fn ->
+              # Restarts the caller's timeout budget: everything before this
+              # point was queueing, not evaluating.
+              send(parent, {:lock_acquired, ref})
+              before = Brood.Server.WorktreeStats.capture(root)
+              result = run.()
+
+              stats =
+                Brood.Server.WorktreeStats.changes(
+                  before,
+                  Brood.Server.WorktreeStats.capture(root)
+                )
+
+              WorktreeLock.put_stats(agent_id, stats)
+              Brood.Server.WorktreeStats.attribute_changes(root, stats, eval_id)
+              result
+            end)
+          end
 
         send(parent, {ref, result, Process.get(:brood_eval_attachments, [])})
       end)
@@ -564,8 +1014,21 @@ defmodule Brood.Server.AgentRepl do
               Logger.warning("could not checkpoint agent REPL: #{inspect(reason)}")
           end
 
+          unsafe_fun_bindings =
+            next_unsafe_fun_bindings(
+              Map.get(state, :unsafe_fun_bindings, false),
+              read_only?,
+              binding
+            )
+
           {:reply, {:ok, bound_output(rendered)},
-           %{state | binding: binding, env: env, declarations: declarations}}
+           state
+           |> Map.merge(%{
+             binding: binding,
+             env: env,
+             declarations: declarations,
+             unsafe_fun_bindings: unsafe_fun_bindings
+           })}
 
         {:done, {:error, _kind, reason}} ->
           _output = read_and_close(capture)

@@ -215,7 +215,191 @@ defmodule Brood.Server.WorktreeDiff do
   end
 
   @doc """
+  Produces a unified diff entry between two in-memory file states (`:missing`,
+  `:binary`, or `{:text, binary}`) without touching `.git/index` or writing
+  objects into `.git/objects`.
+
+  Returns `nil` when both sides are identical.
+  """
+  def diff_contents(_path, same, same), do: nil
+
+  def diff_contents(path, :missing, {:text, after_bin}) when is_binary(after_bin) do
+    diff_text_pair(path, :missing, after_bin)
+  end
+
+  def diff_contents(path, {:text, before_bin}, :missing) when is_binary(before_bin) do
+    diff_text_pair(path, before_bin, :missing)
+  end
+
+  def diff_contents(path, {:text, before_bin}, {:text, after_bin})
+      when is_binary(before_bin) and is_binary(after_bin) do
+    diff_text_pair(path, before_bin, after_bin)
+  end
+
+  def diff_contents(path, _before_state, :missing) when is_binary(path) do
+    # Deletion of a binary or uncaptured file has no text hunks.
+    %{
+      path: path,
+      status: "deleted",
+      added: 0,
+      removed: 0,
+      patch:
+        "diff --git a/#{path} b/#{path}\ndeleted file mode 100644\n--- a/#{path}\n+++ /dev/null",
+      truncated: false
+    }
+  end
+
+  def diff_contents(path, :binary, _after_state), do: binary_entry(path)
+  def diff_contents(path, :uncaptured, _after_state), do: binary_entry(path)
+  def diff_contents(path, _before_state, :binary), do: binary_entry(path)
+  def diff_contents(path, _before_state, :uncaptured), do: binary_entry(path)
+
+  defp binary_entry(path) do
+    %{
+      path: path,
+      status: "binary",
+      added: 0,
+      removed: 0,
+      patch: "",
+      truncated: false
+    }
+  end
+
+  defp diff_text_pair(path, before_bin, after_bin) do
+    tmp_dir = private_diff_tmp_dir()
+    uniq = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+
+    tmp_before =
+      if before_bin == :missing, do: "/dev/null", else: Path.join(tmp_dir, "a-#{uniq}")
+
+    tmp_after =
+      if after_bin == :missing, do: "/dev/null", else: Path.join(tmp_dir, "b-#{uniq}")
+
+    try do
+      if is_binary(before_bin), do: write_private_exclusive!(tmp_before, before_bin)
+      if is_binary(after_bin), do: write_private_exclusive!(tmp_after, after_bin)
+
+      case System.cmd(
+             "git",
+             [
+               "-c",
+               "core.quotePath=false",
+               "diff",
+               "--no-index",
+               "--no-ext-diff",
+               "--no-textconv",
+               "--unified=3",
+               "--no-color",
+               "--",
+               tmp_before,
+               tmp_after
+             ],
+             cd: tmp_dir,
+             env: [{"GIT_OPTIONAL_LOCKS", "0"}, {"GIT_EXTERNAL_DIFF", nil}],
+             stderr_to_stdout: true
+           ) do
+        {"", 0} ->
+          nil
+
+        {output, status} when status in [0, 1] ->
+          build_text_entry(path, before_bin, after_bin, output)
+
+        _ ->
+          nil
+      end
+    rescue
+      _ -> nil
+    after
+      if is_binary(before_bin), do: File.rm(tmp_before)
+      if is_binary(after_bin), do: File.rm(tmp_after)
+    end
+  end
+
+  defp private_diff_tmp_dir do
+    dir = Path.join(Brood.Server.Paths.state_dir(), "tmp/diff")
+    File.mkdir_p!(dir)
+    _ = File.chmod(dir, 0o700)
+    dir
+  rescue
+    _ -> System.tmp_dir!()
+  end
+
+  defp write_private_exclusive!(file_path, content) do
+    {:ok, fd} = File.open(file_path, [:write, :binary, :exclusive])
+
+    try do
+      :ok = IO.binwrite(fd, content)
+    after
+      File.close(fd)
+    end
+
+    _ = File.chmod(file_path, 0o600)
+    :ok
+  end
+
+  defp build_text_entry(path, before_bin, after_bin, output) do
+    raw_lines = String.split(output, "\n")
+
+    if Enum.any?(raw_lines, &String.starts_with?(&1, "Binary files")) do
+      binary_entry(path)
+    else
+      hunk_lines =
+        raw_lines
+        |> Enum.drop_while(&(not String.starts_with?(&1, "@@ ")))
+        |> drop_trailing_empty()
+
+      {status, header_lines} =
+        cond do
+          before_bin == :missing ->
+            {"added",
+             [
+               "diff --git a/#{path} b/#{path}",
+               "new file mode 100644",
+               "--- /dev/null",
+               "+++ b/#{path}"
+             ]}
+
+          after_bin == :missing ->
+            {"deleted",
+             [
+               "diff --git a/#{path} b/#{path}",
+               "deleted file mode 100644",
+               "--- a/#{path}",
+               "+++ /dev/null"
+             ]}
+
+          true ->
+            {"modified",
+             [
+               "diff --git a/#{path} b/#{path}",
+               "--- a/#{path}",
+               "+++ b/#{path}"
+             ]}
+        end
+
+      all_lines = header_lines ++ hunk_lines
+      {added, removed} = count_lines(hunk_lines)
+
+      %{
+        path: path,
+        status: status,
+        added: added,
+        removed: removed,
+        patch: Enum.join(all_lines, "\n"),
+        truncated: false
+      }
+    end
+  end
+
+  defp drop_trailing_empty([]), do: []
+
+  defp drop_trailing_empty(lines) do
+    if List.last(lines) == "", do: Enum.drop(lines, -1), else: lines
+  end
+
+  @doc """
   Applies per-file and total line + byte budgets to a list of diff entries.
+
 
   Used both on capture and when windowing persisted conversations so older
   transcripts with oversized single-line diffs cannot exceed wire frame limits.
