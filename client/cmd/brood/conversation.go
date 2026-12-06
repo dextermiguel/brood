@@ -26,6 +26,12 @@ type conversationData struct {
 // re-rendered; settled rows compare equal and reuse their terminal text.
 // render is injected so the derivation itself stays pure and testable.
 func deriveConversation(messages, steer []message, memo []renderedMessage, render func(message) string) (conversationData, []renderedMessage) {
+	return deriveConversationAt(messages, steer, memo, func(_ int, entry message) string {
+		return render(entry)
+	})
+}
+
+func deriveConversationAt(messages, steer []message, memo []renderedMessage, render func(int, message) string) (conversationData, []renderedMessage) {
 	if len(memo) > len(messages) {
 		memo = memo[:len(messages)]
 	}
@@ -34,27 +40,29 @@ func deriveConversation(messages, steer []message, memo []renderedMessage, rende
 		roles:    make([]string, 0, len(messages)+len(steer)),
 		peerKeys: make([]string, 0, len(messages)+len(steer)),
 	}
-	keep := func(entry message, rendered string) {
+	keep := func(entry message, peerKey, rendered string) {
 		if rendered == "" {
 			return
 		}
 		d.entries = append(d.entries, rendered)
 		d.roles = append(d.roles, entry.role)
-		d.peerKeys = append(d.peerKeys, peerMessageKey(entry))
+		d.peerKeys = append(d.peerKeys, peerKey)
 		d.sources = append(d.sources, entry)
 	}
 	for index, entry := range messages {
-		if index < len(memo) && memo[index].message == entry {
-			keep(entry, memo[index].rendered)
+		paired := compactionPairKey(messages, index)
+		if index < len(memo) && memo[index].message == entry && memo[index].paired == paired {
+			keep(entry, memo[index].peerKey, memo[index].rendered)
 			continue
 		}
-		rendered := render(entry)
+		rendered := render(index, entry)
+		peerKey := peerMessageKey(entry)
 		if index < len(memo) {
-			memo[index] = renderedMessage{message: entry, rendered: rendered}
+			memo[index] = renderedMessage{message: entry, paired: paired, peerKey: peerKey, rendered: rendered}
 		} else {
-			memo = append(memo, renderedMessage{message: entry, rendered: rendered})
+			memo = append(memo, renderedMessage{message: entry, paired: paired, peerKey: peerKey, rendered: rendered})
 		}
-		keep(entry, rendered)
+		keep(entry, peerKey, rendered)
 	}
 	d.messageEntries = len(d.entries)
 	// Direct peer steering is durable conversation traffic. User steering and
@@ -63,7 +71,7 @@ func deriveConversation(messages, steer []message, memo []renderedMessage, rende
 		if entry.role != "PeerSteering" {
 			continue
 		}
-		d.entries = append(d.entries, render(entry))
+		d.entries = append(d.entries, render(-1, entry))
 		d.roles = append(d.roles, entry.role)
 		d.peerKeys = append(d.peerKeys, peerMessageKey(entry))
 		d.sources = append(d.sources, entry)

@@ -66,3 +66,22 @@ func TestRewindEnterRequestsFork(t *testing.T) {
 		t.Fatalf("fork request = %q", got)
 	}
 }
+
+func TestRewindExcludesCompactionSummaryAndPreservesServerIndices(t *testing.T) {
+	m := testModel()
+	m.messages = fromAPI([]apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\nEarlier work"},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 80% → 10% · summarized 50 messages"},
+		{Role: "user", Text: "real follow-up prompt"},
+		{Role: "assistant", Text: "done"},
+	})
+
+	choices := userRewindChoices(m.messages)
+	if len(choices) != 1 || choices[0].preview != "real follow-up prompt" {
+		t.Fatalf("rewind choices = %#v, want only real follow-up prompt", choices)
+	}
+	// Server indices: 0=summary, 1=compaction marker, 2=real follow-up prompt.
+	if got := m.rewindThrough(choices[0]); got != 2 {
+		t.Fatalf("rewind through = %d, want 2", got)
+	}
+}

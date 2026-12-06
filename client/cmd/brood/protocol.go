@@ -71,6 +71,7 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 				m.conversationCache = make(map[string]conversationPayload)
 			}
 			m.conversationCache[envelope.Conversation.AgentID] = *envelope.Conversation
+			delete(m.conversationViews, envelope.Conversation.AgentID)
 		} else {
 			// Durable stream events must advance the switch cache. Otherwise
 			// reopen paints the last visit and stays there until a later refresh.
@@ -694,6 +695,9 @@ func (m *model) setConversation(conversation conversationPayload) {
 	if conversation.AgentID != "" && m.displayedAgentID != "" && conversation.AgentID != m.displayedAgentID {
 		m.pendingAttachments = nil
 	}
+	if conversation.AgentID != "" && conversation.AgentID != m.displayedAgentID {
+		m.summaryJumpActive = false
+	}
 	if conversation.AgentID != "" {
 		m.activeAgentID = conversation.AgentID
 		if m.conversationCache == nil {
@@ -1158,8 +1162,6 @@ func displayRoleForUser(msg apiMessage) (role, kind string) {
 			return "Peer", kind
 		}
 		return "You", kind
-	case "summary":
-		return "You", kind
 	default:
 		return "System", kind
 	}
@@ -1174,7 +1176,7 @@ func daemonOrigin(msg apiMessage) bool {
 	if kind == "" && backgroundJobText(msg.Text) {
 		kind = "background"
 	}
-	return kind != "" && kind != "summary"
+	return kind != ""
 }
 
 func queuedMessagesFromDock(messages []message) []apiMessage {
@@ -1842,7 +1844,11 @@ func (m *model) onConversationReplaced(envelope protocolMessage) {
 	wasCompacting := m.compactingBelongsTo(incoming.AgentID)
 	beforeTokens := m.compactBeforeTokens
 	m.messages = nil
+	m.renderedMessages = nil
+	m.summaryJumpActive = false
+	m.historyOmitted = incoming.HistoryOmitted
 	m.pinnedToBottom = true
+	m.inlineResetFrontier()
 	m.setConversation(incoming)
 	if wasCompacting {
 		m.clearCompacting()

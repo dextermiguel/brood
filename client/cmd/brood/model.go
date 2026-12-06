@@ -51,6 +51,8 @@ const (
 // transcript entries. Streaming updates only invalidate the active tail.
 type renderedMessage struct {
 	message  message
+	paired   string
+	peerKey  string
 	rendered string
 }
 
@@ -390,9 +392,13 @@ type model struct {
 	appliedPaddingValid  bool
 	expandedPeers        map[string]bool // ctrl+p toggles peer envelope bodies
 	expandedTools        map[string]bool // per-card script expand
-	foldScrollY          map[string]int  // YOffset saved when a card was expanded
-	focusedTool          string          // tool key focused for ctrl+e / tab
-	transcriptPadding    int
+	foldScrollY             map[string]int // YOffset saved when a card was expanded
+	focusedTool             string         // tool key focused for ctrl+e / tab
+	transcriptPadding       int
+	summaryJumpActive       bool // ctrl+p scrolled to reveal an expanded summary
+	summaryJumpReturnPinned bool
+	summaryJumpReturnY      int
+	summaryJumpTargetY      int
 
 	// Copy-flash state: which surface renders reverse-video right now, and a
 	// generation so a stale expiry tick never clears a newer flash (copy.go).

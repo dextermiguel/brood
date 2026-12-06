@@ -88,6 +88,7 @@ func (m *model) enterBlankConversation(status string) {
 	m.allowOutsideWorkdir = false
 	m.displayedAgentID = ""
 	m.messages = nil
+	m.summaryJumpActive = false
 	m.todos = nil
 	m.queuedMessages = 0
 	m.queuedInbox = nil
@@ -293,6 +294,7 @@ func (m *model) openPendingAgent(agentID, status string) {
 	m.activeAgentID = agentID
 	m.displayedAgentID = ""
 	m.messages = nil
+	m.summaryJumpActive = false
 	m.clearMarkdownCheckpoint()
 	// Inline history is already printed and can never be re-emitted: mark the
 	// switch with a separator and start the new conversation below it.

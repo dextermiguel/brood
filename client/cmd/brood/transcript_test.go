@@ -171,3 +171,85 @@ func TestSystemNotesTruncateLongFailures(t *testing.T) {
 		t.Fatal("full failure text must remain reachable in the fold")
 	}
 }
+
+func TestPrependingCompactionSummaryAbsorbsCachedMarker(t *testing.T) {
+	m := testModel()
+	m.width, m.height = 90, 24
+	m.activeAgentID, m.displayedAgentID = "agent-1", "agent-1"
+	m.messages = fromAPI([]apiMessage{
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 82% → 12% · summarized 40 messages"},
+		{Role: "user", Text: "after compaction"},
+		{Role: "assistant", Text: "continuing"},
+	})
+	m.historyOmitted = 1
+	m.resize()
+
+	before := xansi.Strip(m.conversation.View())
+	if !strings.Contains(before, "✂ Context compacted · 82% → 12% · summarized 40 messages") {
+		t.Fatalf("standalone marker before page prepend missing:\n%s", before)
+	}
+
+	m.prependConversationHistory(conversationPayload{
+		AgentID: "agent-1",
+		Messages: []apiMessage{
+			{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\nEarlier context"},
+		},
+		HistoryOmitted: 0,
+	})
+
+	after := xansi.Strip(m.conversation.View())
+	if !strings.Contains(after, "▸ Context compacted · 82% → 12% · summarized 40 messages") {
+		t.Fatalf("coalesced compaction fold missing after prepend:\n%s", after)
+	}
+	if strings.Count(after, "Context compacted") != 1 {
+		t.Fatalf("cached compaction marker duplicated after summary prepend:\n%s", after)
+	}
+	if strings.Contains(after, "Earlier context") {
+		t.Fatalf("prepended summary leaked body while collapsed:\n%s", after)
+	}
+	if got := countPersistent(m.messages); got != 4 {
+		t.Fatalf("persistent count = %d, want 4", got)
+	}
+}
+
+func TestEmptyCompactionSummaryHasNoFoldAndActiveTodosSurvive(t *testing.T) {
+	m := testModel()
+	m.width, m.height = 80, 24
+	m.resize()
+
+	// Header-only or boilerplate-only summary has nothing to expand: no fold key, no chevron.
+	for _, raw := range []string{
+		"## Compacted conversation summary",
+		"## Compacted conversation summary\n\n" + compactionContinuationPreamble + "\n\n### Surviving REPL bindings\nNo non-seed bindings reported.\n\n### Current todos\nNo todos recorded.\n\n" + compactionMidTurnContinuation,
+	} {
+		entry := message{role: "System", kind: "summary", body: raw}
+		if detail := compactionSummaryDetail(raw); detail != "" {
+			t.Fatalf("empty summary %q produced detail %q", raw, detail)
+		}
+		if key := peerMessageKey(entry); key != "" {
+			t.Fatalf("empty summary should have no fold key, got %q", key)
+		}
+		if d := m.transcriptEntryData(entry); d.kind != transcriptSystem || d.body != "Context compacted" {
+			t.Fatalf("empty summary entry data = %+v", d)
+		}
+	}
+
+	// Active todos and binding counts survive stripping cleanly.
+	withTodos := strings.Join([]string{
+		"## Compacted conversation summary",
+		"",
+		"### Goal",
+		"Ship release",
+		"",
+		"### Surviving REPL bindings",
+		"- release: map(2 keys) ~120B",
+		"",
+		"### Current todos",
+		"- [x] Tag commit",
+		"- [ ] Upload artifacts",
+	}, "\n")
+	detail := compactionSummaryDetail(withTodos)
+	if !strings.Contains(detail, "1 REPL binding preserved.") || !strings.Contains(detail, "### Current todos") || !strings.Contains(detail, "Upload artifacts") {
+		t.Fatalf("unexpected condensed detail:\n%s", detail)
+	}
+}

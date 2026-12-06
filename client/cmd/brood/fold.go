@@ -204,6 +204,9 @@ func (m *model) toggleFoldAtContentLine(line, column int) bool {
 		} else {
 			m.expandedPeers[key] = true
 		}
+		if isSummaryFoldKey(key) {
+			m.summaryJumpActive = false
+		}
 	}
 	m.renderedMessages = nil
 	if !wasExpanded {

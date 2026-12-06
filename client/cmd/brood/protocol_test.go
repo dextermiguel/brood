@@ -736,3 +736,369 @@ func TestArchiveResponseKeepsTheAgentListOpen(t *testing.T) {
 		t.Fatal("ok-shaped agents.archive reply must leave the roster open")
 	}
 }
+
+func TestCompactionSummaryFoldsBehindMarkerInsteadOfUserBubble(t *testing.T) {
+	summaryBody := strings.Join([]string{
+		"## Compacted conversation summary",
+		"",
+		"This session is being continued from a previous conversation that was compacted. The summary below covers the earlier portion of the conversation.",
+		"",
+		"### Goal",
+		"Fix **compaction** rendering in `transcript.go`.",
+		"",
+		"### Surviving REPL bindings",
+		"- files: map(6 keys) ~12.4KB",
+		"- (names only, budget reached) check_out, check_raw, checkbox_count",
+		"",
+		"### Current todos",
+		"No todos recorded.",
+		"",
+		"Continue executing the in-progress work directly from the Next action above without asking the user to repeat themselves.",
+	}, "\n")
+	apiRows := []apiMessage{
+		{Role: "user", Kind: "summary", Text: summaryBody},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 71% → 1% · summarized 658 messages"},
+		{Role: "user", Text: "Carry on with the fix"},
+		{Role: "assistant", Text: "On it."},
+	}
+	messages := fromAPI(apiRows)
+	if messages[0].role != "System" || messages[0].kind != "summary" {
+		t.Fatalf("summary mapped to role=%q kind=%q, want System/summary", messages[0].role, messages[0].kind)
+	}
+	if countPersistent(messages) != len(apiRows) {
+		t.Fatalf("persistent count = %d, want %d", countPersistent(messages), len(apiRows))
+	}
+	if !daemonOrigin(apiRows[0]) {
+		t.Fatal("summary row must be treated as daemon-origin")
+	}
+
+	m := testModel()
+	m.width, m.height = 90, 32
+	m.messages = messages
+	m.resize()
+
+	view := xansi.Strip(m.conversation.View())
+	if !strings.Contains(view, "▸ Context compacted · 71% → 1% · summarized 658 messages") {
+		t.Fatalf("collapsed compaction row missing:\n%s", view)
+	}
+	if strings.Count(view, "Context compacted") != 1 {
+		t.Fatalf("compaction marker rendered more than once:\n%s", view)
+	}
+	for _, forbidden := range []string{"check_out", "Surviving REPL bindings", "Continue executing", "This session is being continued", "❯ ## Compacted", "✂ Context compacted"} {
+		if strings.Contains(view, forbidden) {
+			t.Fatalf("collapsed compaction leaked %q into transcript:\n%s", forbidden, view)
+		}
+	}
+	if !strings.Contains(view, "❯ Carry on with the fix") {
+		t.Fatalf("real user message missing:\n%s", view)
+	}
+
+	// When the summary is the only folded row, ctrl+p expands it as clean markdown
+	// without model-facing scaffolding or the raw REPL binding wall.
+	m.togglePeerExpansion()
+	expanded := xansi.Strip(m.conversation.View())
+	if !strings.Contains(expanded, "▾ Context compacted · 71% → 1% · summarized 658 messages") {
+		t.Fatalf("expanded compaction header missing:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, foldRailGlyph+" Goal") || !strings.Contains(expanded, "4 REPL bindings preserved.") {
+		t.Fatalf("expanded compaction summary body missing condensed markdown:\n%s", expanded)
+	}
+	for _, forbidden := range []string{"### Goal", "This session is being continued", "Continue executing", "check_out", "No todos recorded."} {
+		if strings.Contains(expanded, forbidden) {
+			t.Fatalf("expanded compaction leaked raw prompt scaffolding %q:\n%s", forbidden, expanded)
+		}
+	}
+
+	m.togglePeerExpansion()
+	collapsedAgain := xansi.Strip(m.conversation.View())
+	if strings.Contains(collapsedAgain, "4 REPL bindings preserved.") {
+		t.Fatalf("second ctrl+p did not re-collapse compaction summary:\n%s", collapsedAgain)
+	}
+}
+
+func TestUserMessageStartingWithCompactionHeaderStaysUser(t *testing.T) {
+	pasted := "## Compacted conversation summary\n\nHandoff notes pasted by user"
+	msg := apiMessage{Role: "user", Text: pasted}
+	if daemonOrigin(msg) {
+		t.Fatal("user-typed message without kind must not be treated as daemon-origin")
+	}
+	rows := fromAPI([]apiMessage{msg})
+	if len(rows) != 1 || rows[0].role != "You" || rows[0].kind != "" || !userAuthored(rows[0]) {
+		t.Fatalf("user-typed compaction header misclassified: %#v", rows)
+	}
+
+	// Optimistic You row + server message.created must deduplicate to one You row.
+	m := testModel()
+	m.loading = false
+	m.activeAgentID, m.displayedAgentID = "agent-1", "agent-1"
+	m.width, m.height = 90, 24
+	m.messages = []message{{role: "You", body: pasted}}
+	m.resize()
+	m.applyProtocol(protocolMessage{
+		Type:    "event",
+		Event:   "message.created",
+		AgentID: "agent-1",
+		Message: &apiMessage{Role: "user", Text: pasted},
+	})
+	if len(m.messages) != 1 || m.messages[0].role != "You" {
+		t.Fatalf("optimistic + durable user message duplicated or reclassified: %#v", m.messages)
+	}
+	if choices := userRewindChoices(m.messages); len(choices) != 1 {
+		t.Fatalf("rewind choices dropped user message: %#v", choices)
+	}
+
+	// Mid-run queue + delivery must enqueue and drain cleanly.
+	m.loading = true
+	m.applyProtocol(protocolMessage{
+		Type:       "event",
+		Event:      "inbox.queued",
+		AgentID:    "agent-1",
+		QueueCount: 1,
+		Message:    &apiMessage{Role: "user", Text: pasted},
+	})
+	if len(m.queuedInbox) != 1 {
+		t.Fatalf("user message dropped from queue: %#v", m.queuedInbox)
+	}
+	m.applyProtocol(protocolMessage{
+		Type:    "event",
+		Event:   "message.created",
+		AgentID: "agent-1",
+		Message: &apiMessage{Role: "user", Text: pasted},
+	})
+	if len(m.queuedInbox) != 0 {
+		t.Fatalf("queued user message stuck after delivery: %#v", m.queuedInbox)
+	}
+}
+
+func TestCtrlPCyclesPeersThenCompactionSummaryThenCollapseAll(t *testing.T) {
+	m := testModel()
+	m.inline = true
+	m.width, m.height = 90, 32
+	m.agents = []agentSummary{{ID: "peer-1", Name: "researcher"}}
+	m.messages = fromAPI([]apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary  \n\n### Goal\nKeep this folded"},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 80% → 10% · summarized 100 messages"},
+		{Role: "user", Text: "[from: peer-1]\n\npeer findings"},
+	})
+	m.resize()
+
+	// Press 1: expands only the peer envelope; the compaction summary stays folded.
+	m.togglePeerExpansion()
+	view := xansi.Strip(m.inlineView())
+	if !strings.Contains(view, "peer findings") {
+		t.Fatalf("first ctrl+p did not expand peer envelope:\n%s", view)
+	}
+	if strings.Contains(view, "Keep this folded") {
+		t.Fatalf("first ctrl+p unexpectedly expanded compaction summary alongside peers:\n%s", view)
+	}
+
+	// Press 2: reaches the compaction summary too (essential in inline mode with no mouse).
+	m.togglePeerExpansion()
+	view = xansi.Strip(m.inlineView())
+	if !strings.Contains(view, "peer findings") || !strings.Contains(view, "Keep this folded") {
+		t.Fatalf("second ctrl+p did not expand compaction summary in inline mode:\n%s", view)
+	}
+	if strings.Contains(view, "## Compacted conversation summary") {
+		t.Fatalf("header with trailing spaces was not stripped:\n%s", view)
+	}
+
+	// Press 3: collapses everything cleanly and clears expanded state.
+	m.togglePeerExpansion()
+	view = xansi.Strip(m.inlineView())
+	if strings.Contains(view, "peer findings") || strings.Contains(view, "Keep this folded") {
+		t.Fatalf("third ctrl+p did not collapse all envelopes:\n%s", view)
+	}
+	if m.expandedPeers != nil {
+		t.Fatalf("collapse-all left stale expandedPeers entries: %v", m.expandedPeers)
+	}
+
+	// Repro 2: summary opened when alone, then a peer arrives -> ctrl+p must
+	// still reach collapse-all so the summary is never stuck open on keyboard.
+	m2 := testModel()
+	m2.width, m2.height = 90, 32
+	m2.agents = []agentSummary{{ID: "peer-1", Name: "researcher"}}
+	m2.messages = fromAPI([]apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\n### Goal\nOpened earlier"},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 80% → 10% · summarized 100 messages"},
+	})
+	m2.resize()
+	m2.togglePeerExpansion()
+	if !strings.Contains(xansi.Strip(m2.conversation.View()), "Opened earlier") {
+		t.Fatal("solo summary did not expand on ctrl+p")
+	}
+	m2.messages = append(m2.messages, fromAPI([]apiMessage{{Role: "user", Text: "[from: peer-1]\n\nlate peer"}})...)
+	m2.refreshConversation()
+
+	m2.togglePeerExpansion()
+	if !strings.Contains(xansi.Strip(m2.conversation.View()), "late peer") {
+		t.Fatal("ctrl+p did not expand newly arrived peer")
+	}
+	m2.togglePeerExpansion()
+	finalView := xansi.Strip(m2.conversation.View())
+	if strings.Contains(finalView, "Opened earlier") || strings.Contains(finalView, "late peer") {
+		t.Fatalf("summary remained stuck open after peer arrived:\n%s", finalView)
+	}
+}
+
+func TestCtrlPRevealsOffscreenCompactionSummaryAndRestoresScrollOnCollapse(t *testing.T) {
+	m := testModel()
+	m.width, m.height = 80, 20
+	m.agents = []agentSummary{{ID: "peer-1", Name: "researcher"}}
+	rows := []apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\n### Goal\nOffscreen summary goal"},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 80% → 10% · summarized 100 messages"},
+	}
+	for i := 0; i < 15; i++ {
+		rows = append(rows,
+			apiMessage{Role: "user", Text: "turn prompt"},
+			apiMessage{Role: "assistant", Text: "turn reply"},
+		)
+	}
+	rows = append(rows,
+		apiMessage{Role: "user", Text: "[from: peer-1]\n\nbottom peer body"},
+		apiMessage{Role: "assistant", Text: "final reply at bottom"},
+	)
+	m.messages = fromAPI(rows)
+	m.pinnedToBottom = true
+	m.resize()
+
+	if m.conversation.YOffset == 0 {
+		t.Fatal("precondition: summary must be scrolled off the top of the viewport")
+	}
+
+	// Press 1: expands bottom peer visibly without jumping away from the bottom.
+	m.togglePeerExpansion()
+	if view := xansi.Strip(m.conversation.View()); !strings.Contains(view, "bottom peer body") {
+		t.Fatalf("press 1 did not visibly expand peer at bottom:\n%s", view)
+	}
+
+	// Press 2: expands offscreen summary and scrolls its header and body into view.
+	m.togglePeerExpansion()
+	view := xansi.Strip(m.conversation.View())
+	if !strings.Contains(view, "▾ Context compacted") || !strings.Contains(view, "Offscreen summary goal") {
+		t.Fatalf("press 2 did not scroll offscreen compaction summary into view:\n%s", view)
+	}
+	if m.status != compactionExpandedStatus {
+		t.Fatalf("press 2 status = %q, want %q", m.status, compactionExpandedStatus)
+	}
+
+	// Press 3: collapses everything and returns to the bottom where the user was.
+	m.togglePeerExpansion()
+	if !m.pinnedToBottom || !strings.Contains(xansi.Strip(m.conversation.View()), "final reply at bottom") {
+		t.Fatalf("press 3 did not restore bottom position after collapse: pinned=%t view=\n%s", m.pinnedToBottom, xansi.Strip(m.conversation.View()))
+	}
+
+	// Switching agents after a summary jump must never carry the saved return
+	// position into the newly opened agent.
+	m.activeAgentID, m.displayedAgentID = "agent-a", "agent-a"
+	m.togglePeerExpansion() // expand peer
+	m.togglePeerExpansion() // jump to offscreen summary (sets summaryJumpActive)
+	if !m.summaryJumpActive {
+		t.Fatal("precondition: expected summaryJumpActive after offscreen summary reveal")
+	}
+	otherRows := make([]apiMessage, 0, 32)
+	for i := 0; i < 15; i++ {
+		otherRows = append(otherRows, apiMessage{Role: "user", Text: "b prompt"}, apiMessage{Role: "assistant", Text: "b reply"})
+	}
+	otherRows = append(otherRows, apiMessage{Role: "user", Text: "[from: peer-1]\n\nb peer"})
+	m.openPendingAgent("agent-b", "Loading agent…")
+	if m.summaryJumpActive {
+		t.Fatal("openPendingAgent did not clear summaryJumpActive")
+	}
+	m.setConversation(conversationPayload{AgentID: "agent-b", Status: "idle", Messages: otherRows})
+	m.refreshConversation()
+	m.pinnedToBottom = false
+	m.conversation.SetYOffset(0)
+	m.togglePeerExpansion() // expand b peer
+	m.togglePeerExpansion() // collapse b peer
+	if m.conversation.YOffset != 0 {
+		t.Fatalf("agent switch leaked summaryJumpActive and snapped agent-b to YOffset=%d", m.conversation.YOffset)
+	}
+}
+
+func TestCtrlPInInlineModeSkipsAlreadyCommittedSummary(t *testing.T) {
+	m := testModel()
+	m.inline = true
+	m.width, m.height = 80, 20
+	m.agents = []agentSummary{{ID: "peer-1", Name: "researcher"}}
+	rows := []apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\n### Goal\nAlready in scrollback"},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 80% → 10% · summarized 100 messages"},
+	}
+	for i := 0; i < 15; i++ {
+		rows = append(rows,
+			apiMessage{Role: "user", Text: "question"},
+			apiMessage{Role: "assistant", Text: "answer"},
+		)
+	}
+	rows = append(rows,
+		apiMessage{Role: "user", Text: "[from: peer-1]\n\nlive inline peer"},
+		apiMessage{Role: "assistant", Text: "latest reply"},
+	)
+	m.messages = fromAPI(rows)
+	m.resize()
+	inlineFlushBlocks(&m)
+	if m.committedThrough == 0 {
+		t.Fatal("precondition: summary must be committed into inline scrollback")
+	}
+
+	// Press 1 expands the live peer; press 2 collapses it immediately (no dead
+	// press trying to expand the already-printed compaction summary).
+	m.togglePeerExpansion()
+	if !strings.Contains(xansi.Strip(m.inlineView()), "live inline peer") {
+		t.Fatalf("press 1 did not expand live inline peer:\n%s", xansi.Strip(m.inlineView()))
+	}
+	m.togglePeerExpansion()
+	if strings.Contains(xansi.Strip(m.inlineView()), "live inline peer") {
+		t.Fatalf("press 2 wasted a dead press instead of collapsing live inline peer:\n%s", xansi.Strip(m.inlineView()))
+	}
+
+	// When only committed folded rows exist in scrollback, report that explicitly.
+	m2 := testModel()
+	m2.inline = true
+	m2.width, m2.height = 80, 20
+	rows2 := rows[:len(rows)-2]
+	m2.messages = fromAPI(rows2)
+	m2.resize()
+	inlineFlushBlocks(&m2)
+	if m2.committedThrough == 0 {
+		t.Fatal("precondition: summary must be committed into inline scrollback")
+	}
+	m2.togglePeerExpansion()
+	if !strings.Contains(m2.status, "scrollback") {
+		t.Fatalf("status = %q, want scrollback notice", m2.status)
+	}
+}
+
+func TestBackgroundConversationReplacedDropsStaleConversationView(t *testing.T) {
+	m := testModel()
+	m.activeAgentID, m.displayedAgentID = "active-agent", "active-agent"
+	m.conversationViews = map[string]conversationView{
+		"bg-agent": {
+			messages: []message{{role: "You", body: "stale pre-compact turn"}},
+			omitted:  50,
+		},
+	}
+
+	m.applyProtocol(protocolMessage{
+		Type:    "event",
+		Event:   "conversation.replaced",
+		AgentID: "bg-agent",
+		Conversation: &conversationPayload{
+			AgentID:        "bg-agent",
+			Status:         "idle",
+			HistoryOmitted: 0,
+			Messages: []apiMessage{
+				{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\nFresh summary"},
+				{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 85% → 5% · summarized 90 messages"},
+			},
+		},
+	})
+
+	if _, stillCached := m.conversationViews["bg-agent"]; stillCached {
+		t.Fatal("background conversation.replaced left stale conversationViews entry behind")
+	}
+	if got := m.conversationCache["bg-agent"]; len(got.Messages) != 2 {
+		t.Fatalf("background conversationCache not updated: %+v", got)
+	}
+}

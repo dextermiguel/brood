@@ -240,6 +240,7 @@ func (m *model) syncPinnedScroll() {
 // noteUserScroll records follow-mode after an intentional scroll gesture.
 func (m *model) noteUserScroll() {
 	m.pinnedToBottom = m.conversation.AtBottom()
+	m.summaryJumpActive = false
 }
 
 func (m model) moreAboveGridline() string {
@@ -708,7 +709,7 @@ func (m *model) refreshConversation() {
 	if m.width <= 0 {
 		return
 	}
-	d, memo := deriveConversation(m.messages, m.steerInbox, m.renderedMessages, m.renderTranscriptEntry)
+	d, memo := deriveConversationAt(m.messages, m.steerInbox, m.renderedMessages, m.renderTranscriptEntryAt)
 	m.renderedMessages = memo
 	m.conv = d
 	m.transcript = renderConversation(d)
@@ -743,6 +744,15 @@ func transcriptSeparator(previous, current string) string {
 func peerMessageKey(entry message) string {
 	if entry.role == "Peer" || entry.role == "PeerSteering" || entry.role == "Sent" {
 		return entry.role + "\x00" + entry.body
+	}
+	if isCompactionSummary(entry) {
+		if compactionSummaryDetail(entry.body) != "" {
+			return "Summary\x00" + entry.body
+		}
+		return ""
+	}
+	if isCompactionMarker(entry) {
+		return ""
 	}
 	// A verbose system note folds like an envelope, so ctrl+p must reach it.
 	// Succinct one-line notes return no key: there is nothing to expand.
@@ -1025,7 +1035,11 @@ func (m *model) renderPendingList(messages []message, footer string) string {
 }
 
 func (m *model) renderTranscriptEntry(entry message) string {
-	rendered := m.renderTranscriptEntryKind(entry)
+	return m.renderTranscriptEntryAt(indexOfMessage(m.messages, entry), entry)
+}
+
+func (m *model) renderTranscriptEntryAt(index int, entry message) string {
+	rendered := m.renderTranscriptEntryKindAt(index, entry)
 	// A live copy flash inverts the copied element — the last assistant row —
 	// in place; startCopyFlash/expiry invalidate the memo around this state.
 	if m.copyFlashSurface == copyFlashTranscript {
@@ -1037,11 +1051,17 @@ func (m *model) renderTranscriptEntry(entry message) string {
 }
 
 func (m *model) renderTranscriptEntryKind(entry message) string {
-	d := m.transcriptEntryData(entry)
+	return m.renderTranscriptEntryKindAt(indexOfMessage(m.messages, entry), entry)
+}
+
+func (m *model) renderTranscriptEntryKindAt(index int, entry message) string {
+	d := m.transcriptEntryDataAt(index, entry)
 	width := m.contentWidth()
 	switch d.kind {
 	case transcriptTool:
-		index := indexOfMessage(m.messages, entry)
+		if index < 0 {
+			index = indexOfMessage(m.messages, entry)
+		}
 		expanded := m.toolCallExpanded(entry, index)
 		row := renderToolCall(entry, max(1, width-transcriptGutter), expanded)
 		focused := m.focusedTool != "" && m.focusedTool == toolKey(entry, index)
@@ -1051,6 +1071,18 @@ func (m *model) renderTranscriptEntryKind(entry message) string {
 			return m.renderPendingList([]message{entry}, "Sending after the next tool call")
 		}
 		return m.renderPendingList([]message{entry}, m.queuedAction())
+	case transcriptEnvelope:
+		if d.expanded && d.markdown {
+			header := peerMessageStyle.Render(wrapPrefixedTranscript(foldExpandedGlyph, d.label, width))
+			var body string
+			if m.markdownRenderer != nil {
+				body = m.renderMarkdownFragment(d.body)
+			} else {
+				body = wrapPlain(d.body, max(1, width-transcriptAlign))
+			}
+			return header + "\n" + prefixStyledTranscriptRail(body, peerMessageStyle)
+		}
+		return renderTranscriptEntryData(d, width)
 	case transcriptMarkdown:
 		// No outer style wrapper: glamour fully styles its own output, and a
 		// bold wrapper flickers in and out around glamour's internal ANSI

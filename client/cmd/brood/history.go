@@ -171,6 +171,7 @@ func (m *model) restoreConversationView(agentID string) bool {
 	m.messages = cloneMessages(view.messages)
 	m.renderedMessages = cloneRenderedMessages(view.memo)
 	m.historyOmitted = view.omitted
+	m.summaryJumpActive = false
 	m.displayedAgentID = agentID
 	m.activeAgentID = agentID
 	return true

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	xansi "github.com/charmbracelet/x/ansi"
 )
 
 func TestManualCompactCommandSendsOptionalFocusAndArmsCompacting(t *testing.T) {
@@ -78,6 +79,15 @@ func TestConversationCompactingReplacedAndSkippedLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(m.status, "90% → 10%") {
 		t.Fatalf("post-compact status = %q", m.status)
+	}
+	m.width, m.height = 90, 24
+	m.resize()
+	view := xansi.Strip(m.conversation.View())
+	if !strings.Contains(view, "▸ Context compacted · 90% → 10% · summarized 12 messages") {
+		t.Fatalf("post-compact view missing collapsed marker:\n%s", view)
+	}
+	if strings.Contains(view, "Summary body") {
+		t.Fatalf("post-compact view leaked summary body:\n%s", view)
 	}
 
 	m.applyProtocol(protocolMessage{
@@ -188,5 +198,66 @@ func TestHandoffExpiryCommitsOnce(t *testing.T) {
 	}
 	if _, again := next.handleHandoffTick(handoffTickMsg{token: "tok", at: deadline.Add(time.Second)}); again != nil {
 		t.Fatal("expiry committed twice")
+	}
+}
+
+func TestConversationReplacedResetsHistoryOmittedAndInlineFrontier(t *testing.T) {
+	m := testModel()
+	m.loading = false
+	m.inline = true
+	m.inlineBannerPrinted = true
+	m.committedThrough = 4
+	m.historyOmitted = 608
+	m.activeAgentID = "agent-1"
+	m.displayedAgentID = "agent-1"
+	m.width, m.height = 90, 24
+	m.messages = []message{{role: "You", body: "old turn"}}
+	m.resize()
+
+	m.applyProtocol(protocolMessage{
+		Type:    "event",
+		Event:   "conversation.replaced",
+		AgentID: "agent-1",
+		Conversation: &conversationPayload{
+			AgentID:        "agent-1",
+			Status:         "idle",
+			HistoryOmitted: 0,
+			Messages: []apiMessage{
+				{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\nHidden blob"},
+				{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 71% → 1% · summarized 658 messages"},
+			},
+		},
+	})
+
+	if m.historyOmitted != 0 {
+		t.Fatalf("historyOmitted = %d, want 0 after compaction replacement", m.historyOmitted)
+	}
+	if m.committedThrough != 0 || !m.inlinePendingSeparator {
+		t.Fatalf("inline frontier not reset: committed=%d separator=%t", m.committedThrough, m.inlinePendingSeparator)
+	}
+	view := xansi.Strip(m.conversation.View())
+	if !strings.Contains(view, "▸ Context compacted · 71% → 1% · summarized 658 messages") || strings.Contains(view, "Hidden blob") {
+		t.Fatalf("compacted view = %q", view)
+	}
+
+	// Verify what inline mode actually prints when entries spill into scrollback:
+	// the pending separator is consumed and only the collapsed compaction row is
+	// emitted, never the summary blob.
+	m.messages = append(m.messages, inlineChat(8)...)
+	m.refreshConversation()
+	blocks := inlineFlushBlocks(&m)
+	if m.inlinePendingSeparator {
+		t.Fatal("inlineFlush did not emit the replacement separator")
+	}
+	if len(blocks) == 0 {
+		t.Fatal("inlineFlush did not spill compacted head into scrollback")
+	}
+	first := xansi.Strip(blocks[0])
+	if !strings.Contains(first, "▸ Context compacted · 71% → 1% · summarized 658 messages") {
+		t.Fatalf("first inline scrollback block = %q", first)
+	}
+	printed := xansi.Strip(strings.Join(blocks, "\n"))
+	if strings.Contains(printed, "Hidden blob") {
+		t.Fatalf("inline scrollback leaked compaction summary blob:\n%s", printed)
 	}
 }

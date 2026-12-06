@@ -361,3 +361,42 @@ func TestClickExpandBottomToolCardKeepsExpandedContentVisible(t *testing.T) {
 		t.Fatalf("header of tall expanded bottom card scrolled off the top:\n%s", xansi.Strip(expandedTall.conversation.View()))
 	}
 }
+
+func TestClickExpandsAndCollapsesCompactionSummary(t *testing.T) {
+	m := foldableModel(t, fromAPI([]apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\n### Goal\nShip clean compaction\n\n### Next action\nVerify tests"},
+		{Role: "system", Kind: "compaction", Text: "✂ Context compacted · 90% → 10% · summarized 12 messages"},
+		{Role: "user", Text: "looks good"},
+	}))
+	if view := xansi.Strip(m.View()); strings.Contains(view, "Ship clean compaction") {
+		t.Fatalf("compaction summary must start collapsed:\n%s", view)
+	}
+
+	expanded := clickCard(t, m, "Context compacted")
+	view := xansi.Strip(expanded.View())
+	if !strings.Contains(view, "▾ Context compacted · 90% → 10% · summarized 12 messages") || !strings.Contains(view, "Ship clean compaction") {
+		t.Fatalf("clicking compaction row did not expand summary:\n%s", view)
+	}
+
+	// Clicking the left collapse rail on a body line collapses it back.
+	row, _ := transcriptRowOf(t, expanded, "Ship clean compaction")
+	next, _ := expanded.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2 + framePadX, Y: row})
+	expanded = next.(model)
+	next, _ = expanded.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft, X: 2 + framePadX, Y: row})
+	collapsed := next.(model)
+	if strings.Contains(xansi.Strip(collapsed.View()), "Ship clean compaction") {
+		t.Fatalf("clicking left collapse rail did not collapse compaction summary:\n%s", xansi.Strip(collapsed.View()))
+	}
+
+	// A standalone summary row without a paired compaction marker still folds cleanly.
+	standalone := foldableModel(t, fromAPI([]apiMessage{
+		{Role: "user", Kind: "summary", Text: "## Compacted conversation summary\n\nLegacy summary detail"},
+	}))
+	if view := xansi.Strip(standalone.View()); !strings.Contains(view, "▸ Context compacted") || strings.Contains(view, "Legacy summary detail") {
+		t.Fatalf("standalone summary did not fold cleanly:\n%s", view)
+	}
+	standaloneExpanded := clickCard(t, standalone, "Context compacted")
+	if !strings.Contains(xansi.Strip(standaloneExpanded.View()), "Legacy summary detail") {
+		t.Fatalf("clicking standalone summary did not expand body:\n%s", xansi.Strip(standaloneExpanded.View()))
+	}
+}
