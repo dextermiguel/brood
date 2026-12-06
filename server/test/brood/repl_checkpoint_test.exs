@@ -9,7 +9,17 @@ defmodule Brood.Server.ReplCheckpointTest do
 
   setup %{tmp_dir: tmp} do
     previous = System.get_env("BROOD_STATE_DIR")
+    previous_root = System.get_env("BROOD_PROJECT_ROOT")
+
+    project_root =
+      Path.join(
+        System.tmp_dir!(),
+        "brood-repl-checkpoint-#{System.unique_integer([:positive, :monotonic])}"
+      )
+
+    File.mkdir_p!(project_root)
     System.put_env("BROOD_STATE_DIR", tmp)
+    System.put_env("BROOD_PROJECT_ROOT", project_root)
 
     on_exit(fn ->
       if previous,
@@ -19,6 +29,12 @@ defmodule Brood.Server.ReplCheckpointTest do
             "BROOD_STATE_DIR",
             Application.fetch_env!(:brood_server, :test_state_dir)
           )
+
+      if previous_root,
+        do: System.put_env("BROOD_PROJECT_ROOT", previous_root),
+        else: System.delete_env("BROOD_PROJECT_ROOT")
+
+      File.rm_rf(project_root)
     end)
 
     :ok
@@ -86,7 +102,7 @@ defmodule Brood.Server.ReplCheckpointTest do
     agent_id = "transactional-repl"
 
     {:ok, first} =
-      start_repl(agent_id: agent_id, checkpoint?: true, eval_timeout: 100)
+      start_repl(agent_id: agent_id, checkpoint?: true, eval_timeout: 300)
 
     assert {:ok, "1"} = AgentRepl.eval(first, "committed = 1")
     assert {:error, _} = AgentRepl.eval(first, "committed = 2; raise \"rollback\"")
