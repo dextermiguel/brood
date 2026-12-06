@@ -37,6 +37,7 @@ defmodule Brood.Server.Telegram.Bot do
     %{command: "model", description: "Show or change the model"},
     %{command: "effort", description: "Show or set reasoning effort"},
     %{command: "fast", description: "Show or toggle fast mode"},
+    %{command: "orchestrator", description: "Show or toggle orchestrator mode"},
     %{command: "daemon", description: "Daemon status and controls"},
     %{command: "compact", description: "Compact context with optional focus"},
     %{command: "stop", description: "Stop the current response"},
@@ -80,15 +81,14 @@ defmodule Brood.Server.Telegram.Bot do
       rich_drafts_enabled:
         Keyword.get(options, :rich_drafts_enabled, default_rich_drafts_enabled()),
       draft_keepalive_ms: Keyword.get(options, :draft_keepalive_ms, @draft_keepalive_ms),
-      daemon_restart: Keyword.get(options, :daemon_restart, &request_daemon_restart/0),
+      # Leave callback hooks nil by default rather than capturing local closures in
+      # GenServer state; local funs become BadFunctionError after hot code reloads.
+      daemon_restart: Keyword.get(options, :daemon_restart),
       tool_publish_interval_ms:
         Keyword.get(options, :tool_publish_interval_ms, default_tool_publish_interval()),
       agents: Keyword.get(options, :agents, Agents),
       attachments_base: Keyword.get(options, :attachments_base, nil),
-      models:
-        Keyword.get(options, :models, fn ->
-          Brood.Server.Provider.Router.available_models(timeout: 5_000)
-        end),
+      models: Keyword.get(options, :models),
       agents_monitor: nil,
       agents_retry_timer: nil,
       schedule_poll: Keyword.get(options, :schedule_poll, true),
@@ -268,7 +268,7 @@ defmodule Brood.Server.Telegram.Bot do
       :exit, _ -> :ok
     end
 
-    state.daemon_restart.()
+    invoke_daemon_restart(state.daemon_restart)
     {:noreply, state}
   end
 
@@ -581,6 +581,29 @@ defmodule Brood.Server.Telegram.Bot do
   defp dispatch_callback_data("brood:fast:" <> value, state),
     do: dispatch_text("/fast " <> value, state)
 
+  defp dispatch_callback_data("brood:orchestrator:" <> rest, state) do
+    case String.split(rest, ":", parts: 2) do
+      [value, target_agent_id] when target_agent_id != "" ->
+        if state.agent_id == target_agent_id do
+          dispatch_text("/orchestrator " <> value, state)
+        else
+          send_text(
+            state,
+            "That orchestrator menu is for a different agent. Run /orchestrator for the active agent."
+          )
+
+          state
+        end
+
+      [value] ->
+        dispatch_text("/orchestrator " <> value, state)
+
+      _ ->
+        send_text(state, "Invalid orchestrator mode. Use /orchestrator on or /orchestrator off.")
+        state
+    end
+  end
+
   defp dispatch_callback_data("brood:effort:" <> level, state),
     do: dispatch_text("/effort " <> level, state)
 
@@ -694,6 +717,7 @@ defmodule Brood.Server.Telegram.Bot do
               "permission",
               "model",
               "fast",
+              "orchestrator",
               "compact",
               "stop"
             ] do
@@ -840,6 +864,11 @@ defmodule Brood.Server.Telegram.Bot do
         lines = ["Active agent: #{state.agent_id}", "Status: #{status}", "Model: #{model}"]
 
         lines =
+          if field(snapshot, :orchestrator) == true,
+            do: lines ++ ["Orchestrator: on"],
+            else: lines
+
+        lines =
           case context_line(state) do
             nil -> lines
             line -> lines ++ [line]
@@ -965,6 +994,50 @@ defmodule Brood.Server.Telegram.Bot do
         case update_metadata(state.agents, state.agent_id, %{fast_mode: enabled}) do
           {:ok, _agent} -> send_text(state, "Fast mode set to #{value} for this model.")
           {:error, reason} -> send_text(state, "Could not change fast mode: #{reason}")
+        end
+    end
+
+    state
+  end
+
+  defp dispatch_text("/orchestrator", state) do
+    state = ensure_binding(state)
+
+    case state.agent_id && snapshot(state.agents, state.agent_id) do
+      {:ok, snapshot} ->
+        enabled = field(snapshot, :orchestrator) == true
+        status = if enabled, do: "on", else: "off"
+
+        send_text(
+          state,
+          "Orchestrator mode: #{status}",
+          orchestrator_menu(enabled, state.agent_id)
+        )
+
+      _ ->
+        send_text(state, "No active agent.")
+    end
+
+    state
+  end
+
+  defp dispatch_text("/orchestrator " <> value, state) do
+    state = ensure_binding(state)
+    value = value |> String.trim() |> String.downcase()
+
+    cond do
+      not is_binary(state.agent_id) ->
+        send_text(state, "No active agent.")
+
+      value not in ["on", "off"] ->
+        send_text(state, "Invalid orchestrator mode. Use /orchestrator on or /orchestrator off.")
+
+      true ->
+        enabled = value == "on"
+
+        case update_metadata(state.agents, state.agent_id, %{orchestrator: enabled}) do
+          {:ok, _agent} -> send_text(state, "Orchestrator mode set to #{value}.")
+          {:error, reason} -> send_text(state, "Could not change orchestrator mode: #{reason}")
         end
     end
 
@@ -1122,7 +1195,7 @@ Use /effort <low|medium|high|xhigh> to change it.",
   defp dispatch_text("/help", state) do
     send_text(
       state,
-      "/new — start a new agent\n/attach — attach to a conversation\n/status — show active agent\n/tail — show the last assistant message\n/permission — show or set REPL permission mode\n/model — show or change the model\n/effort — show or set reasoning effort\n/fast — show or toggle fast mode\n/daemon — daemon status and controls\n/compact [focus] — compact conversation context\n/stop — stop the response\n/version — show the server version\n/help — show commands"
+      "/new — start a new agent\n/attach — attach to a conversation\n/status — show active agent\n/tail — show the last assistant message\n/permission — show or set REPL permission mode\n/model — show or change the model\n/effort — show or set reasoning effort\n/fast — show or toggle fast mode\n/orchestrator — show or toggle orchestrator mode\n/daemon — daemon status and controls\n/compact [focus] — compact conversation context\n/stop — stop the response\n/version — show the server version\n/help — show commands"
     )
 
     state
@@ -1156,11 +1229,22 @@ Use /effort <low|medium|high|xhigh> to change it.",
   end
 
   defp normalize_command("/" <> command = text) do
-    case String.split(command, "@", parts: 2) do
-      [name, username] when username != "" ->
-        base = name |> String.split(~r/\s+/, parts: 2) |> hd()
-        suffix = String.replace_prefix(name, base, "")
-        if base in Enum.map(@commands, & &1.command), do: "/" <> base <> suffix, else: text
+    case String.split(command, ~r/\s+/, parts: 2) do
+      [head | tail] ->
+        case String.split(head, "@", parts: 2) do
+          [base, username] when base != "" and username != "" ->
+            if base in Enum.map(@commands, & &1.command) do
+              case tail do
+                [args] when args != "" -> "/" <> base <> " " <> args
+                _ -> "/" <> base
+              end
+            else
+              text
+            end
+
+          _ ->
+            text
+        end
 
       _ ->
         text
@@ -2485,8 +2569,9 @@ Use /effort <low|medium|high|xhigh> to change it.",
     |> String.reverse()
   end
 
-  # Catalog fetches cross the network; a failure must degrade to a text-only
-  # reply instead of crashing the bot's dispatch loop.
+  defp invoke_daemon_restart(fun) when is_function(fun, 0), do: fun.()
+  defp invoke_daemon_restart(nil), do: request_daemon_restart()
+
   defp request_daemon_restart do
     Application.get_env(:brood_server, :daemon_restart, fn -> System.stop(75) end).()
   end
@@ -2543,6 +2628,27 @@ Use /effort <low|medium|high|xhigh> to change it.",
     off_label = if enabled, do: "Off", else: "✓ Off"
     %{inline_keyboard: [[button(on_label, "brood:fast:on"), button(off_label, "brood:fast:off")]]}
   end
+
+  defp orchestrator_menu(enabled, agent_id) do
+    on_label = if enabled, do: "✓ On", else: "On"
+    off_label = if enabled, do: "Off", else: "✓ Off"
+    on_data = orchestrator_callback_data("on", agent_id)
+    off_data = orchestrator_callback_data("off", agent_id)
+
+    %{
+      inline_keyboard: [
+        [button(on_label, on_data), button(off_label, off_data)]
+      ]
+    }
+  end
+
+  defp orchestrator_callback_data(value, agent_id)
+       when is_binary(agent_id) and agent_id != "" do
+    scoped = "brood:orchestrator:" <> value <> ":" <> agent_id
+    if byte_size(scoped) <= 64, do: scoped, else: "brood:orchestrator:" <> value
+  end
+
+  defp orchestrator_callback_data(value, _agent_id), do: "brood:orchestrator:" <> value
 
   defp effort_menu(current) do
     rows =
@@ -2850,14 +2956,19 @@ Use /effort <low|medium|high|xhigh> to change it.",
     }
   end
 
+  # Catalog fetches cross the network; a failure must degrade to a text-only
+  # reply instead of crashing the bot's dispatch loop.
   defp available_model_choices(state) do
-    state.models.()
+    fetch_models(state.models)
     |> Enum.filter(&(field(&1, :available) == true))
   rescue
     _ -> []
   catch
     :exit, _ -> []
   end
+
+  defp fetch_models(fun) when is_function(fun, 0), do: fun.()
+  defp fetch_models(nil), do: Brood.Server.Provider.Router.available_models(timeout: 5_000)
 
   defp show_attach_page(state, page) do
     agents = attach_candidates(state)

@@ -2757,6 +2757,563 @@ defmodule Brood.Server.TelegramTest do
                     %{text: "Invalid fast mode. Use /fast on or /fast off."}}
   end
 
+  test "/orchestrator shows state, toggles via commands and callbacks, and surfaces in /status",
+       %{directory: directory} do
+    {:ok, store_pid} = Agent.start_link(fn -> %{orchestrator: false} end)
+    Process.register(store_pid, :telegram_orchestrator_state)
+
+    on_exit(fn ->
+      if Process.whereis(:telegram_orchestrator_state) == store_pid do
+        Process.unregister(:telegram_orchestrator_state)
+      end
+
+      if Process.alive?(store_pid), do: Agent.stop(store_pid)
+    end)
+
+    defmodule StatefulOrchestratorAgents do
+      def subscribe(_subscriber), do: :ok
+      def create(_options), do: {:ok, %{id: "telegram-agent"}}
+      def list, do: [%{id: "telegram-agent", name: "telegram", archived: false}]
+
+      def snapshot("telegram-agent") do
+        orch = Agent.get(:telegram_orchestrator_state, & &1.orchestrator)
+
+        {:ok,
+         %{
+           status: "idle",
+           provider: "codex",
+           model: "gpt-5.6-luna",
+           orchestrator: orch,
+           messages: []
+         }}
+      end
+
+      def context("telegram-agent"),
+        do: %{used: 1_000, limit: 200_000, used_pct: 0.5, headroom: 199_000, source: :estimated}
+
+      def update_metadata(id, %{orchestrator: enabled} = changes) do
+        Agent.update(:telegram_orchestrator_state, &Map.put(&1, :orchestrator, enabled))
+        send(Process.whereis(:telegram_test_observer), {:metadata_updated, id, changes})
+        {:ok, %{id: id, orchestrator: enabled}}
+      end
+    end
+
+    updates = [
+      %{
+        "update_id" => 1,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/status"}
+      },
+      %{
+        "update_id" => 2,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator"
+        }
+      },
+      %{
+        "update_id" => 3,
+        "callback_query" => %{
+          "id" => "orch-on",
+          "from" => %{"id" => 123},
+          "data" => "brood:orchestrator:on",
+          "message" => %{"message_id" => 101, "chat" => %{"id" => 456}}
+        }
+      },
+      %{
+        "update_id" => 4,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/status"}
+      },
+      %{
+        "update_id" => 5,
+        "callback_query" => %{
+          "id" => "orch-open",
+          "from" => %{"id" => 123},
+          "data" => "brood:orchestrator",
+          "message" => %{"message_id" => 102, "chat" => %{"id" => 456}}
+        }
+      },
+      %{
+        "update_id" => 6,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator OFF"
+        }
+      },
+      %{
+        "update_id" => 7,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator warp"
+        }
+      },
+      %{
+        "update_id" => 8,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator@brood_bot on"
+        }
+      },
+      %{
+        "update_id" => 9,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator@brood_bot off"
+        }
+      },
+      %{
+        "update_id" => 10,
+        "callback_query" => %{
+          "id" => "orch-garbage",
+          "from" => %{"id" => 123},
+          "data" => "brood:orchestrator:garbage",
+          "message" => %{"message_id" => 103, "chat" => %{"id" => 456}}
+        }
+      },
+      %{
+        "update_id" => 11,
+        "callback_query" => %{
+          "id" => "orch-empty-target",
+          "from" => %{"id" => 123},
+          "data" => "brood:orchestrator:on:",
+          "message" => %{"message_id" => 104, "chat" => %{"id" => 456}}
+        }
+      },
+      %{
+        "update_id" => 12,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "message_thread_id" => 9,
+          "text" => "/orchestrator@brood_bot"
+        }
+      },
+      %{
+        "update_id" => 13,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/help"}
+      }
+    ]
+
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(updates),
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: StatefulOrchestratorAgents,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(bot, :configure)
+
+    # Command registration includes /orchestrator.
+    assert_receive {:telegram_request, "setMyCommands", %{commands: commands_json}}, 1_000
+    commands = Jason.decode!(commands_json)
+    assert Enum.any?(commands, &(&1["command"] == "orchestrator"))
+
+    # 1. /status omits Orchestrator line while off.
+    assert_receive {:telegram_request, "sendMessage", %{text: status_off}}
+    assert status_off =~ "Active agent: telegram-agent"
+    refute status_off =~ "Orchestrator:"
+
+    # 2. /orchestrator renders off state with ✓ Off and On buttons.
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: off_menu_text, reply_markup: off_markup}}
+
+    assert off_menu_text == "Orchestrator mode: off"
+    off_buttons = Jason.decode!(off_markup)["inline_keyboard"] |> List.flatten()
+
+    assert Enum.any?(
+             off_buttons,
+             &(&1["text"] == "On" and
+                 &1["callback_data"] == "brood:orchestrator:on:telegram-agent")
+           )
+
+    assert Enum.any?(
+             off_buttons,
+             &(&1["text"] == "✓ Off" and
+                 &1["callback_data"] == "brood:orchestrator:off:telegram-agent")
+           )
+
+    # 3. Callback brood:orchestrator:on clears keyboard, updates metadata, confirms.
+    assert_receive {:telegram_request, "answerCallbackQuery", %{callback_query_id: "orch-on"}}
+    assert_receive {:telegram_request, "editMessageReplyMarkup", %{message_id: 101}}
+    assert_receive {:metadata_updated, "telegram-agent", %{orchestrator: true}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to on."}}
+
+    # 4. /status includes Orchestrator: on while enabled.
+    assert_receive {:telegram_request, "sendMessage", %{text: status_on}}
+    assert status_on =~ "Orchestrator: on"
+
+    # 5. Callback brood:orchestrator opens menu showing ✓ On.
+    assert_receive {:telegram_request, "answerCallbackQuery", %{callback_query_id: "orch-open"}}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: on_menu_text, reply_markup: on_markup}}
+
+    assert on_menu_text == "Orchestrator mode: on"
+    on_buttons = Jason.decode!(on_markup)["inline_keyboard"] |> List.flatten()
+
+    assert Enum.any?(
+             on_buttons,
+             &(&1["text"] == "✓ On" and
+                 &1["callback_data"] == "brood:orchestrator:on:telegram-agent")
+           )
+
+    assert Enum.any?(
+             on_buttons,
+             &(&1["text"] == "Off" and
+                 &1["callback_data"] == "brood:orchestrator:off:telegram-agent")
+           )
+
+    # 6. /orchestrator OFF disables orchestrator mode.
+    assert_receive {:metadata_updated, "telegram-agent", %{orchestrator: false}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to off."}}
+
+    # 7. Invalid argument prints usage without updating metadata.
+    assert_receive {:telegram_request, "sendMessage",
+                    %{
+                      text:
+                        "Invalid orchestrator mode. Use /orchestrator on or /orchestrator off."
+                    }}
+
+    # 8-9. Group-chat mention with arguments preserves on/off instead of dropping args.
+    assert_receive {:metadata_updated, "telegram-agent", %{orchestrator: true}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to on."}}
+    assert_receive {:metadata_updated, "telegram-agent", %{orchestrator: false}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to off."}}
+
+    # 10-11. Unknown and malformed callback data clear keyboards and reject without mutating.
+    assert_receive {:telegram_request, "answerCallbackQuery",
+                    %{callback_query_id: "orch-garbage"}}
+
+    assert_receive {:telegram_request, "editMessageReplyMarkup", %{message_id: 103}}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{
+                      text:
+                        "Invalid orchestrator mode. Use /orchestrator on or /orchestrator off."
+                    }}
+
+    assert_receive {:telegram_request, "answerCallbackQuery",
+                    %{callback_query_id: "orch-empty-target"}}
+
+    assert_receive {:telegram_request, "editMessageReplyMarkup", %{message_id: 104}}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{
+                      text:
+                        "Invalid orchestrator mode. Use /orchestrator on or /orchestrator off."
+                    }}
+
+    refute_receive {:metadata_updated, _, _}, 50
+
+    # 12. Bare group-chat mention in a topic thread routes reply with message_thread_id.
+    assert_receive {:telegram_request, "sendMessage",
+                    %{
+                      text: "Orchestrator mode: off",
+                      message_thread_id: 9,
+                      reply_markup: _
+                    }}
+
+    # 13. /help lists /orchestrator.
+    assert_receive {:telegram_request, "sendMessage", %{text: help_text}}
+    assert help_text =~ "/orchestrator"
+  end
+
+  test "stale /orchestrator menu buttons do not toggle a newly attached agent", %{
+    directory: directory
+  } do
+    defmodule MultiAgentOrchestratorMock do
+      def subscribe(_subscriber), do: :ok
+      def create(_options), do: {:ok, %{id: "agent-a"}}
+
+      def list do
+        [
+          %{id: "agent-a", name: "alpha", archived: false},
+          %{id: "agent-b", name: "beta", archived: false}
+        ]
+      end
+
+      def snapshot(id) when id in ["agent-a", "agent-b"] do
+        {:ok,
+         %{
+           status: "idle",
+           provider: "codex",
+           model: "gpt-5.6-luna",
+           orchestrator: false,
+           messages: []
+         }}
+      end
+
+      def update_metadata(id, changes) do
+        send(Process.whereis(:telegram_test_observer), {:metadata_updated, id, changes})
+        {:ok, Map.put(changes, :id, id)}
+      end
+    end
+
+    updates = [
+      %{
+        "update_id" => 1,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator"
+        }
+      },
+      %{
+        "update_id" => 2,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/attach beta"
+        }
+      },
+      %{
+        "update_id" => 3,
+        "callback_query" => %{
+          "id" => "stale-tap",
+          "from" => %{"id" => 123},
+          "data" => "brood:orchestrator:on:agent-a",
+          "message" => %{"message_id" => 101, "chat" => %{"id" => 456}}
+        }
+      },
+      %{
+        "update_id" => 4,
+        "callback_query" => %{
+          "id" => "fresh-tap",
+          "from" => %{"id" => 123},
+          "data" => "brood:orchestrator:on:agent-b",
+          "message" => %{"message_id" => 102, "chat" => %{"id" => 456}}
+        }
+      }
+    ]
+
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(updates),
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: MultiAgentOrchestratorMock,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(bot, :poll)
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Orchestrator mode: off", reply_markup: markup}}
+
+    assert markup =~ "brood:orchestrator:on:agent-a"
+    assert_receive {:telegram_request, "sendMessage", %{text: "Attached to beta" <> _}}
+
+    # Tapping agent-a's old menu while bound to agent-b clears its keyboard, refuses, and leaves agent-b untouched.
+    assert_receive {:telegram_request, "answerCallbackQuery", %{callback_query_id: "stale-tap"}}
+    assert_receive {:telegram_request, "editMessageReplyMarkup", %{message_id: 101}}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{
+                      text:
+                        "That orchestrator menu is for a different agent. Run /orchestrator for the active agent."
+                    }}
+
+    # Tapping agent-b's menu succeeds (exactly one metadata update total, targeting agent-b).
+    assert_receive {:telegram_request, "answerCallbackQuery", %{callback_query_id: "fresh-tap"}}
+    assert_receive {:telegram_request, "editMessageReplyMarkup", %{message_id: 102}}
+    assert_receive {:metadata_updated, "agent-b", %{orchestrator: true}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to on."}}
+    refute_receive {:metadata_updated, _, _}, 50
+  end
+
+  test "/orchestrator reports update errors and handles missing active agent", %{
+    directory: directory
+  } do
+    defmodule FailingOrchestratorUpdateAgents do
+      def subscribe(_subscriber), do: :ok
+      def create(_options), do: {:ok, %{id: "telegram-agent"}}
+      def snapshot("telegram-agent"), do: {:ok, %{status: "idle", orchestrator: false}}
+      def update_metadata(_id, _changes), do: {:error, "cannot update"}
+    end
+
+    defmodule UncreatableAgents do
+      def subscribe(_subscriber), do: :ok
+      def create(_options), do: {:error, "agent limit reached"}
+      def snapshot(_id), do: {:error, "unknown agent"}
+      def update_metadata(_id, _changes), do: {:error, "unknown agent"}
+    end
+
+    {:ok, err_bot} =
+      Bot.start_link(
+        name: nil,
+        client:
+          fake_client([
+            %{
+              "update_id" => 1,
+              "message" => %{
+                "from" => %{"id" => 123},
+                "chat" => %{"id" => 456},
+                "text" => "/orchestrator on"
+              }
+            }
+          ]),
+        allowed_user_id: 123,
+        state_dir: Path.join(directory, "err"),
+        agents: FailingOrchestratorUpdateAgents,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(err_bot, :poll)
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Could not change orchestrator mode: cannot update"}}
+
+    {:ok, none_bot} =
+      Bot.start_link(
+        name: nil,
+        client:
+          fake_client([
+            %{
+              "update_id" => 1,
+              "message" => %{
+                "from" => %{"id" => 123},
+                "chat" => %{"id" => 456},
+                "text" => "/orchestrator"
+              }
+            },
+            %{
+              "update_id" => 2,
+              "message" => %{
+                "from" => %{"id" => 123},
+                "chat" => %{"id" => 456},
+                "text" => "/orchestrator on"
+              }
+            }
+          ]),
+        allowed_user_id: 123,
+        state_dir: Path.join(directory, "none"),
+        agents: UncreatableAgents,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(none_bot, :poll)
+    assert_receive {:telegram_request, "sendMessage", %{text: "No active agent."}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "No active agent."}}
+  end
+
+  test "/orchestrator persists through real Brood.Server.Agents, updates live inference, and resets on /new",
+       %{directory: directory} do
+    previous_state_dir = System.get_env("BROOD_STATE_DIR")
+    previous_inference = Application.get_env(:brood_server, :default_inference)
+    state_dir = Path.join(directory, "real-state")
+    File.mkdir_p!(state_dir)
+    System.put_env("BROOD_STATE_DIR", state_dir)
+    before_ids = Brood.Server.Agents.list() |> MapSet.new(& &1.id)
+    test_pid = self()
+
+    Application.put_env(:brood_server, :default_inference, fn _messages, settings ->
+      send(test_pid, {:real_inference_orchestrator, settings.orchestrator})
+      {:ok, %{text: "ack"}}
+    end)
+
+    on_exit(fn ->
+      if is_nil(previous_inference) do
+        Application.delete_env(:brood_server, :default_inference)
+      else
+        Application.put_env(:brood_server, :default_inference, previous_inference)
+      end
+
+      for agent <- Brood.Server.Agents.list(), not MapSet.member?(before_ids, agent.id) do
+        Brood.Server.Agents.delete(agent.id)
+      end
+
+      if is_nil(previous_state_dir) do
+        System.delete_env("BROOD_STATE_DIR")
+      else
+        System.put_env("BROOD_STATE_DIR", previous_state_dir)
+      end
+    end)
+
+    updates = [
+      %{
+        "update_id" => 1,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator on"
+        }
+      },
+      %{
+        "update_id" => 2,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/status"}
+      },
+      %{
+        "update_id" => 3,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "hello"}
+      },
+      %{
+        "update_id" => 4,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/orchestrator off"
+        }
+      },
+      %{
+        "update_id" => 5,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/new"}
+      },
+      %{
+        "update_id" => 6,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/status"}
+      }
+    ]
+
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(updates),
+        allowed_user_id: 123,
+        state_dir: Path.join(directory, "real-bot"),
+        agents: Brood.Server.Agents,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(bot, :poll)
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to on."}},
+                   2_000
+
+    assert_receive {:telegram_request, "sendMessage", %{text: status_on}}, 2_000
+    assert status_on =~ "Orchestrator: on"
+    assert_receive {:real_inference_orchestrator, true}, 2_000
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "Orchestrator mode set to off."}},
+                   2_000
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "Started a new Brood agent." <> _}},
+                   2_000
+
+    assert_receive {:telegram_request, "sendMessage", %{text: status_new}}, 2_000
+    refute status_new =~ "Orchestrator:"
+
+    [_, first_id] = Regex.run(~r/Active agent: (\S+)/, status_on)
+    [_, second_id] = Regex.run(~r/Active agent: (\S+)/, status_new)
+    assert first_id != second_id
+
+    refute Brood.Server.AgentMetadata.load(first_id).orchestrator
+    assert {:ok, %{orchestrator: false}} = Brood.Server.Agents.snapshot(first_id)
+    refute Brood.Server.AgentMetadata.load(second_id).orchestrator
+  end
+
   test "default streaming opens one plain preview, coalesces edits, and settles in place", %{
     directory: directory
   } do
@@ -4090,4 +4647,121 @@ defmodule Brood.Server.TelegramTest do
     assert log =~ "polling"
     assert log =~ "409"
   end
+
+  test "default Bot state holds no local function captures that break on code reload", %{
+    directory: directory
+  } do
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        token: "test-token",
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: FakeAgents,
+        schedule_poll: false
+      )
+
+    assert local_funs(:sys.get_state(bot)) == []
+    GenServer.stop(bot)
+  end
+
+  defmodule ExternalModels do
+    def available do
+      [%{provider: "codex", model: "gpt-5.6-luna", available: true}]
+    end
+  end
+
+  test "default /daemon restart dispatches via Application env and /model works without local closures in state",
+       %{directory: directory} do
+    previous_restart = Application.fetch_env(:brood_server, :daemon_restart)
+
+    on_exit(fn ->
+      case previous_restart do
+        {:ok, value} -> Application.put_env(:brood_server, :daemon_restart, value)
+        :error -> Application.delete_env(:brood_server, :daemon_restart)
+      end
+    end)
+
+    parent = self()
+
+    Application.put_env(:brood_server, :daemon_restart, fn ->
+      send(parent, :default_daemon_restart_requested)
+    end)
+
+    updates = [
+      %{
+        "update_id" => 1,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "hello"}
+      },
+      %{
+        "update_id" => 2,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "/model"}
+      },
+      %{
+        "update_id" => 3,
+        "message" => %{
+          "from" => %{"id" => 123},
+          "chat" => %{"id" => 456},
+          "text" => "/daemon restart"
+        }
+      }
+    ]
+
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(updates),
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: FakeAgents,
+        models: &ExternalModels.available/0,
+        schedule_poll: false
+      )
+
+    # Excluding the test's fake_client transport, Bot state holds zero local
+    # closures (daemon_restart defaults to nil; models is an external MFA).
+    assert bot |> :sys.get_state() |> Map.delete(:client) |> local_funs() == []
+
+    send(bot, :poll)
+    assert_receive {:steered, "telegram-agent", "hello"}, 1_000
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Current model:" <> _, reply_markup: markup}},
+                   1_000
+
+    assert Jason.decode!(markup)["inline_keyboard"]
+           |> List.flatten()
+           |> Enum.any?(&(&1["callback_data"] == "brood:model-provider:codex"))
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "♻️ Restarting" <> _}}, 1_000
+    assert_receive :default_daemon_restart_requested, 1_000
+    assert Process.alive?(bot)
+    GenServer.stop(bot)
+  end
+
+  defp local_funs(term), do: collect_local_funs(term, [])
+
+  defp collect_local_funs(fun, acc) when is_function(fun) do
+    if :erlang.fun_info(fun, :type) == {:type, :local}, do: [fun | acc], else: acc
+  end
+
+  defp collect_local_funs(map, acc) when is_map(map) do
+    Enum.reduce(Map.to_list(map), acc, fn {k, v}, acc ->
+      acc = collect_local_funs(k, acc)
+      collect_local_funs(v, acc)
+    end)
+  end
+
+  defp collect_local_funs(tuple, acc) when is_tuple(tuple) do
+    tuple
+    |> Tuple.to_list()
+    |> Enum.reduce(acc, &collect_local_funs/2)
+  end
+
+  defp collect_local_funs([head | tail], acc) do
+    acc = collect_local_funs(head, acc)
+    collect_local_funs(tail, acc)
+  end
+
+  defp collect_local_funs(_other, acc), do: acc
 end
