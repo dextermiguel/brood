@@ -98,6 +98,7 @@ defmodule Brood.Server.Prompt do
   # user message. It must never be appended to compose/1's cacheable system text.
   defp volatile_suffix(opts) do
     [
+      orchestrator_prompt(opts),
       todo_prompt(
         Keyword.get_lazy(opts, :todos, fn ->
           case Keyword.get(opts, :agent_id) do
@@ -143,6 +144,9 @@ defmodule Brood.Server.Prompt do
           ""
       end
 
+    mode_block =
+      if orchestrator_mode?(opts), do: "\nMode: orchestrator", else: ""
+
     context_block =
       case context_line(Keyword.get(opts, :context)) do
         "" -> ""
@@ -156,9 +160,26 @@ defmodule Brood.Server.Prompt do
 
     Provider: #{provider}
     Model: #{model}
-    #{name_line}#{context_block}
+    #{name_line}#{mode_block}#{context_block}
     #{scope_line}
     """
+  end
+
+  defp orchestrator_prompt(opts) do
+    if orchestrator_mode?(opts), do: Files.read("orchestrator.md"), else: ""
+  end
+
+  defp orchestrator_mode?(opts) do
+    case Keyword.fetch(opts, :orchestrator) do
+      {:ok, value} ->
+        value == true
+
+      :error ->
+        case Keyword.get(opts, :agent_id) do
+          id when is_binary(id) -> Brood.Server.AgentMetadata.load(id).orchestrator == true
+          _ -> false
+        end
+    end
   end
 
   # The live context-window figure the terminal bar and Brood.context/0 already
@@ -498,7 +519,8 @@ defmodule Brood.Server.Prompt do
       Enum.map_join(shown, "\n", fn template ->
         id = template_id(template)
         desc = template_description(template)
-        "- #{id}: #{desc}"
+        routing = template_routing_tag(template)
+        "- #{id}#{routing}: #{desc}"
       end)
 
     more =
@@ -509,14 +531,64 @@ defmodule Brood.Server.Prompt do
     "\n\n## Template registry\n" <> entries <> more
   end
 
-  defp template_id(%{id: id}) when is_binary(id), do: id
-  defp template_id(%{name: name}) when is_binary(name), do: name
-  defp template_id(other) when is_map(other), do: to_string(other[:id] || other[:name] || "")
+  defp template_id(%{id: id}) when is_binary(id), do: sanitize_registry_text(id, 64)
+  defp template_id(%{name: name}) when is_binary(name), do: sanitize_registry_text(name, 64)
+
+  defp template_id(other) when is_map(other),
+    do: sanitize_registry_text(to_string(other[:id] || other[:name] || ""), 64)
+
   defp template_id(_), do: ""
 
-  defp template_description(%{description: desc}) when is_binary(desc), do: desc
-  defp template_description(other) when is_map(other), do: to_string(other[:description] || "")
+  defp template_description(%{description: desc}) when is_binary(desc),
+    do: sanitize_registry_text(desc, 200)
+
+  defp template_description(other) when is_map(other),
+    do: sanitize_registry_text(to_string(other[:description] || ""), 200)
+
   defp template_description(_), do: ""
+
+  defp sanitize_registry_text(text, max_len) when is_binary(text) do
+    text
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+    |> String.slice(0, max_len)
+  end
+
+  defp template_routing_tag(template) when is_map(template) do
+    provider = template_field(template, :provider)
+    model = template_field(template, :model)
+    effort = template_field(template, :effort)
+
+    model_spec =
+      cond do
+        provider != "" and model != "" -> "#{provider}/#{model}"
+        model != "" -> model
+        provider != "" -> provider
+        true -> ""
+      end
+
+    parts =
+      case {model_spec, effort} do
+        {"", ""} -> []
+        {spec, ""} -> [spec]
+        {"", eff} -> ["effort: #{eff}"]
+        {spec, eff} -> [spec, eff]
+      end
+
+    case parts do
+      [] -> ""
+      _ -> " [" <> Enum.join(parts, " · ") <> "]"
+    end
+  end
+
+  defp template_routing_tag(_), do: ""
+
+  defp template_field(template, key) do
+    case Map.get(template, key) || Map.get(template, Atom.to_string(key)) do
+      val when is_binary(val) -> sanitize_registry_text(val, 128)
+      _ -> ""
+    end
+  end
 
   defp roster_prompt(agents, self_id) do
     agents =

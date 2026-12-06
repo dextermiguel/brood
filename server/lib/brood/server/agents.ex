@@ -40,34 +40,70 @@ defmodule Brood.Server.Agents do
   to a consume-once file so a deliberate restart can resume them on boot.
   """
   def prepare_restart do
-    running_ids =
+    live_agents =
       inventory()
-      |> Enum.filter(fn {_id, pid} ->
-        is_pid(pid) and Process.alive?(pid) and live_running?(pid)
+      |> Enum.filter(fn {_id, pid} -> is_pid(pid) and Process.alive?(pid) end)
+
+    running_ids =
+      live_agents
+      |> Task.async_stream(
+        fn {id, pid} -> if live_running?(pid), do: id, else: nil end,
+        max_concurrency: max(length(live_agents), 1),
+        timeout: 2_000,
+        on_timeout: :kill_task,
+        ordered: false
+      )
+      |> Enum.flat_map(fn
+        {:ok, id} when is_binary(id) -> [id]
+        _ -> []
       end)
-      |> Enum.map(&elem(&1, 0))
       |> Enum.sort()
 
     path = restart_resume_path()
 
-    if running_ids == [] do
-      _ = File.rm(path)
-    else
-      File.mkdir_p!(Path.dirname(path))
+    write_result =
+      if running_ids == [] do
+        case File.rm(path) do
+          :ok -> :ok
+          {:error, :enoent} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+      else
+        payload = %{
+          ids: running_ids,
+          written_at: DateTime.utc_now() |> DateTime.to_iso8601()
+        }
 
-      payload = %{
-        ids: running_ids,
-        written_at: DateTime.utc_now() |> DateTime.to_iso8601()
-      }
+        atomic_write_resume_file(path, Jason.encode!(payload))
+      end
 
-      File.write!(path, Jason.encode!(payload))
+    case write_result do
+      :ok ->
+        Logger.info("restart-resume: recorded #{length(running_ids)} running agent(s)")
+        {:ok, running_ids}
+
+      {:error, reason} ->
+        Logger.warning("restart-resume: failed to write #{path}: #{inspect(reason)}")
+        {:error, reason}
     end
+  end
 
-    {:ok, running_ids}
+  defp atomic_write_resume_file(path, contents) do
+    tmp = path <> ".tmp-#{System.unique_integer([:positive])}"
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(tmp, contents),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        {:error, reason}
+    end
   end
 
   defp live_running?(pid) do
-    match?(%{status: "running"}, Conversation.snapshot(pid))
+    match?(%{status: "running"}, GenServer.call(pid, :snapshot, 1_500))
   catch
     :exit, _ -> false
   end
@@ -541,6 +577,7 @@ defmodule Brood.Server.Agents do
         :effort,
         :service_tier,
         :fast_mode,
+        :orchestrator,
         :permission_mode,
         :allow_outside_workdir,
         :context_limit,
@@ -669,7 +706,7 @@ defmodule Brood.Server.Agents do
   def handle_call({:create_new, project_root, work_root}, from, state),
     do: handle_call({:create_new, project_root, work_root, []}, from, state)
 
-  def handle_call({:create_new, project_root, work_root, _opts}, _from, state) do
+  def handle_call({:create_new, project_root, work_root, opts}, _from, state) do
     if live_agent_count(state) >= agent_limit() do
       {:reply, {:error, "agent limit reached"}, state}
     else
@@ -677,6 +714,11 @@ defmodule Brood.Server.Agents do
       :ok = Soul.ensure(id)
 
       metadata = %{project_root: Paths.normalize_root(project_root) || Paths.project_root()}
+
+      metadata =
+        if Keyword.get(opts, :orchestrator) == true,
+          do: Map.put(metadata, :orchestrator, true),
+          else: metadata
 
       metadata =
         case work_root do
@@ -1353,6 +1395,8 @@ defmodule Brood.Server.Agents do
        }}
 
   def handle_info({:resume_after_restart, ids}, state) when is_list(ids) do
+    Logger.info("restart-resume: resuming #{length(ids)} agent(s) after restart")
+
     state =
       Enum.reduce(ids, state, fn id, acc ->
         if Map.has_key?(acc.agents, id) and AgentMetadata.load(id)[:archived] != true do
@@ -1835,7 +1879,8 @@ defmodule Brood.Server.Agents do
       effort: source[:effort],
       service_tier: source[:service_tier],
       permission_mode: source[:permission_mode],
-      fast_mode: source[:fast_mode]
+      fast_mode: source[:fast_mode],
+      orchestrator: source[:orchestrator]
     }
     |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
     |> Map.new()
@@ -2200,6 +2245,7 @@ defmodule Brood.Server.Agents do
       effort: metadata.effort,
       service_tier: metadata.service_tier,
       fast_mode: metadata.fast_mode,
+      orchestrator: metadata.orchestrator,
       permission_mode: metadata.permission_mode,
       allow_outside_workdir: metadata.allow_outside_workdir,
       context_limit: AgentMetadata.context_limit(metadata.provider, metadata.model),
@@ -2248,6 +2294,7 @@ defmodule Brood.Server.Agents do
       effort: metadata.effort,
       service_tier: metadata.service_tier,
       fast_mode: metadata.fast_mode,
+      orchestrator: metadata.orchestrator,
       permission_mode: metadata.permission_mode,
       allow_outside_workdir: metadata.allow_outside_workdir,
       context_limit: AgentMetadata.context_limit(metadata.provider, metadata.model),
@@ -2283,6 +2330,7 @@ defmodule Brood.Server.Agents do
         effort: nil,
         service_tier: nil,
         fast_mode: false,
+        orchestrator: false,
         permission_mode: Brood.Server.Permission.default_mode(),
         allow_outside_workdir: false,
         context_limit: nil,
@@ -2319,6 +2367,7 @@ defmodule Brood.Server.Agents do
       effort: metadata.effort,
       service_tier: metadata.service_tier,
       fast_mode: metadata.fast_mode,
+      orchestrator: metadata.orchestrator,
       permission_mode: metadata.permission_mode,
       allow_outside_workdir: metadata.allow_outside_workdir,
       context_limit: AgentMetadata.context_limit(metadata.provider, metadata.model),
@@ -2561,6 +2610,7 @@ defmodule Brood.Server.Agents do
       (is_nil(effort) or effort in ["low", "medium", "high", "xhigh", "max"]) and
       (is_nil(model) or (is_binary(model) and model != "")) and
       (is_nil(changes[:fast_mode]) or is_boolean(changes[:fast_mode])) and
+      (not Map.has_key?(changes, :orchestrator) or is_boolean(changes[:orchestrator])) and
       (not Map.has_key?(changes, :allow_outside_workdir) or
          is_boolean(changes[:allow_outside_workdir])) and
       (is_nil(changes[:permission_mode]) or

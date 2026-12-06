@@ -20,6 +20,12 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 		if request.method == "conversation.steer" || request.method == "conversation.unqueue" || request.method == "conversation.unsteer" || envelope.ID == "" {
 			m.clearQueueSync()
 		}
+		if request.method == "agents.create" || request.method == "conversation.new" || request.method == "conversation.fork" || request.method == "worktree.create" || envelope.ID == "" {
+			m.pendingOrchestrator = nil
+		}
+		if request.method == "agents.update" || envelope.ID == "" {
+			m.orchestratorUpdateInFlight = false
+		}
 		m.creatingAgent = false
 		m.retrieving = false
 		m.loading = false
@@ -452,6 +458,12 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 				m.provider = result.Agent.Provider
 			}
 			m.fastMode = result.Agent.FastMode
+			if request.method == "agents.update" {
+				m.orchestratorUpdateInFlight = false
+			}
+			if m.pendingOrchestrator == nil {
+				m.orchestrator = result.Agent.Orchestrator
+			}
 			m.permissionMode = result.Agent.PermissionMode
 			m.allowOutsideWorkdir = result.Agent.AllowOutsideWorkdir
 			if result.Agent.Model != "" {
@@ -1023,6 +1035,10 @@ func applyCachedMetadata(cached *conversationPayload, metadata conversationPaylo
 	if metadata.CachedInputTokens > 0 {
 		cached.CachedInputTokens = metadata.CachedInputTokens
 	}
+	if metadata.Orchestrator != nil {
+		v := *metadata.Orchestrator
+		cached.Orchestrator = &v
+	}
 }
 
 func appendCachedMessage(messages []apiMessage, incoming apiMessage) []apiMessage {
@@ -1086,6 +1102,9 @@ func (m *model) applyMetadata(metadata conversationPayload) {
 		m.serviceTier = metadata.ServiceTier
 	}
 	m.fastMode = metadata.FastMode
+	if metadata.Orchestrator != nil && m.pendingOrchestrator == nil {
+		m.orchestrator = *metadata.Orchestrator
+	}
 	m.permissionMode = metadata.PermissionMode
 	// Only conversation snapshots and goal.updated events carry goal fields.
 	// Provider metadata.updated payloads omit them and must not clear the UI.

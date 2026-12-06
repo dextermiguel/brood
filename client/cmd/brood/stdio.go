@@ -48,6 +48,7 @@ type agentSummary struct {
 	Archived            bool   `json:"archived"`
 	LastActiveAt        string `json:"last_active_at"`
 	FastMode            bool   `json:"fast_mode"`
+	Orchestrator        bool   `json:"orchestrator"`
 	ContextLimit        int    `json:"context_limit"`
 	AllowOutsideWorkdir bool   `json:"allow_outside_workdir"`
 	PermissionMode      string `json:"permission_mode"`
@@ -118,6 +119,7 @@ type conversationPayload struct {
 	Effort                  string                  `json:"effort"`
 	ServiceTier             string                  `json:"service_tier"`
 	FastMode                bool                    `json:"fast_mode"`
+	Orchestrator            *bool                   `json:"orchestrator"`
 	AllowOutsideWorkdir     bool                    `json:"allow_outside_workdir"`
 	PermissionMode          string                  `json:"permission_mode"`
 	ClaudeSessionCompatible bool                    `json:"claude_session_compatible"`

@@ -95,7 +95,8 @@ defmodule Brood.Server.Conversation.Usage do
         :model,
         :effort,
         :service_tier,
-        :fast_mode
+        :fast_mode,
+        :orchestrator
       ])
     )
     |> Map.put(:context_limit, AgentMetadata.context_limit(settings[:provider], settings[:model]))

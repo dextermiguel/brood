@@ -101,12 +101,18 @@ func (m model) handleWorktreeKey(msg tea.KeyMsg) (model, tea.Cmd) {
 			return m, nil
 		case "enter", "y":
 			branch := m.worktreeConfirm.Branch
+			inheritBlankOrchestrator := m.activeAgentID == "" && m.orchestrator
 			m = m.closeWorktreeUI()
 			m.creatingAgent = true
 			m.status = "Creating worktree…"
 			m.openPendingAgent("", "Opening worktree…")
+			params := map[string]any{"branch": branch}
+			if inheritBlankOrchestrator {
+				m.orchestrator = true
+				params["orchestrator"] = true
+			}
 			return m, tea.Batch(
-				requestCmd(m.backend, "worktree.create", map[string]any{"branch": branch}),
+				requestCmd(m.backend, "worktree.create", params),
 				m.startSpinner(),
 			)
 		}

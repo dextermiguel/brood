@@ -1224,6 +1224,22 @@ defmodule Brood do
   def templates, do: Template.index()
 
   @doc """
+  Returns a template's full definition (`:id`, `:name`, `:description`,
+  `:prompt`, and any pinned `:provider`, `:model`, `:effort`, `:service_tier`).
+  """
+  def template(id) when is_binary(id), do: Template.load(id)
+
+  @doc """
+  Creates or updates a template under `templates_path/<id>/`.
+
+  Accepts a map or keyword list with any subset of `:name`, `:description`,
+  `:prompt`, `:provider`, `:model`, `:effort`, and `:service_tier`. Omitted
+  fields keep their existing values; pass `nil` or `""` to clear an optional
+  routing field (`:provider`, `:model`, `:effort`, `:service_tier`).
+  """
+  def save_template(id, attrs) when is_binary(id), do: Template.save(id, attrs)
+
+  @doc """
   Asks the user clarifying questions and ends the turn.
 
   Takes a question map or list of question maps: `:question` text, 2–4

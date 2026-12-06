@@ -118,6 +118,36 @@ defmodule Brood.Server.RestartResumeTest do
     assert is_nil(:sys.get_state(Agents).agents["dormant1"])
   end
 
+  @tag :tmp_dir
+  test "prepare_restart records healthy running agents even if another conversation is stalled",
+       %{
+         tmp_dir: tmp
+       } do
+    {:ok, running} = Agents.create()
+    {:ok, stalled} = Agents.create()
+    _ = Agents.context(running.id)
+    _ = Agents.context(stalled.id)
+
+    running_pid = :sys.get_state(Agents).agents[running.id]
+    stalled_pid = :sys.get_state(Agents).agents[stalled.id]
+    task = sleeping_task()
+
+    on_exit(fn ->
+      if Process.alive?(task.pid), do: Process.exit(task.pid, :kill)
+      if Process.alive?(stalled_pid), do: :sys.resume(stalled_pid)
+    end)
+
+    :sys.replace_state(running_pid, fn conv -> %{conv | task: task} end)
+    :sys.suspend(stalled_pid)
+
+    assert {:ok, ids} = Agents.prepare_restart()
+    assert running.id in ids
+    refute stalled.id in ids
+
+    {:ok, decoded} = Path.join(tmp, "restart-resume.json") |> File.read!() |> Jason.decode()
+    assert running.id in decoded["ids"]
+  end
+
   defp plant_dormant(id) do
     :ok =
       AgentMetadata.save(id, %{

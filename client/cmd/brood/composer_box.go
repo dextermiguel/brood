@@ -35,7 +35,7 @@ func (m model) composerBoxMeta() string {
 	if m.beamStatus() != "" {
 		return ""
 	}
-	parts := make([]string, 0, 4)
+	parts := make([]string, 0, 5)
 	if m.provider != "" {
 		parts = append(parts, m.provider)
 	}
@@ -47,6 +47,9 @@ func (m model) composerBoxMeta() string {
 	}
 	if m.permissionMode != "" {
 		parts = append(parts, strings.ReplaceAll(m.permissionMode, "_", "-"))
+	}
+	if m.orchestrator {
+		parts = append(parts, "orchestrator")
 	}
 	return strings.Join(parts, " · ")
 }

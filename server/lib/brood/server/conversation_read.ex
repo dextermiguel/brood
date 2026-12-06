@@ -68,6 +68,7 @@ defmodule Brood.Server.ConversationRead do
       permission_mode:
         Map.get(agent_meta, :permission_mode, Brood.Server.Permission.default_mode()),
       allow_outside_workdir: Map.get(agent_meta, :allow_outside_workdir, false),
+      orchestrator: Map.get(agent_meta, :orchestrator, false),
       pending_manual_approvals: [],
       claude_session_compatible: false,
       claude_session_model: nil,

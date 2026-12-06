@@ -64,6 +64,13 @@ defmodule Brood.Server.Update do
 
       emit.(progress("drain"))
       drain(opts)
+
+      try do
+        _ = Brood.Server.Agents.prepare_restart()
+      catch
+        :exit, _ -> :ok
+      end
+
       emit.(progress("restart"))
       restart(opts)
       {:ok, :staged}

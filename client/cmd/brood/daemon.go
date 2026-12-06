@@ -163,20 +163,11 @@ func prepareDaemonRestartAt(runtime daemonRuntime) {
 		return
 	}
 	defer backend.Close()
-	if err := backend.request("daemon.prepare_restart", nil); err != nil {
-		return
-	}
-	deadline := time.After(1 * time.Second)
-	for {
-		select {
-		case message, ok := <-backend.messages:
-			if !ok || message.Type == "response" || message.Type == "error" {
-				return
-			}
-		case <-deadline:
-			return
-		}
-	}
+	// connectBackend pipelines session.scope without waiting for its response,
+	// so call() is required to match daemon.prepare_restart by request ID
+	// instead of returning early on session.scope's response and closing the
+	// socket before restart-resume.json is written.
+	_, _ = backend.call("daemon.prepare_restart", nil, 5*time.Second)
 }
 
 func stopDaemonAt(runtime daemonRuntime) error {
@@ -185,20 +176,10 @@ func stopDaemonAt(runtime daemonRuntime) error {
 		return err
 	}
 	defer backend.Close()
-	if err := backend.request("daemon.stop", nil); err != nil {
-		return err
+	if _, err := backend.call("daemon.stop", nil, 5*time.Second); err != nil {
+		return fmt.Errorf("stop acknowledgement failed: %w", err)
 	}
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case message, ok := <-backend.messages:
-			if ok && message.Type == "response" {
-				return waitForDaemonExit(runtime.Endpoint, 5*time.Second)
-			}
-		case <-deadline:
-			return fmt.Errorf("timed out waiting for stop acknowledgement")
-		}
-	}
+	return waitForDaemonExit(runtime.Endpoint, 5*time.Second)
 }
 
 func waitForDaemonExit(endpoint string, timeout time.Duration) error {

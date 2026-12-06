@@ -76,6 +76,15 @@ func (b *backend) call(method string, params any, timeout time.Duration) (json.R
 			b.requeue(stashed)
 			return message.Result, nil
 		}
+		if message.Type == "error" && (message.ID == "" || message.ID == id) {
+			b.takeRequest(id)
+			b.requeue(stashed)
+			reason := strings.TrimSpace(message.Error)
+			if reason == "" {
+				reason = "backend returned an error"
+			}
+			return nil, fmt.Errorf("%s failed: %s", method, reason)
+		}
 		stashed = append(stashed, message)
 	}
 }

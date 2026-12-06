@@ -85,6 +85,9 @@ func (m *model) enterBlankConversation(status string) {
 		m.resetUserHistory()
 	}
 	m.activeAgentID = ""
+	m.orchestrator = false
+	m.pendingOrchestrator = nil
+	m.orchestratorUpdateInFlight = false
 	m.allowOutsideWorkdir = false
 	m.displayedAgentID = ""
 	m.messages = nil
@@ -284,9 +287,13 @@ func (m *model) rememberAgent(agentID string) {
 // agent's generation timestamp must never make the target appear to be
 // thinking (or make Escape cancel it) before its snapshot arrives.
 func (m *model) openPendingAgent(agentID, status string) {
+	m.orchestrator = false
+	m.pendingOrchestrator = nil
+	m.orchestratorUpdateInFlight = false
 	m.allowOutsideWorkdir = false
 	for _, agent := range m.agents {
 		if agent.ID == agentID {
+			m.orchestrator = agent.Orchestrator
 			m.allowOutsideWorkdir = agent.AllowOutsideWorkdir
 			break
 		}

@@ -261,6 +261,13 @@ defmodule Brood.Server.Telegram.Bot do
   def handle_info(:restart_daemon, state) do
     state = %{state | restart_pending: true}
     _ = Store.save(state.bridge_store, %{"clean_exit" => true, "restart_pending" => true})
+
+    try do
+      _ = Brood.Server.Agents.prepare_restart()
+    catch
+      :exit, _ -> :ok
+    end
+
     state.daemon_restart.()
     {:noreply, state}
   end

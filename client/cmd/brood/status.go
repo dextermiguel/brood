@@ -211,6 +211,9 @@ func (m model) statusSummary() string {
 		fast = "on"
 	}
 	parts = append(parts, "fast "+fast)
+	if m.orchestrator {
+		parts = append(parts, "orchestrator")
+	}
 
 	if m.contextUsedKnown && m.contextLimit > 0 {
 		ctx := formatTokens(m.contextUsed) + "/" + formatTokens(m.contextLimit)

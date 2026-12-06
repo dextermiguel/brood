@@ -1,7 +1,23 @@
 defmodule Brood.Server.TemplateMaterializeTest do
   use ExUnit.Case, async: false
 
-  alias Brood.Server.{AgentMetadata, Agents, Paths, Template}
+  alias Brood.Server.{AgentMetadata, Agents, DangerClassifier, Paths, Template}
+
+  setup do
+    previous = Application.get_env(:brood_server, :default_inference)
+
+    Application.put_env(:brood_server, :default_inference, fn _messages, _settings ->
+      {:ok, %{text: "done"}}
+    end)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:brood_server, :default_inference),
+        else: Application.put_env(:brood_server, :default_inference, previous)
+    end)
+
+    :ok
+  end
 
   defp defaults_file do
     case File.read(Path.join(Paths.state_dir(), "defaults.json")) do
@@ -61,5 +77,159 @@ defmodule Brood.Server.TemplateMaterializeTest do
     assert metadata.provider == defaults.provider
     assert metadata.model == defaults.model
     assert defaults_file() == defaults_before
+  end
+
+  test "Template.index exposes provider alongside model and effort" do
+    id =
+      write_template(%{
+        "description" => "indexed template",
+        "provider" => "antigravity",
+        "model" => "gemini-4-hydrogen",
+        "effort" => "high"
+      })
+
+    entry = Enum.find(Template.index(), &(&1.id == id))
+    assert entry.provider == "antigravity"
+    assert entry.model == "gemini-4-hydrogen"
+    assert entry.effort == "high"
+    assert entry.description == "indexed template"
+  end
+
+  test "Brood.save_template creates, merges, clears, validates, and drives Brood.spawn routing" do
+    id = "saved-tmpl-#{System.unique_integer([:positive])}"
+    on_exit(fn -> File.rm_rf!(Path.join(Template.root(), id)) end)
+
+    assert {:ok, created} =
+             Brood.save_template(id,
+               description: "Adversarial code reviewer",
+               prompt: "Try to break every diff.",
+               provider: "claude_code",
+               model: "claude-opus-5-5",
+               effort: "high"
+             )
+
+    assert created.id == id
+    assert created.name == id
+    assert created.description == "Adversarial code reviewer"
+    assert created.prompt == "Try to break every diff.\n"
+    assert created.provider == "claude_code"
+    assert created.model == "claude-opus-5-5"
+    assert created.effort == "high"
+
+    assert {:ok, loaded} = Brood.template(id)
+    assert loaded == created
+
+    # Partial update preserves description, prompt, and effort while changing model.
+    assert {:ok, updated} =
+             Brood.save_template(id,
+               provider: "antigravity",
+               model: "gemini-4-hydrogen"
+             )
+
+    assert updated.description == "Adversarial code reviewer"
+    assert updated.prompt == "Try to break every diff.\n"
+    assert updated.provider == "antigravity"
+    assert updated.model == "gemini-4-hydrogen"
+    assert updated.effort == "high"
+
+    # Spawning from the saved template pins its model without mutating global defaults;
+    # explicit spawn opts still override per call.
+    {:ok, parent} = Agents.create()
+    on_exit(fn -> Agents.delete(parent.id) end)
+
+    assert {:ok, child_default} = Agents.spawn(parent.id, id, "brief", 0, [])
+    on_exit(fn -> Agents.delete(child_default) end)
+    child_meta = AgentMetadata.load(child_default)
+    assert child_meta.provider == "antigravity"
+    assert child_meta.model == "gemini-4-hydrogen"
+    assert child_meta.effort == "high"
+
+    assert {:ok, child_override} =
+             Agents.spawn(parent.id, id, "brief", 0,
+               provider: "claude_code",
+               model: "claude-opus-5-5"
+             )
+
+    on_exit(fn -> Agents.delete(child_override) end)
+    override_meta = AgentMetadata.load(child_override)
+    assert override_meta.provider == "claude_code"
+    assert override_meta.model == "claude-opus-5-5"
+
+    # Passing nil or "" clears optional routing fields.
+    assert {:ok, cleared} =
+             Brood.save_template(id, %{provider: nil, model: "", effort: nil})
+
+    refute Map.has_key?(cleared, :provider)
+    refute Map.has_key?(cleared, :model)
+    refute Map.has_key?(cleared, :effort)
+    assert cleared.description == "Adversarial code reviewer"
+    assert cleared.prompt == "Try to break every diff.\n"
+
+    # Validation rejects bad ids, unknown fields, unsupported providers, bad effort,
+    # nil prompt, and mismatched provider/model pairs.
+    assert {:error, _} = Brood.save_template("../escape", %{description: "no"})
+    assert {:error, _} = Brood.save_template(id, %{bogus_field: "x"})
+    assert {:error, _} = Brood.save_template(id, %{provider: "not-a-provider"})
+    assert {:error, _} = Brood.save_template(id, %{effort: "turbo"})
+    assert {:error, _} = Brood.save_template(id, %{prompt: nil})
+    assert {:error, _} = Brood.save_template(id, %{model: "claude-opus-5-5"})
+    assert {:error, _} = Brood.save_template(id, %{provider: "claude_code"})
+
+    assert {:ok, _} =
+             Brood.save_template(id, %{provider: "claude_code", model: "claude-opus-5-5"})
+
+    assert {:error, _} = Brood.save_template(id, %{provider: "codex"})
+    assert {:error, _} = Brood.save_template(id, %{provider: nil})
+  end
+
+  @tag :tmp_dir
+  test "Template.save preserves existing TEMPLATE.md when metadata.json is corrupt or missing", %{
+    tmp_dir: root
+  } do
+    # Corrupt metadata.json must error and leave TEMPLATE.md untouched.
+    corrupt_dir = Path.join(root, "corrupt-one")
+    :ok = File.mkdir_p(corrupt_dir)
+    :ok = File.write(Path.join(corrupt_dir, "metadata.json"), "{not valid json")
+    :ok = File.write(Path.join(corrupt_dir, "TEMPLATE.md"), "PRECIOUS PROMPT\n")
+
+    assert {:error, "corrupt template metadata"} =
+             Template.save("corrupt-one", [description: "updated"], root)
+
+    assert File.read!(Path.join(corrupt_dir, "TEMPLATE.md")) == "PRECIOUS PROMPT\n"
+
+    # Missing metadata.json with an existing hand-written TEMPLATE.md keeps the prompt.
+    prompt_only_dir = Path.join(root, "prompt-only")
+    :ok = File.mkdir_p(prompt_only_dir)
+    :ok = File.write(Path.join(prompt_only_dir, "TEMPLATE.md"), "HAND WRITTEN\n")
+
+    assert {:ok, saved} = Template.save("prompt-only", [description: "kept"], root)
+    assert saved.prompt == "HAND WRITTEN\n"
+    assert File.read!(Path.join(prompt_only_dir, "TEMPLATE.md")) == "HAND WRITTEN\n"
+  end
+
+  @tag :tmp_dir
+  test "Template.save preserves unknown user metadata keys", %{tmp_dir: root} do
+    dir = Path.join(root, "custom-meta")
+    :ok = File.mkdir_p(dir)
+
+    :ok =
+      File.write(
+        Path.join(dir, "metadata.json"),
+        Jason.encode!(%{"name" => "custom-meta", "description" => "old", "tags" => ["core"]})
+      )
+
+    :ok = File.write(Path.join(dir, "TEMPLATE.md"), "Prompt.\n")
+
+    assert {:ok, _} = Template.save("custom-meta", %{description: "new"}, root)
+    raw = File.read!(Path.join(dir, "metadata.json")) |> Jason.decode!()
+    assert raw["tags"] == ["core"]
+    assert raw["description"] == "new"
+  end
+
+  test "Brood.template/1 is classified read-only safe while Brood.save_template/2 remains gated" do
+    assert {:skip, _} = DangerClassifier.review(~s{Brood.template("researcher")})
+
+    assert :required =
+             DangerClassifier.review(~s|Brood.save_template("researcher", %{description: "x"})|)
   end
 end

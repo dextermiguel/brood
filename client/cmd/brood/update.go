@@ -316,15 +316,27 @@ func (m model) handleProtocolEnvelope(msg protocolEnvelopeMsg) (model, tea.Cmd) 
 		m.selectAgent(agentID)
 		return m, tea.Batch(requestCmd(m.backend, "conversation.get", conversationGetParams(agentID, 0)), waitForProtocol(m.backend))
 	}
-	// A message typed into the blank terminal waits for its agent's ID.
-	if m.pendingSendText != "" && m.activeAgentID != "" && !m.creatingAgent {
+	if m.pendingOrchestrator != nil && m.activeAgentID != "" && !m.creatingAgent {
+		enabled := *m.pendingOrchestrator
+		m.pendingOrchestrator = nil
+		m.orchestrator = enabled
+		m.orchestratorUpdateInFlight = true
+		return m, tea.Batch(requestCmd(m.backend, "agents.update", map[string]any{"agent_id": m.activeAgentID, "orchestrator": enabled}), waitForProtocol(m.backend))
+	}
+	// A message typed into the blank terminal waits for its agent's ID (and any
+	// queued orchestrator mode update so the first turn runs in the chosen mode).
+	if m.pendingSendText != "" && m.activeAgentID != "" && !m.creatingAgent && !m.orchestratorUpdateInFlight {
 		text := m.pendingSendText
 		m.pendingSendText = ""
 		return m, tea.Batch(requestCmd(m.backend, "conversation.send", map[string]string{"agent_id": m.activeAgentID, "text": text}), waitForProtocol(m.backend))
 	}
 	if m.createAfterAgentList {
 		m.createAfterAgentList = false
-		return m, tea.Batch(requestCmd(m.backend, "agents.create", nil), waitForProtocol(m.backend))
+		var createParams any
+		if m.orchestrator {
+			createParams = map[string]any{"orchestrator": true}
+		}
+		return m, tea.Batch(requestCmd(m.backend, "agents.create", createParams), waitForProtocol(m.backend))
 	}
 	if m.loadAfterAgentList && m.activeAgentID != "" {
 		m.loadAfterAgentList = false

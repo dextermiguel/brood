@@ -1533,6 +1533,7 @@ defmodule Brood.Server.Conversation do
           effort: settings.effort,
           service_tier: settings.service_tier,
           fast_mode: settings.fast_mode,
+          orchestrator: Map.get(settings, :orchestrator, false),
           provider_session: provider_session,
           context: context,
           inject_runtime_context: true,
@@ -2080,7 +2081,8 @@ defmodule Brood.Server.Conversation do
       input_tokens_source: :estimated,
       effort: "medium",
       service_tier: "default",
-      fast_mode: false
+      fast_mode: false,
+      orchestrator: false
     }
   end
 
@@ -2534,6 +2536,7 @@ defmodule Brood.Server.Conversation do
       permission_mode:
         Map.get(state.settings, :permission_mode, Brood.Server.Permission.default_mode()),
       allow_outside_workdir: Map.get(state.settings, :allow_outside_workdir, false),
+      orchestrator: Map.get(state.settings, :orchestrator, false),
       pending_manual_approvals: pending_manual_approvals(state),
       claude_session_compatible: stored_provider_session_valid?(state),
       claude_session_model: state.provider_session && state.provider_session.model,

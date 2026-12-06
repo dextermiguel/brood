@@ -6,6 +6,7 @@ defmodule Brood.Server.AgentMetadata do
     effort: "medium",
     service_tier: "default",
     fast_mode: false,
+    orchestrator: false,
     permission_mode: "manual",
     allow_outside_workdir: false,
     description: "",
@@ -55,6 +56,7 @@ defmodule Brood.Server.AgentMetadata do
               |> migrate_permission_mode(atomized)
               |> migrate_antigravity_model(atomized)
               |> Map.update(:allow_outside_workdir, false, &(&1 == true))
+              |> Map.update(:orchestrator, false, &(&1 == true))
 
             if migrated.permission_mode != atomized[:permission_mode] or
                  migrated.model != atomized[:model] or
@@ -735,6 +737,7 @@ defmodule Brood.Server.AgentMetadata do
       "effort" => :effort,
       "service_tier" => :service_tier,
       "fast_mode" => :fast_mode,
+      "orchestrator" => :orchestrator,
       "auto_distill" => :auto_distill,
       "permission_mode" => :permission_mode,
       "allow_outside_workdir" => :allow_outside_workdir,

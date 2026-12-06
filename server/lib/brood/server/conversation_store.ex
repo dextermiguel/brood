@@ -505,6 +505,7 @@ defmodule Brood.Server.ConversationStore do
     "effort" => :effort,
     "service_tier" => :service_tier,
     "fast_mode" => :fast_mode,
+    "orchestrator" => :orchestrator,
     "pending_question" => :pending_question,
     "pending_secret" => :pending_secret,
     "pending_compact_focus" => :pending_compact_focus,

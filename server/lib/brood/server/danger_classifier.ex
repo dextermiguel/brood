@@ -51,6 +51,7 @@ defmodule Brood.Server.DangerClassifier do
                 :agents,
                 :inbox,
                 :templates,
+                :template,
                 :skills,
                 :skill,
                 :board,

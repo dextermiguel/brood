@@ -25,6 +25,7 @@ var commandSuggestions = []commandSuggestion{
 	{"/resume", "Find an agent"},
 	{"/effort", "Show or set model effort"},
 	{"/fast", "Toggle Fast Mode"},
+	{"/orchestrator", "Toggle Orchestrator Mode"},
 	{"/limit", "Show or set this model's context limit"},
 	{"/auto-compact", "Show or set automatic compaction percentage"},
 	{"/settings", "Agent safety and provider settings"},
@@ -90,6 +91,11 @@ func (m model) argumentSuggestions(command string) []commandSuggestion {
 		return []commandSuggestion{
 			{"/fast on", current("faster output, same model", m.fastMode)},
 			{"/fast off", current("standard output speed", !m.fastMode)},
+		}
+	case "/orchestrator":
+		return []commandSuggestion{
+			{"/orchestrator on", current("delegate work to subagents", m.orchestrator)},
+			{"/orchestrator off", current("standard direct execution", !m.orchestrator)},
 		}
 	case "/archive":
 		archived := m.activeAgentArchived()
@@ -429,6 +435,27 @@ func (m model) fastModeUpdateCmd() tea.Cmd {
 	return requestCmd(m.backend, "agents.update", map[string]any{"agent_id": m.activeAgentID, "fast_mode": m.fastMode})
 }
 
+func (m *model) applyOrchestratorMode(enabled bool) tea.Cmd {
+	m.orchestrator = enabled
+	mode := "off"
+	if enabled {
+		mode = "on"
+	}
+	m.status = "Orchestrator Mode " + mode
+	m.appendSystemReceipt("Orchestrator Mode " + mode)
+	if m.activeAgentID == "" {
+		if m.creatingAgent {
+			v := enabled
+			m.pendingOrchestrator = &v
+		} else {
+			m.pendingOrchestrator = nil
+		}
+		return nil
+	}
+	m.pendingOrchestrator = nil
+	return requestCmd(m.backend, "agents.update", map[string]any{"agent_id": m.activeAgentID, "orchestrator": enabled})
+}
+
 // runSlashCommand executes composer input that starts with a slash. The bool
 // reports whether the text was a command; anything else is sent to the agent.
 func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
@@ -603,6 +630,11 @@ func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
 		m.status = "Fast Mode " + mode
 		return m, m.fastModeUpdateCmd(), true
 
+	case "/orchestrator":
+		m.resetComposer()
+		cmd := m.applyOrchestratorMode(!m.orchestrator)
+		return m, cmd, true
+
 	case "/delete":
 
 		m.resetComposer()
@@ -720,6 +752,18 @@ func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
 		m.status = "Fast Mode " + mode
 		m.appendSystemReceipt("Fast Mode " + mode)
 		return m, m.fastModeUpdateCmd(), true
+	}
+
+	if strings.HasPrefix(text, "/orchestrator ") {
+		mode := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/orchestrator ")))
+		if mode != "on" && mode != "off" {
+			m.resetComposer()
+			m.status = "Use /orchestrator on or /orchestrator off"
+			return m, nil, true
+		}
+		m.resetComposer()
+		cmd := m.applyOrchestratorMode(mode == "on")
+		return m, cmd, true
 	}
 
 	if strings.HasPrefix(text, "/limit ") {
@@ -935,7 +979,11 @@ func (m model) sendMessage(text string) (model, tea.Cmd) {
 			return m, nil
 		}
 		m.creatingAgent = true
-		return m, tea.Batch(requestCmd(m.backend, "agents.create", nil), m.startSpinner())
+		var createParams any
+		if m.orchestrator {
+			createParams = map[string]any{"orchestrator": true}
+		}
+		return m, tea.Batch(requestCmd(m.backend, "agents.create", createParams), m.startSpinner())
 	}
 	if m.shouldQueueSend() {
 		// Render the queue row before the request crosses the stdio boundary. The

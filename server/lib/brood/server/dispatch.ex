@@ -349,8 +349,13 @@ defmodule Brood.Server.Dispatch do
   end
 
   defp dispatch(%{"id" => id, "method" => "daemon.prepare_restart"}, server) do
-    {:ok, ids} = Agents.prepare_restart()
-    send(server, {:response, id, %{ids: ids}})
+    case Agents.prepare_restart() do
+      {:ok, ids} ->
+        send(server, {:response, id, %{ids: ids}})
+
+      {:error, reason} ->
+        send(server, {:response, id, %{error: "prepare_restart failed: #{inspect(reason)}"}})
+    end
   end
 
   defp dispatch(%{"id" => id, "method" => "daemon.restart"}, server) do
@@ -385,6 +390,7 @@ defmodule Brood.Server.Dispatch do
         "effort",
         "service_tier",
         "fast_mode",
+        "orchestrator",
         "permission_mode",
         "allow_outside_workdir",
         "context_limit",
@@ -497,15 +503,21 @@ defmodule Brood.Server.Dispatch do
   end
 
   defp dispatch(%{"id" => id, "method" => "agents.create"} = request, server) do
-    scope = request["scope"] || (request["params"] && request["params"]["scope"])
+    params = Map.get(request, "params") || %{}
+    scope = request["scope"] || if(is_map(params), do: params["scope"], else: nil)
+    orchestrator = if is_map(params), do: Map.get(params, "orchestrator"), else: nil
 
-    case Agents.create(project_root: scope) do
-      {:ok, agent} ->
-        {:ok, conversation} = Agents.snapshot(agent.id)
-        send(server, {:response, id, %{agent: agent, conversation: conversation}})
+    if is_nil(orchestrator) or is_boolean(orchestrator) do
+      case Agents.create(project_root: scope, orchestrator: orchestrator == true) do
+        {:ok, agent} ->
+          {:ok, conversation} = Agents.snapshot(agent.id)
+          send(server, {:response, id, %{agent: agent, conversation: conversation}})
 
-      {:error, reason} ->
-        send(server, {:response, id, %{error: reason}})
+        {:error, reason} ->
+          send(server, {:response, id, %{error: reason}})
+      end
+    else
+      send(server, {:response, id, %{error: "invalid agent metadata"}})
     end
   end
 
@@ -750,9 +762,10 @@ defmodule Brood.Server.Dispatch do
   end
 
   defp dispatch(%{"id" => id, "method" => "worktree.create"} = request, server) do
-    params = Map.get(request, "params", %{})
-    branch = params["branch"] || request["branch"]
+    params = Map.get(request, "params") || %{}
+    branch = (is_map(params) && params["branch"]) || request["branch"]
     root = request["scope"]
+    orchestrator = if is_map(params), do: Map.get(params, "orchestrator"), else: nil
 
     cond do
       not is_binary(branch) or String.trim(branch) == "" ->
@@ -761,10 +774,17 @@ defmodule Brood.Server.Dispatch do
       not is_binary(root) or root == "" ->
         send(server, {:response, id, %{error: "no project scope"}})
 
+      not (is_nil(orchestrator) or is_boolean(orchestrator)) ->
+        send(server, {:response, id, %{error: "invalid agent metadata"}})
+
       true ->
         case Brood.Server.GitWorktree.add(root, String.trim(branch)) do
           {:ok, tree} ->
-            case Agents.create(project_root: root, work_root: tree.path) do
+            case Agents.create(
+                   project_root: root,
+                   work_root: tree.path,
+                   orchestrator: orchestrator == true
+                 ) do
               {:ok, agent} ->
                 {:ok, conversation} = Agents.snapshot(agent.id)
 

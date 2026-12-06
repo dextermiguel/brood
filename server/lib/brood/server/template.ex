@@ -16,6 +16,25 @@ defmodule Brood.Server.Template do
     "service_tier" => :service_tier
   }
 
+  @valid_efforts ["low", "medium", "high", "xhigh", "max"]
+
+  @save_keys %{
+    :name => :name,
+    "name" => :name,
+    :description => :description,
+    "description" => :description,
+    :prompt => :prompt,
+    "prompt" => :prompt,
+    :provider => :provider,
+    "provider" => :provider,
+    :model => :model,
+    "model" => :model,
+    :effort => :effort,
+    "effort" => :effort,
+    :service_tier => :service_tier,
+    "service_tier" => :service_tier
+  }
+
   @builtins %{
     "researcher" => %{
       metadata: %{
@@ -98,9 +117,11 @@ defmodule Brood.Server.Template do
     end
   end
 
-  def load(id) when is_binary(id) do
+  def load(id, root_dir \\ root())
+
+  def load(id, root_dir) when is_binary(id) and is_binary(root_dir) do
     with true <- valid_id?(id),
-         dir <- Path.join(root(), id),
+         dir <- Path.join(root_dir, id),
          {:ok, contents} <- File.read(Path.join(dir, "metadata.json")),
          {:ok, json} <- Jason.decode(contents),
          metadata when is_map(metadata) <- validate(json),
@@ -111,7 +132,155 @@ defmodule Brood.Server.Template do
     end
   end
 
-  def load(_), do: {:error, "invalid template id"}
+  def load(_, _), do: {:error, "invalid template id"}
+
+  @doc """
+  Creates or updates a template under `<root_dir>/<id>/`.
+
+  When the template already exists, only fields present in `attrs` are updated;
+  omitted fields (including unknown user-added metadata keys and `TEMPLATE.md`)
+  keep their existing values. Passing `nil` or `""` for optional routing fields
+  (`:provider`, `:model`, `:effort`, `:service_tier`) clears them. `provider`
+  and `model` must be set or cleared together.
+  """
+  def save(id, attrs, root_dir \\ root())
+
+  def save(id, attrs, root_dir) when is_binary(id) and is_binary(root_dir) do
+    with true <- valid_id?(id) || {:error, "invalid template id"},
+         {:ok, changes} <- normalize_save_attrs(attrs),
+         :ok <- validate_save_changes(changes) do
+      lock_key = {__MODULE__, Path.expand(root_dir), id}
+
+      :global.trans({lock_key, self()}, fn ->
+        do_save(id, changes, root_dir)
+      end)
+    end
+  end
+
+  def save(_, _, _), do: {:error, "invalid template id"}
+
+  defp do_save(id, changes, root_dir) do
+    dir = Path.join(root_dir, id)
+
+    with {:ok, existing_raw_meta} <- read_existing_metadata(dir, id),
+         {:ok, existing_prompt} <- read_existing_prompt(dir, Map.has_key?(changes, :prompt)),
+         {:ok, merged_meta} <- merge_and_validate_meta(existing_raw_meta, changes, id),
+         prompt <- resolve_prompt(existing_prompt, changes),
+         :ok <- File.mkdir_p(dir),
+         :ok <- atomic_write(Path.join(dir, "metadata.json"), Jason.encode!(merged_meta) <> "\n"),
+         :ok <- atomic_write(Path.join(dir, "TEMPLATE.md"), normalize_prompt(prompt)) do
+      load(id, root_dir)
+    end
+  end
+
+  defp read_existing_metadata(dir, id) do
+    meta_path = Path.join(dir, "metadata.json")
+
+    case File.read(meta_path) do
+      {:ok, contents} ->
+        case Jason.decode(contents) do
+          {:ok, json} when is_map(json) -> {:ok, json}
+          _ -> {:error, "corrupt template metadata"}
+        end
+
+      {:error, :enoent} ->
+        {:ok, %{"name" => id, "description" => ""}}
+
+      {:error, reason} ->
+        {:error, "cannot read template metadata: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp read_existing_prompt(_dir, true), do: {:ok, ""}
+
+  defp read_existing_prompt(dir, false) do
+    case read_prompt(dir) do
+      {:ok, prompt} -> {:ok, prompt}
+      {:error, reason} -> {:error, "cannot read template prompt: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp resolve_prompt(existing_prompt, changes) do
+    case Map.fetch(changes, :prompt) do
+      {:ok, text} -> text
+      :error -> existing_prompt
+    end
+  end
+
+  defp merge_and_validate_meta(existing_raw, changes, id) do
+    old_provider = non_empty_string(existing_raw["provider"])
+    old_model = non_empty_string(existing_raw["model"])
+
+    provider_changed_without_model? =
+      case Map.fetch(changes, :provider) do
+        {:ok, new_provider} ->
+          normalized = non_empty_string(new_provider)
+
+          normalized != nil and normalized != old_provider and old_model != nil and
+            not Map.has_key?(changes, :model)
+
+        :error ->
+          false
+      end
+
+    merged =
+      changes
+      |> Map.delete(:prompt)
+      |> Enum.reduce(existing_raw, fn
+        {:name, value}, acc when value in [nil, ""] ->
+          Map.put(acc, "name", id)
+
+        {:description, nil}, acc ->
+          Map.put(acc, "description", "")
+
+        {:description, value}, acc ->
+          Map.put(acc, "description", value)
+
+        {key, value}, acc when value in [nil, ""] ->
+          Map.delete(acc, Atom.to_string(key))
+
+        {key, value}, acc ->
+          Map.put(acc, Atom.to_string(key), value)
+      end)
+      |> Map.put_new("name", id)
+      |> Map.put_new("description", "")
+
+    has_provider? = non_empty_string(merged["provider"]) != nil
+    has_model? = non_empty_string(merged["model"]) != nil
+
+    cond do
+      provider_changed_without_model? ->
+        {:error, "provider change requires updating or clearing model"}
+
+      has_provider? != has_model? ->
+        {:error, "provider and model must be set together"}
+
+      true ->
+        {:ok, merged}
+    end
+  end
+
+  defp non_empty_string(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp non_empty_string(_), do: nil
+
+  defp atomic_write(path, content) do
+    tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
+
+    with :ok <- File.write(tmp, content),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, _} = error ->
+        File.rm(tmp)
+        error
+    end
+  end
 
   def materialize(id, agent_id) do
     case load(id) do
@@ -157,8 +326,11 @@ defmodule Brood.Server.Template do
 
   defp summary(root_dir, id) do
     case load_from(Path.join(root_dir, id), id) do
-      {:ok, t} -> Map.take(t, [:id, :name, :description, :model, :effort, :service_tier])
-      _ -> nil
+      {:ok, t} ->
+        Map.take(t, [:id, :name, :description, :provider, :model, :effort, :service_tier])
+
+      _ ->
+        nil
     end
   end
 
@@ -195,6 +367,60 @@ defmodule Brood.Server.Template do
   end
 
   defp validate(_), do: nil
+
+  defp normalize_save_attrs(attrs) when is_map(attrs),
+    do: normalize_save_pairs(Map.to_list(attrs))
+
+  defp normalize_save_attrs(attrs) when is_list(attrs) do
+    if Keyword.keyword?(attrs),
+      do: normalize_save_pairs(attrs),
+      else: {:error, "invalid template attributes"}
+  end
+
+  defp normalize_save_attrs(_), do: {:error, "invalid template attributes"}
+
+  defp normalize_save_pairs(pairs) do
+    Enum.reduce_while(pairs, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
+      case Map.fetch(@save_keys, key) do
+        {:ok, atom_key} -> {:cont, {:ok, Map.put(acc, atom_key, value)}}
+        :error -> {:halt, {:error, "unknown template field: #{inspect(key)}"}}
+      end
+    end)
+  end
+
+  defp validate_save_changes(changes) do
+    Enum.reduce_while(changes, :ok, fn {key, value}, :ok ->
+      case validate_save_field(key, value) do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp validate_save_field(:prompt, nil), do: {:error, "invalid value for prompt"}
+  defp validate_save_field(_key, nil), do: :ok
+  defp validate_save_field(_key, ""), do: :ok
+
+  defp validate_save_field(:provider, value) when is_binary(value) do
+    if Brood.Server.Provider.Router.supported?(value),
+      do: :ok,
+      else: {:error, "unsupported provider: #{value}"}
+  end
+
+  defp validate_save_field(:effort, value) when is_binary(value) do
+    if value in @valid_efforts,
+      do: :ok,
+      else: {:error, "invalid effort: #{value}"}
+  end
+
+  defp validate_save_field(key, value)
+       when key in [:name, :description, :prompt, :model, :service_tier] and is_binary(value),
+       do: :ok
+
+  defp validate_save_field(key, _value), do: {:error, "invalid value for #{key}"}
+
+  defp normalize_prompt(""), do: ""
+  defp normalize_prompt(prompt), do: String.trim_trailing(prompt) <> "\n"
 
   defp valid_id?(id),
     do: is_binary(id) and String.match?(id, ~r/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)

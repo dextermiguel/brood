@@ -213,6 +213,9 @@ type model struct {
 	effort                 string
 	serviceTier            string
 	fastMode               bool
+	orchestrator               bool
+	pendingOrchestrator        *bool
+	orchestratorUpdateInFlight bool
 	permissionMode         string
 	allowOutsideWorkdir    bool
 	runMode                string
