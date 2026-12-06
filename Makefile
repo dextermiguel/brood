@@ -53,7 +53,8 @@ web-test:
 # Attach an IEx shell to the running development daemon for live inspection.
 # The daemon's node name is written to <state>/node at launch.
 repl:
-	iex --sname probe_$$$$ --cookie brood_dev --remsh "$$(cat "$${BROOD_STATE_DIR:-$$HOME/.brood-dev}/node")@$$(hostname -s)"
+	@state="$${BROOD_STATE_DIR:-$$HOME/.brood-dev}"; \
+	ERL_EPMD_ADDRESS=127.0.0.1 iex --sname probe_$$$$ --cookie "$$(cat "$$state/cookie")" --erl "-kernel inet_dist_use_interface {127,0,0,1}" --remsh "$$(cat "$$state/node")@$$(hostname -s)"
 
 help:
 	@echo "Available commands:"

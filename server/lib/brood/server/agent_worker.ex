@@ -80,7 +80,7 @@ defmodule Brood.Server.AgentWorker do
     agent_id = Keyword.fetch!(options, :agent_id)
     store? = Keyword.get(options, :store, true)
     settings = AgentMetadata.load(agent_id)
-    permission_mode = Map.get(settings, :permission_mode, "allow_all")
+    permission_mode = Map.get(settings, :permission_mode, Brood.Server.Permission.default_mode())
 
     children = [
       %{

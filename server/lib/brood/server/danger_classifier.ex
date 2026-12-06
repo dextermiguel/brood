@@ -127,7 +127,13 @@ defmodule Brood.Server.DangerClassifier do
     {~r/\bgit\s+(?:reset\s+--hard|clean(?:\s|$)|checkout\s+--)/i,
      "command can discard shared work"},
     {~r/\bgit\s+restore\b(?![^\n]*--staged\b)/i, "git restore can discard shared work"},
-    {~r/\brm\s+-[^\n]*r[^\n]*f\b/i, "recursive forced deletion is hard banned"},
+    {~r/\brm\b[^\n;|&]*\s-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)[a-z]*(?:\s|$)/i,
+     "recursive forced deletion is hard banned"},
+    {~r/\brm\b[^\n;|&]*(?:\s-[a-z]*r[a-z]*|\s--recursive)\b[^\n;|&]*(?:\s-[a-z]*f[a-z]*|\s--force)\b/i,
+     "recursive forced deletion is hard banned"},
+    {~r/\brm\b[^\n;|&]*(?:\s-[a-z]*f[a-z]*|\s--force)\b[^\n;|&]*(?:\s-[a-z]*r[a-z]*|\s--recursive)\b/i,
+     "recursive forced deletion is hard banned"},
+    {~r/\bfind\b[^\n;|&]*\s-delete\b/i, "recursive deletion via find -delete is hard banned"},
     {~r/\b(?:pkill|killall)\b[^\n]*(?:brood|beam)/i, "cannot stop the Brood Agent runtime"},
     {~r/\bbrood\s+daemon\s+(?:stop|restart)\b/i,
      "cannot stop or restart the Brood Agent runtime"},
@@ -135,7 +141,7 @@ defmodule Brood.Server.DangerClassifier do
     {~r/\b:init\.stop\s*\(/, "cannot stop the Brood Agent runtime"}
   ]
 
-  @doc "Mode-independent deterministic bans, enforced even in approve-all mode."
+  @doc "Mode-independent deterministic guardrails against common destructive accidents (not a security sandbox)."
   def hard_ban(source) when is_binary(source) do
     case Enum.find(@hard_ban_patterns, fn {pattern, _reason} -> Regex.match?(pattern, source) end) do
       {_pattern, reason} -> {:deny, reason}

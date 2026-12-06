@@ -69,7 +69,7 @@ defmodule Brood.Server.AgentLifecycleMetadataTest do
 
     # Non-model settings stay per-agent.
     assert {:ok, _} = Agents.update_metadata(chosen.id, %{permission_mode: "approve"})
-    refute AgentMetadata.load(other.id).permission_mode == "manual"
+    refute AgentMetadata.load(other.id).permission_mode == "approve"
   end
 
   @tag :tmp_dir

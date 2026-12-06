@@ -118,7 +118,7 @@ func (m model) argumentSuggestions(command string) []commandSuggestion {
 	case "/permission":
 		mode := m.permissionMode
 		if mode == "" {
-			mode = "allow_all"
+			mode = "manual"
 		}
 		return []commandSuggestion{
 			{"/permission allow-all", current("approve everything except hard bans", mode == "allow_all")},

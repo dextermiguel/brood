@@ -21,7 +21,7 @@ defmodule Brood.Server.Permission do
   }
 
   @modes ~w(allow_all approve manual)
-  @default_mode "allow_all"
+  @default_mode "manual"
 
   def modes, do: @modes
   def default_mode, do: @default_mode

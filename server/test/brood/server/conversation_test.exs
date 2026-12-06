@@ -697,7 +697,7 @@ defmodule Brood.Server.ConversationTest do
       %{state | settings: Map.delete(state.settings, :permission_mode)}
     end)
 
-    assert Conversation.snapshot(conversation).permission_mode == "allow_all"
+    assert Conversation.snapshot(conversation).permission_mode == "manual"
   end
 
   test "the REPL exposes its stable agent identity" do

@@ -246,6 +246,9 @@ func TestRunSetupConfiguresProviderAndMarksOnboarded(t *testing.T) {
 	if containsMethod(writer.methods(), "defaults.update") {
 		t.Fatalf("declining TypeSafe must not call defaults.update: %v", writer.methods())
 	}
+	if !strings.Contains(out.String(), "manual mode") {
+		t.Fatalf("expected skipping TypeSafe to clarify manual mode default:\n%s", out.String())
+	}
 }
 
 func TestRunSetupRecognizesAlreadyConfiguredTypeSafe(t *testing.T) {

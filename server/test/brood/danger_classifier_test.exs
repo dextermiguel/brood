@@ -66,4 +66,32 @@ defmodule Brood.Server.DangerClassifierTest do
     assert reason =~ "secret vault"
     assert :required = DangerClassifier.review("import File; write!(path, :x)")
   end
+
+  test "hard_ban catches rm recursive/force flag permutations and find -delete without false positives" do
+    for cmd <- [
+          ~S|Brood.sh("rm -rf build")|,
+          ~S|Brood.sh("rm -fr build")|,
+          ~S|Brood.sh("rm -rfv build")|,
+          ~S|Brood.sh("rm -r -f build")|,
+          ~S|Brood.sh("rm -f -r build")|,
+          ~S|Brood.sh("rm --recursive --force build")|,
+          ~S|Brood.sh("rm --force --recursive build")|,
+          ~S|Brood.sh("rm -r --force build")|,
+          ~S|Brood.sh("rm --recursive -f build")|,
+          ~S|Brood.sh("find . -delete")|,
+          ~S|Brood.sh("find /tmp/x -name '*.log' -delete")|
+        ] do
+      assert {:deny, _reason} = DangerClassifier.hard_ban(cmd),
+             "expected hard_ban to deny: #{cmd}"
+    end
+
+    for safe_cmd <- [
+          ~S|Brood.sh("rm foo-r-f.txt")|,
+          ~S|Brood.sh("rm -f single.tmp")|,
+          ~S|Brood.sh("find . -name '*.ex'")|
+        ] do
+      assert :ok = DangerClassifier.hard_ban(safe_cmd),
+             "expected hard_ban to allow: #{safe_cmd}"
+    end
+  end
 end

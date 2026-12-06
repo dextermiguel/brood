@@ -471,7 +471,7 @@ func runSetupDaemonSteps(b *backend, out io.Writer, prompts *promptReader, inter
 				}
 			}
 		} else if !alreadyConfigured {
-			fmt.Fprintln(out, setupDimStyle.Render("  Skipped — enable anytime with `brood login typesafe` or `brood setup`."))
+			fmt.Fprintln(out, setupDimStyle.Render("  Skipped — Brood will ask before risky actions (manual mode). Enable anytime with `brood login typesafe` or `brood setup`."))
 		}
 	}
 

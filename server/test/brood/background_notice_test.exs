@@ -326,7 +326,7 @@ defmodule Brood.Server.BackgroundNoticeTest do
     agent = create_agent!()
     [{pid, _}] = Registry.lookup(Brood.Server.AgentRegistry, agent.id)
     :sys.replace_state(pid, &%{&1 | compact_task: make_ref()})
-    {:ok, repl} = AgentRepl.start_link(agent_id: agent.id)
+    {:ok, repl} = AgentRepl.start_link(agent_id: agent.id, permission_mode: "allow_all")
 
     assert {:ok, _} =
              AgentRepl.eval(repl, ~s{Brood.sh("printf failed-output; exit 7", background: true)})
@@ -347,7 +347,7 @@ defmodule Brood.Server.BackgroundNoticeTest do
     agent = create_agent!()
     [{pid, _}] = Registry.lookup(Brood.Server.AgentRegistry, agent.id)
     :sys.replace_state(pid, &%{&1 | compact_task: make_ref()})
-    {:ok, repl} = AgentRepl.start_link(agent_id: agent.id)
+    {:ok, repl} = AgentRepl.start_link(agent_id: agent.id, permission_mode: "allow_all")
 
     assert {:ok, _} =
              AgentRepl.eval(

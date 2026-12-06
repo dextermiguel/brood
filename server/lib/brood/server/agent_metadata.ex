@@ -6,7 +6,7 @@ defmodule Brood.Server.AgentMetadata do
     effort: "medium",
     service_tier: "default",
     fast_mode: false,
-    permission_mode: "allow_all",
+    permission_mode: "manual",
     allow_outside_workdir: false,
     description: "",
     pinned: false,
@@ -689,7 +689,7 @@ defmodule Brood.Server.AgentMetadata do
           decoded.permission_mode
 
         true ->
-          "allow_all"
+          Brood.Server.Permission.default_mode()
       end
 
     metadata

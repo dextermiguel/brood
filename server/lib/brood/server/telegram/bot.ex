@@ -869,7 +869,7 @@ defmodule Brood.Server.Telegram.Bot do
 
     case state.agent_id && snapshot(state.agents, state.agent_id) do
       {:ok, snapshot} ->
-        mode = field(snapshot, :permission_mode) || "allow_all"
+        mode = field(snapshot, :permission_mode) || Brood.Server.Permission.default_mode()
         send_text(state, "Permission mode: #{mode}", permission_menu())
 
       _ ->

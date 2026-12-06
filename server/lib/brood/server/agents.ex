@@ -2283,7 +2283,7 @@ defmodule Brood.Server.Agents do
         effort: nil,
         service_tier: nil,
         fast_mode: false,
-        permission_mode: "allow_all",
+        permission_mode: Brood.Server.Permission.default_mode(),
         allow_outside_workdir: false,
         context_limit: nil,
         goal: "",

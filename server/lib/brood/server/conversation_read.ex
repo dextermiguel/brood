@@ -65,7 +65,8 @@ defmodule Brood.Server.ConversationRead do
       goal: agent_meta[:goal] || "",
       goal_status: agent_meta[:goal_status] || "none",
       goal_turns: agent_meta[:goal_turns] || 0,
-      permission_mode: Map.get(agent_meta, :permission_mode, "allow_all"),
+      permission_mode:
+        Map.get(agent_meta, :permission_mode, Brood.Server.Permission.default_mode()),
       allow_outside_workdir: Map.get(agent_meta, :allow_outside_workdir, false),
       pending_manual_approvals: [],
       claude_session_compatible: false,

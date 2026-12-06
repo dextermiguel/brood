@@ -2531,7 +2531,8 @@ defmodule Brood.Server.Conversation do
       goal: state.settings[:goal] || "",
       goal_status: state.settings[:goal_status] || "none",
       goal_turns: state.settings[:goal_turns] || 0,
-      permission_mode: Map.get(state.settings, :permission_mode, "allow_all"),
+      permission_mode:
+        Map.get(state.settings, :permission_mode, Brood.Server.Permission.default_mode()),
       allow_outside_workdir: Map.get(state.settings, :allow_outside_workdir, false),
       pending_manual_approvals: pending_manual_approvals(state),
       claude_session_compatible: stored_provider_session_valid?(state),

@@ -176,7 +176,7 @@ defmodule Brood.Server.PermissionTest do
     assert reason =~ "hard_banned"
   end
 
-  test "legacy stored modes load as allow_all", %{directory: directory} do
+  test "legacy stored modes load as manual", %{directory: directory} do
     for {id, stored} <- [
           {"old-auto", %{"permission_mode" => "auto"}},
           {"old-danger", %{"permission_mode" => "dangerously_approve_all"}},
@@ -187,8 +187,21 @@ defmodule Brood.Server.PermissionTest do
       path = Path.join([directory, "agents", id, "metadata.json"])
       File.mkdir_p!(Path.dirname(path))
       File.write!(path, Jason.encode!(Map.merge(%{"id" => id, "name" => id}, stored)))
-      assert AgentMetadata.load(id).permission_mode == "allow_all"
+      assert AgentMetadata.load(id).permission_mode == "manual"
     end
+  end
+
+  test "fresh agent defaults to manual mode and gates mutating calls while allowing reads" do
+    id = "fresh-manual-agent"
+    :ok = AgentMetadata.create(id)
+    assert AgentMetadata.load(id).permission_mode == "manual"
+
+    {:ok, repl} = AgentRepl.start_link(agent_id: id)
+    assert {:ok, "2"} = AgentRepl.eval(repl, "1 + 1")
+
+    assert {:error, reason} = AgentRepl.eval(repl, ~S{Brood.sh("echo hi")})
+    assert reason =~ "manual"
+    GenServer.stop(repl)
   end
 
   test "stored approve, allow_all, and manual stay as stored", %{directory: directory} do
