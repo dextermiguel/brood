@@ -8,7 +8,7 @@
   </picture>
 </a>
 
-<h1>Brood</h1>
+<h1>Brood Agent</h1>
 
 **A swarm of durable coding agents on one Elixir/OTP daemon.**<br>
 Named lanes that message each other, prune their own context, and run on any model you already pay for.
