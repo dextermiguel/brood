@@ -258,9 +258,17 @@ const secondSection = sections[1];
     const total = sections.length;
     const totalStr = String(total).padStart(2, "0");
 
+    const WHEEL_THRESHOLD = 340;
+    const MAX_DELTA = 90;
+    const COOLDOWN_MS = 420;
+    const INERTIA_GAP_MS = 120;
+    const INERTIA_HARD_CAP_MS = 1100;
+    const DECAY_IDLE_MS = 750;
+    const TOUCH_THRESHOLD = 145;
+
     let activeIndex = 0;
     let charge = 0; // -THRESHOLD .. +THRESHOLD (wheel) or scaled by activeThreshold
-    let activeThreshold = 220;
+    let activeThreshold = WHEEL_THRESHOLD;
     let chargeDir: -1 | 0 | 1 = 0;
     let cooldownUntil = 0;
     let inertiaLockedDir: -1 | 0 | 1 = 0;
@@ -268,14 +276,6 @@ const secondSection = sections[1];
     let lastWheelAt = 0;
     let lastAbsDy = 0;
     let decayTimer: number | null = null;
-
-    const WHEEL_THRESHOLD = 220;
-    const MAX_DELTA = 110;
-    const COOLDOWN_MS = 420;
-    const INERTIA_GAP_MS = 120;
-    const INERTIA_HARD_CAP_MS = 1100;
-    const DECAY_IDLE_MS = 750;
-    const TOUCH_THRESHOLD = 110;
 
     const notifySectionDiagrams = (sec: HTMLElement, active: boolean) => {
       sec.querySelectorAll<HTMLElement>(DIAGRAM_SEL).forEach((el) => {
