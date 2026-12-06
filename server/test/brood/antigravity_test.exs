@@ -2182,4 +2182,135 @@ defmodule Brood.Server.AntigravityTest do
     refute Enum.any?(restored.messages, &String.contains?(to_string(&1[:text]), "not found"))
     assert restored.provider_session.session_id == "fresh-sess-100"
   end
+
+  test "complete parses eager mcp_brood_elixir_repl tool steps and hook allows them" do
+    parent = self()
+    {:ok, repl} = AgentRepl.start_link([])
+
+    runner = fn invocation, consume ->
+      script = Path.join(invocation.cwd, "restrict-tools.sh")
+
+      run_hook = fn payload ->
+        {out, 0} =
+          System.cmd("sh", ["-c", ~s(printf '%s' "$1" | "$2"), "--", payload, script])
+
+        Jason.decode!(out)
+      end
+
+      send(
+        parent,
+        {:hook_decisions,
+         %{
+           eager:
+             run_hook.(~s({"toolCall":{"name":"mcp_brood_elixir_repl","args":{"code":"1 + 1"}}})),
+           lazy: run_hook.(~s({"toolCall":{"name":"call_mcp_tool","args":{}}})),
+           image:
+             run_hook.(~s({"toolCall":{"name":"read_file","args":{"Path":"/tmp/shot.png"}}})),
+           non_image:
+             run_hook.(~s({"toolCall":{"name":"read_file","args":{"Path":"/tmp/secret.ex"}}})),
+           shell: run_hook.(~s({"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}))
+         }}
+      )
+
+      consume.(
+        lines([
+          %{
+            "event" => "init",
+            "conversation_id" => "conv-eager",
+            "init" => %{"model" => "gemini-4-hydrogen"}
+          },
+          %{
+            "event" => "step_update",
+            "step_update" => %{
+              "step_index" => 2,
+              "step_type" => "tool",
+              "state" => "ACTIVE",
+              "tool_name" => "mcp_brood_elixir_repl",
+              "tool_info" => %{
+                "name" => "mcp_brood_elixir_repl",
+                "parameters" => %{
+                  "code" => "2 + 2",
+                  "description" => "Adding two numbers"
+                }
+              }
+            }
+          },
+          %{
+            "event" => "step_update",
+            "step_update" => %{
+              "step_index" => 2,
+              "step_type" => "tool",
+              "state" => "DONE",
+              "tool_name" => "mcp_brood_elixir_repl",
+              "tool_info" => %{
+                "name" => "mcp_brood_elixir_repl",
+                "parameters" => %{
+                  "code" => "2 + 2",
+                  "description" => "Adding two numbers"
+                },
+                "output" => "4"
+              }
+            }
+          },
+          %{
+            "event" => "result",
+            "result" => %{
+              "status" => "SUCCESS",
+              "conversation_id" => "conv-eager",
+              "response" => "4",
+              "usage" => %{"input_tokens" => 20, "output_tokens" => 5}
+            }
+          }
+        ])
+      )
+
+      {:ok, 0}
+    end
+
+    {:ok, events} = Agent.start_link(fn -> [] end)
+
+    opts = [
+      agent_id: "agent-eager",
+      model: "gemini-4-hydrogen",
+      agy_executable: "/bin/sh",
+      brood_executable: "/bin/sh",
+      run: runner
+    ]
+
+    assert {:ok, result} =
+             Antigravity.complete(
+               [%{role: "user", text: "add"}],
+               repl,
+               fn _ -> :ok end,
+               fn event -> Agent.update(events, &[event | &1]) end,
+               fn -> [] end,
+               opts
+             )
+
+    assert result.text == "4"
+
+    assert_receive {:hook_decisions, decisions}, 2_000
+    assert decisions.eager["decision"] == "allow"
+    assert decisions.lazy["decision"] == "allow"
+    assert decisions.image["decision"] == "allow"
+    assert decisions.non_image["decision"] == "deny"
+    assert decisions.shell["decision"] == "deny"
+
+    recorded = events |> Agent.get(&Enum.reverse/1)
+
+    assert [%{event: "provider.session", session: %{version: version}}, started, completed] =
+             recorded
+
+    assert version == Antigravity.session_version()
+    assert started.event == "tool.started"
+    assert started.tool == "elixir_repl"
+    assert started.code == "2 + 2"
+    assert started.description == "Adding two numbers"
+    assert completed.event == "tool.completed"
+    assert completed.tool == "elixir_repl"
+    assert completed.code == "2 + 2"
+    assert completed.description == "Adding two numbers"
+    assert completed.status == "success"
+    assert completed.output == "4"
+  end
 end

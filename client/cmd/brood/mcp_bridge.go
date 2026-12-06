@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 )
 
 const mcpProtocolVersion = "2024-11-05"
@@ -151,6 +152,12 @@ func (s *mcpBridgeServer) handle(request mcpRequest) mcpResponse {
 			"name": "elixir_repl",
 			"description": "Evaluate Elixir code in the persistent Brood Agent REPL and return its result. " +
 				"Write the description argument first, then code, so progress renders immediately.",
+			// Opt into Antigravity CLI eager tool loading so the model receives
+			// elixir_repl's JSON schema directly (including required description)
+			// instead of lazy discovery via call_mcp_tool.
+			"_meta": map[string]any{
+				"antigravity/alwaysLoad": true,
+			},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": properties{
@@ -169,6 +176,16 @@ func (s *mcpBridgeServer) handle(request mcpRequest) mcpResponse {
 		var params mcpToolCallParams
 		if err := json.Unmarshal(request.Params, &params); err != nil || params.Name != "elixir_repl" || params.Arguments.Code == "" {
 			response.Error = &mcpError{Code: -32602, Message: "invalid elixir_repl arguments"}
+			return response
+		}
+		if strings.TrimSpace(params.Arguments.Description) == "" {
+			response.Result = map[string]any{
+				"content": []any{map[string]any{
+					"type": "text",
+					"text": "REPL error: missing required 'description' argument. Pass a short present-progress phrase in 'description' before 'code'.",
+				}},
+				"isError": true,
+			}
 			return response
 		}
 		result, err := s.eval(params.Arguments.Code, params.Arguments.Description)

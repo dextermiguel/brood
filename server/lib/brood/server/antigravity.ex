@@ -12,9 +12,10 @@ defmodule Brood.Server.Antigravity do
   # agy print-mode wall clock (default 5m). Long REPL turns exceed that.
   @print_timeout "24h"
   @mcp_tool "call_mcp_tool"
-  # Bump whenever agent.md tool declarations change, because `agy --conversation`
-  # freezes the tool list from the conversation's first turn.
-  @session_version 2
+  @eager_mcp_tool "mcp_brood_elixir_repl"
+  # Bump whenever agent.md or eager MCP tool declarations change, because
+  # `agy --conversation` freezes the tool list from the conversation's first turn.
+  @session_version 3
   @discovered_efforts_key {__MODULE__, :discovered_efforts}
   @effort_ladder ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
   @effort_suffix_regex ~r/^(?<base>.+)-(?<effort>low|medium|high|xhigh|max)$/
@@ -528,6 +529,12 @@ defmodule Brood.Server.Antigravity do
   end
 
   @antigravity_vision_note """
+  ## Calling `elixir_repl` in Antigravity
+  Use `mcp_brood_elixir_repl` (the `brood` MCP server's `elixir_repl` tool) with both **required** arguments:
+  - `description` (string, provide first): short present-progress phrase shown in the terminal (e.g. `"Read InspectWindow.cs and StatRows.cs"`). Never omit `description`.
+  - `code` (string): Elixir source to evaluate in the persistent REPL.
+  Keep printed/returned text under ~8 KB per eval (bind full file contents in REPL variables and return targeted slices or summaries) so Antigravity does not offload large text outputs to unreadable `.txt` files.
+
   ## Viewing images in Antigravity
   The `read_file` tool (image files only: png, jpg, jpeg, gif, webp) is enabled for visual inspection.
   When a user message includes `[attached image: <path>]`, or when `Brood.see/1,2` returns an
@@ -612,8 +619,8 @@ defmodule Brood.Server.Antigravity do
       "#!/bin/sh",
       "input=$(cat)",
       "normalized=$(printf '%s' \"$input\" | tr -d ' ')",
-      "if printf '%s' \"$normalized\" | grep -F '\"name\":\"" <>
-        @mcp_tool <> "\"' >/dev/null 2>&1; then",
+      "if printf '%s' \"$normalized\" | grep -E '\"name\":\"(" <>
+        @eager_mcp_tool <> "|" <> @mcp_tool <> ")\"' >/dev/null 2>&1; then",
       ~S|  printf '%s\n' '{"decision":"allow"}'|,
       ~S{elif printf '%s' "$normalized" | grep -E '"name":"(read_file|view_file)"' >/dev/null 2>&1 && printf '%s' "$normalized" | grep -Eiq '"(Path|AbsolutePath|path)":"[^"]+\.(png|jpe?g|gif|webp)"'; then},
       ~S|  printf '%s\n' '{"decision":"allow"}'|,
@@ -1075,6 +1082,14 @@ defmodule Brood.Server.Antigravity do
   defp stringify_value(value) when is_binary(value), do: value
   defp stringify_value(value) when is_map(value) or is_list(value), do: Jason.encode!(value)
   defp stringify_value(value), do: to_string(value)
+
+  defp parse_tool_params(@eager_mcp_tool, params) do
+    args = decode_params(params)
+    code = stringify_value(args["code"])
+    raw_desc = if is_binary(args["description"]), do: args["description"], else: nil
+    desc = ToolDescription.normalize(raw_desc, code)
+    {"elixir_repl", code, desc}
+  end
 
   defp parse_tool_params("call_mcp_tool", params) when is_map(params) do
     tool_name =

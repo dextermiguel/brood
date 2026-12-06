@@ -144,9 +144,42 @@ defmodule Brood.Server.ClaudeCode.Bridge do
   # because the bridge is a linked task, killed the whole run over an optional,
   # almost-always-empty read.
   defp handle_request(id, code, request, repl, on_inbox, authorization_context, on_event, opts) do
+    raw_description = Map.get(request, "description")
+
+    if not is_binary(raw_description) or String.trim(raw_description) == "" do
+      %{
+        "id" => id,
+        "status" => "failure",
+        "output" =>
+          "REPL error: missing required 'description' argument. Pass a short present-progress phrase in 'description' before 'code'."
+      }
+    else
+      do_handle_request(
+        id,
+        code,
+        raw_description,
+        repl,
+        on_inbox,
+        authorization_context,
+        on_event,
+        opts
+      )
+    end
+  end
+
+  defp do_handle_request(
+         id,
+         code,
+         raw_description,
+         repl,
+         on_inbox,
+         authorization_context,
+         on_event,
+         opts
+       ) do
     emit_tools? = Keyword.get(opts, :emit_tools, false)
     call_id = "bridge-#{id}"
-    description = ToolDescription.normalize(Map.get(request, "description", ""), code)
+    description = ToolDescription.normalize(raw_description, code)
 
     event_context = %{
       tool: "elixir_repl",

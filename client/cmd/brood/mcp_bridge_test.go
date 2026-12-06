@@ -65,7 +65,8 @@ func TestMCPBridgeAdvertisesOnlyElixirReplAndForwardsEvaluation(t *testing.T) {
 	var listed struct {
 		Result struct {
 			Tools []struct {
-				Name string `json:"name"`
+				Name string         `json:"name"`
+				Meta map[string]any `json:"_meta"`
 			} `json:"tools"`
 		} `json:"result"`
 	}
@@ -74,6 +75,9 @@ func TestMCPBridgeAdvertisesOnlyElixirReplAndForwardsEvaluation(t *testing.T) {
 	}
 	if len(listed.Result.Tools) != 1 || listed.Result.Tools[0].Name != "elixir_repl" {
 		t.Fatalf("tools = %#v", listed.Result.Tools)
+	}
+	if alwaysLoad, _ := listed.Result.Tools[0].Meta["antigravity/alwaysLoad"].(bool); !alwaysLoad {
+		t.Fatalf("expected _meta.antigravity/alwaysLoad=true, got %#v", listed.Result.Tools[0].Meta)
 	}
 	// Serialized property order is part of the contract: description precedes
 	// code so models stream the friendly progress phrase before the source.
@@ -157,5 +161,41 @@ func TestMCPBridgeEvalBoundsFrameSkipping(t *testing.T) {
 	bridge := &mcpBridgeServer{backend: client, backendIn: bufio.NewReader(client), token: "secret", agentID: "agent-1"}
 	if _, err := bridge.eval("1 + 1", "Calculating"); err == nil {
 		t.Fatal("expected bounded-skip failure, got success")
+	}
+}
+
+func TestMCPBridgeRejectsMissingOrBlankDescriptionWithoutCallingBackend(t *testing.T) {
+	var backendWrites bytes.Buffer
+	bridge := &mcpBridgeServer{
+		backend:   &backendWrites,
+		backendIn: bufio.NewReader(strings.NewReader("")),
+		token:     "secret",
+		agentID:   "agent-1",
+	}
+
+	for _, rawParams := range []string{
+		`{"name":"elixir_repl","arguments":{"code":"1 + 1"}}`,
+		`{"name":"elixir_repl","arguments":{"code":"1 + 1","description":"   "}}`,
+	} {
+		resp := bridge.handle(mcpRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  json.RawMessage(rawParams),
+		})
+		if resp.Error != nil {
+			t.Fatalf("unexpected protocol error for %s: %+v", rawParams, resp.Error)
+		}
+		result, ok := resp.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected result type %T", resp.Result)
+		}
+		if isErr, _ := result["isError"].(bool); !isErr {
+			t.Fatalf("expected isError=true for %s, got %+v", rawParams, result)
+		}
+	}
+
+	if backendWrites.Len() != 0 {
+		t.Fatalf("expected backend not to be called, wrote %q", backendWrites.String())
 	}
 }

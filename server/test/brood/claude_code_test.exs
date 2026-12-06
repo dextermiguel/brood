@@ -450,6 +450,24 @@ defmodule Brood.Server.ClaudeCodeTest do
              bridge_eval(socket, "wrong", 3, "1 + 1")
 
     assert error =~ "unauthorized"
+
+    :ok =
+      :gen_tcp.send(
+        socket,
+        Jason.encode!(%{id: 4, token: bridge.token, code: "value = 999"}) <> "\n"
+      )
+
+    {:ok, missing_desc_line} = :gen_tcp.recv(socket, 0, 5_000)
+
+    assert %{"id" => 4, "status" => "failure", "output" => missing_desc_err} =
+             Jason.decode!(missing_desc_line)
+
+    assert missing_desc_err =~ "description"
+
+    # Rejected evals must not mutate REPL state.
+    assert %{"status" => "success", "output" => "41"} =
+             bridge_eval(socket, bridge.token, 5, "value")
+
     :gen_tcp.close(socket)
     Bridge.stop(bridge)
   end
