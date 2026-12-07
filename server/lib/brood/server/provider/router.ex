@@ -331,6 +331,8 @@ defmodule Brood.Server.Provider.Router do
 
   def context_limit("claude_code", model), do: Brood.Server.ClaudeCode.context_limit(model)
 
+  def context_limit("codex", model), do: Brood.Server.Codex.context_limit(model)
+
   def context_limit("llamacpp" = provider, model) when is_binary(model) do
     case remembered_limit(provider, model) do
       limit when is_integer(limit) -> limit

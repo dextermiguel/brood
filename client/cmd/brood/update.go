@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -216,18 +215,6 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	case terminalRebuiltMsg:
 		return m.handleTerminalRebuilt(msg)
-	case xaiDeviceLoginFinishedMsg:
-		m.loginSaving = false
-		if msg.err != nil {
-			if _, missing := msg.err.(*exec.Error); missing {
-				m.loginError = "Grok Build is required for xAI device sign-in; install `grok` or use an API key."
-			} else {
-				m.loginError = "xAI device sign-in did not complete: " + msg.err.Error()
-			}
-			return m, nil
-		}
-		m.loginError = "Checking xAI sign-in…"
-		return m, requestCmd(m.backend, "auth.status", nil)
 	case tea.KeyMsg:
 		// Any keypress dismisses a mouse selection (selection.go).
 		m.clearSelection()

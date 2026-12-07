@@ -1,4 +1,4 @@
-defmodule Brood.Server.ClaudeCode.Bridge do
+defmodule Brood.Server.ReplBridge do
   @moduledoc false
 
   alias Brood.Server.{AgentRepl, Conversation, ToolDescription, WorktreeLock}
@@ -16,7 +16,7 @@ defmodule Brood.Server.ClaudeCode.Bridge do
   # key as nil, a stray config) used to reach Process.sleep/1 and kill the
   # beater silently, which stops the heartbeat and lets a healthy run time out.
   def heartbeat_ms do
-    case Application.get_env(:brood_server, :claude_bridge_heartbeat_ms) do
+    case Application.get_env(:brood_server, :repl_bridge_heartbeat_ms) do
       ms when is_integer(ms) and ms > 0 -> ms
       _ -> @heartbeat_ms
     end
@@ -53,6 +53,15 @@ defmodule Brood.Server.ClaudeCode.Bridge do
     # for this provider.
     on_event = Keyword.get(opts, :on_event, fn _event -> :ok end)
 
+    opts =
+      case Keyword.get(opts, :max_calls) do
+        limit when is_integer(limit) and limit > 0 ->
+          Keyword.put(opts, :call_counter, {:atomics.new(1, signed: false), limit})
+
+        _ ->
+          opts
+      end
+
     task =
       Task.async(fn ->
         accept(listener, repl, token, on_inbox, authorization_context, on_event, activity, opts)
@@ -79,7 +88,7 @@ defmodule Brood.Server.ClaudeCode.Bridge do
   end
 
   defp accept(listener, repl, token, on_inbox, authorization_context, on_event, activity, opts) do
-    # Block until the CLI connects or Bridge.stop closes the listener; a fixed
+    # Block until the CLI connects or ReplBridge.stop closes the listener; a fixed
     # accept timeout killed runs whose model thought for a long stretch before
     # its first tool call. The run's idle guard is what bounds a CLI that never
     # connects at all.
@@ -146,24 +155,43 @@ defmodule Brood.Server.ClaudeCode.Bridge do
   defp handle_request(id, code, request, repl, on_inbox, authorization_context, on_event, opts) do
     raw_description = Map.get(request, "description")
 
-    if not is_binary(raw_description) or String.trim(raw_description) == "" do
-      %{
-        "id" => id,
-        "status" => "failure",
-        "output" =>
-          "REPL error: missing required 'description' argument. Pass a short present-progress phrase in 'description' before 'code'."
-      }
-    else
-      do_handle_request(
-        id,
-        code,
-        raw_description,
-        repl,
-        on_inbox,
-        authorization_context,
-        on_event,
-        opts
-      )
+    cond do
+      not is_binary(raw_description) or String.trim(raw_description) == "" ->
+        %{
+          "id" => id,
+          "status" => "failure",
+          "output" =>
+            "REPL error: missing required 'description' argument. Pass a short present-progress phrase in 'description' before 'code'."
+        }
+
+      call_limit_exceeded?(opts) ->
+        {_, limit} = Keyword.fetch!(opts, :call_counter)
+
+        %{
+          "id" => id,
+          "status" => "failure",
+          "output" =>
+            "REPL error: max_rounds (#{limit}) reached; do not call tools again, finish and reply now."
+        }
+
+      true ->
+        do_handle_request(
+          id,
+          code,
+          raw_description,
+          repl,
+          on_inbox,
+          authorization_context,
+          on_event,
+          opts
+        )
+    end
+  end
+
+  defp call_limit_exceeded?(opts) do
+    case Keyword.get(opts, :call_counter) do
+      {counter, limit} -> :atomics.add_get(counter, 1, 1) > limit
+      _ -> false
     end
   end
 

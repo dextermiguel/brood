@@ -859,4 +859,156 @@ defmodule Brood.Server.ConversationTest do
     assert length(Todo.read(agent_id)) == 2
     assert length(Conversation.snapshot(conversation).todos) == 2
   end
+
+  test "persists and slices native provider_session across codex turns" do
+    agent_id = "codex-session-#{System.unique_integer([:positive])}"
+    parent = self()
+
+    inference = fn messages ->
+      send(parent, {:turn_input, messages})
+
+      {:ok,
+       %{
+         text: "reply",
+         provider: "codex",
+         model: "gpt-5.6-sol",
+         provider_session: %{
+           provider: "codex",
+           model: "gpt-5.6-sol",
+           session_id: "thread-xyz"
+         }
+       }}
+    end
+
+    :ok =
+      AgentMetadata.update(agent_id, %{
+        name: "claimed-#{agent_id}",
+        provider: "codex",
+        model: "gpt-5.6-sol"
+      })
+
+    on_exit(fn -> File.rm_rf(Path.dirname(AgentMetadata.path(agent_id))) end)
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        agent_id: agent_id,
+        inference: inference,
+        store: false
+      )
+
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("first message", conversation)
+    assert_receive {:turn_input, turn1_input}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+    assert length(turn1_input) == 1
+
+    state_after_1 = :sys.get_state(conversation)
+
+    assert %{provider: "codex", model: "gpt-5.6-sol", session_id: "thread-xyz", cursor: 2} =
+             state_after_1.provider_session
+
+    # Native codex session slices from cursor, sending only the new user message
+    next_state = %{
+      state_after_1
+      | messages: state_after_1.messages ++ [%{role: "user", text: "second message"}]
+    }
+
+    assert [%{role: "user", content: [%{text: "second message"}]}] =
+             Brood.Server.Conversation.Messages.provider_input(next_state)
+
+    assert {:ok, _} = Conversation.submit("second message", conversation)
+    assert_receive {:turn_input, _turn2_messages}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    state_after_2 = :sys.get_state(conversation)
+
+    assert %{provider: "codex", model: "gpt-5.6-sol", session_id: "thread-xyz", cursor: 4} =
+             state_after_2.provider_session
+  end
+
+  test "unrelated 'session foo not found' errors do not clear provider_session, while Codex thread-not-found does" do
+    agent_id = "codex-stale-regex-#{System.unique_integer([:positive])}"
+    parent = self()
+    attempts = :counters.new(1, [])
+
+    inference = fn messages ->
+      n = :counters.add(attempts, 1, 1) |> then(fn :ok -> :counters.get(attempts, 1) end)
+      send(parent, {:attempt, n, length(messages)})
+
+      case n do
+        1 ->
+          {:ok,
+           %{
+             text: "first",
+             provider: "codex",
+             model: "gpt-5.6-sol",
+             provider_session: %{
+               provider: "codex",
+               model: "gpt-5.6-sol",
+               session_id: "thr-1"
+             }
+           }}
+
+        2 ->
+          # Generic unrelated error should NOT clear provider_session or auto-retry.
+          {:error, "MCP tool error: session foo not found"}
+
+        3 ->
+          # Explicit Codex thread-not-found SHOULD clear provider_session and retry once.
+          {:error, "Codex thread thr-1 not found (CLI started replacement thread thr-2)"}
+
+        4 ->
+          {:ok,
+           %{
+             text: "recovered",
+             provider: "codex",
+             model: "gpt-5.6-sol",
+             provider_session: %{
+               provider: "codex",
+               model: "gpt-5.6-sol",
+               session_id: "thr-fresh"
+             }
+           }}
+      end
+    end
+
+    :ok =
+      AgentMetadata.update(agent_id, %{
+        name: "claimed-#{agent_id}",
+        provider: "codex",
+        model: "gpt-5.6-sol"
+      })
+
+    on_exit(fn -> File.rm_rf(Path.dirname(AgentMetadata.path(agent_id))) end)
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        agent_id: agent_id,
+        inference: inference,
+        store: false
+      )
+
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("hello", conversation)
+    assert_receive {:attempt, 1, 1}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    # Turn 2 fails with generic "session foo not found" -> surfaces failure without auto-retry.
+    assert {:ok, _} = Conversation.submit("second", conversation)
+    assert_receive {:attempt, 2, _}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.failed"}}, 1_000
+    refute_receive {:attempt, 3, _}, 150
+
+    # Turn 3 fails with Codex thread-not-found -> auto-retries once and completes without failing.
+    assert {:ok, _} = Conversation.submit("third", conversation)
+    assert_receive {:attempt, 3, _}, 1_000
+    assert_receive {:attempt, 4, _}, 1_000
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+    refute_received {:conversation_event, %{event: "assistant.failed"}}
+    assert %{session_id: "thr-fresh"} = :sys.get_state(conversation).provider_session
+  end
 end

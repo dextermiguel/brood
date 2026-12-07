@@ -22,14 +22,9 @@ defmodule Brood.Server.Application do
         Brood.Server.AgentReaper,
         Brood.Server.Channels.Supervisor
       ] ++
-        credential_refresh_children() ++
         update_check_children() ++ gateway_children() ++ mesh_children()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Brood.Server.Supervisor)
-  end
-
-  defp credential_refresh_children do
-    if @env == :test, do: [], else: [Brood.Server.CodexCredentials]
   end
 
   # A development daemon runs from source: the CDN channel is meaningless for

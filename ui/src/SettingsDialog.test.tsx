@@ -128,46 +128,21 @@ describe("SettingsDialog provider credentials", () => {
     expect(within(item!).getByText("Not configured")).toBeTruthy();
   });
 
-  it("imports a pasted local-tool login", async () => {
+  it("does not render credential import controls even if a legacy daemon reports importable", async () => {
     stubSettings({
-      providers: [{ provider: "codex", configured: false, importable: true }],
+      providers: [
+        { provider: "codex", configured: false, importable: true } as never,
+        { provider: "claude_code", configured: false, importable: true } as never,
+      ],
       configured: false,
-    });
-    MockWebSocket.respond("auth.import", {
-      auth: {
-        providers: [{ provider: "codex", configured: true, importable: true }],
-        configured: true,
-      },
-      provider: "codex",
-    });
-    MockWebSocket.respond("auth.status", {
-      auth: {
-        providers: [{ provider: "codex", configured: true, importable: true }],
-        configured: true,
-      },
     });
 
     await openProviders();
     const item = (await screen.findByText("codex")).closest("li");
     expect(item).not.toBeNull();
 
-    fireEvent.change(within(item!).getByLabelText("Import codex login"), {
-      target: { value: '{"tokens":{"access":"abc"}}' },
-    });
-    fireEvent.click(within(item!).getByRole("button", { name: "Import from local tool" }));
-
-    await waitFor(() => {
-      expect(sentRequests()).toContainEqual(
-        expect.objectContaining({
-          type: "request",
-          method: "auth.import",
-          params: { provider: "codex", contents: '{"tokens":{"access":"abc"}}' },
-        }),
-      );
-    });
-    await waitFor(() => {
-      expect(sentRequests().filter((message) => message.method === "auth.status")).toHaveLength(2);
-    });
+    expect(within(item!).queryByRole("button", { name: "Import from local tool" })).toBeNull();
+    expect(within(item!).queryByLabelText("Import codex login")).toBeNull();
   });
 
   it("surfaces a failed set on the row without re-reading status", async () => {

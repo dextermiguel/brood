@@ -7,7 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-func TestLoginStartsXaiDeviceFlowInsteadOfKeyEntry(t *testing.T) {
+func TestLoginOpensAPIKeyEntryForXai(t *testing.T) {
 	m := model{auth: emptyReport(), showLogin: true}
 	for i, status := range m.loginChoices() {
 		if status.Provider == "xai" {
@@ -17,29 +17,32 @@ func TestLoginStartsXaiDeviceFlowInsteadOfKeyEntry(t *testing.T) {
 	}
 
 	next, cmd := m.handleLoginKey(tea.KeyMsg{Type: tea.KeyEnter})
-	if cmd == nil {
-		t.Fatal("xAI selection must start the device-login command")
+	if cmd != nil {
+		t.Fatalf("xAI selection must open key entry without running an external command, got cmd=%v", cmd)
 	}
-	if !next.loginSaving {
-		t.Fatal("xAI device login should prevent duplicate selections while Grok Build runs")
+	if next.loginSaving {
+		t.Fatal("xAI key entry must not mark loginSaving before a key is submitted")
 	}
-	if next.loginEntering || next.loginProvider != "" {
-		t.Fatalf("xAI device login must not open an API-key field: %#v", next)
+	if !next.loginEntering || next.loginProvider != "xai" {
+		t.Fatalf("xAI selection must open the API-key input for xai, got entering=%v provider=%q", next.loginEntering, next.loginProvider)
+	}
+	if next.loginError != "" {
+		t.Fatalf("unexpected loginError: %q", next.loginError)
 	}
 }
 
-func TestXaiDeviceLoginStatusClosesTheOverlayAfterOAuthIsFound(t *testing.T) {
+func TestLoginTargetXaiOpensAPIKeyEntryOnAuthStatus(t *testing.T) {
 	m := model{
-		backend:    &backend{},
-		auth:       emptyReport(),
-		showLogin:  true,
-		loginError: "Checking xAI sign-in…",
+		backend:     &backend{},
+		auth:        emptyReport(),
+		showLogin:   true,
+		loginTarget: "xai",
 	}
 	result, err := json.Marshal(map[string]any{
 		"auth": map[string]any{
-			"configured": true,
+			"configured": false,
 			"providers": []map[string]any{{
-				"provider": "xai", "configured": true, "source": "grok_build", "type": "oauth",
+				"provider": "xai", "env": "XAI_API_KEY", "console": "console.x.ai",
 			}},
 		},
 	})
@@ -48,10 +51,13 @@ func TestXaiDeviceLoginStatusClosesTheOverlayAfterOAuthIsFound(t *testing.T) {
 	}
 
 	m.applyResponse(protocolMessage{Result: result}, requestContext{method: "auth.status"})
-	if m.showLogin {
-		t.Fatal("the overlay should close once the device login is usable")
+	if !m.showLogin {
+		t.Fatal("overlay must remain open for API-key entry")
 	}
-	if m.status != "Signed in to xAI with Grok Build OAuth" {
-		t.Fatalf("status = %q", m.status)
+	if !m.loginEntering || m.loginProvider != "xai" {
+		t.Fatalf("/login xai must enter API-key mode for xai, got entering=%v provider=%q", m.loginEntering, m.loginProvider)
+	}
+	if m.loginError != "" {
+		t.Fatalf("unexpected loginError: %q", m.loginError)
 	}
 }

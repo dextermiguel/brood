@@ -175,17 +175,14 @@ func TestUsageDocumentsProvidersAndPrecedence(t *testing.T) {
 // Brood Agent without reading its source, so a claim in it is a contract. This
 // pins the two that are easiest to get wrong by drift.
 func TestUsageDescribesTheCommandSurfaceAccurately(t *testing.T) {
-	// `daemon install` once advertised codex and grok. Neither is installable:
-	// their providers call the vendor API directly and never exec a binary, so
-	// the install would download software nothing runs.
-	for _, name := range installableCLINames() {
-		if !strings.Contains(usage, "Installable: "+name) {
-			t.Fatalf("usage does not name %q as installable", name)
-		}
-	}
 	installLine := usage[strings.Index(usage, "Installable:"):]
 	installLine = installLine[:strings.Index(installLine, "\n")]
-	for _, notInstallable := range []string{"codex", "grok"} {
+	for _, name := range installableCLINames() {
+		if !strings.Contains(installLine, name) {
+			t.Fatalf("usage does not name %q as installable: %q", name, installLine)
+		}
+	}
+	for _, notInstallable := range []string{"grok"} {
 		if strings.Contains(installLine, notInstallable) {
 			t.Fatalf("usage advertises %q as installable: %q", notInstallable, installLine)
 		}
@@ -199,9 +196,26 @@ func TestUsageDescribesTheCommandSurfaceAccurately(t *testing.T) {
 		}
 	}
 
-	// The import behaviour is the one non-obvious thing about a remote
-	// daemon; leaving it undocumented is what made setup feel broken.
-	if !strings.Contains(usage, "copies THIS machine's existing login file") {
-		t.Fatal("usage does not explain that subscription logins are copied to a remote daemon")
+	// CLI-boundary providers must sign in on the daemon's machine; help text
+	// must never claim Brood copies vendor CLI credential files from the host.
+	for _, want := range []string{
+		"never copies vendor CLI credential files",
+		"directly on the daemon's machine for CLI-boundary providers",
+		"codex login --device-auth",
+	} {
+		if !strings.Contains(usage, want) {
+			t.Fatalf("usage is missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"copies THIS machine's existing login file",
+		"For importable providers",
+		"importable logins",
+		"any imported login",
+		".credentials.json",
+	} {
+		if strings.Contains(usage, forbidden) {
+			t.Fatalf("usage must not advertise host credential copying (%q)", forbidden)
+		}
 	}
 }

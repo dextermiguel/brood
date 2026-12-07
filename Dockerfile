@@ -107,9 +107,9 @@ COPY --from=healthcheck-build --chmod=0755 /out/brood-gateway-healthcheck /usr/l
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/brood-container-entrypoint
 
 USER 10001:10001
-# HOME lives in the state volume, not in an image layer: another tool's login
-# (~/.codex/auth.json, ~/.grok/auth.json) and any CLI installed by `brood
-# daemon install` land under it, and both must survive replacing this image.
+# HOME lives in the state volume, not in an image layer: CLI state and any
+# provider CLI installed by `brood daemon install` (`claude`, `codex`) land
+# under it, and both must survive replacing this image.
 #
 # PATH picks up that volume's bin directories for the same reason. Note
 # BROOD_CLIENT_EXECUTABLE stays unset even though `brood` is now on PATH:

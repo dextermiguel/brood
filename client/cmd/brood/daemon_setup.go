@@ -214,10 +214,10 @@ func daemonSetup(request daemonSetupRequest, deps daemonSetupDeps) error {
 		runArgs = append(runArgs, "--env", "LLAMA_CPP_HOST="+host)
 	}
 	runArgs = append(runArgs,
-		// HOME is where the daemon looks for another tool's login
-		// (~/.codex/auth.json, ~/.grok/auth.json) and where an installed
-		// CLI lands. Pointing it into the volume is what makes both
-		// survive `brood daemon setup docker` being run again.
+		// HOME is where the daemon looks for CLI logins and where an
+		// installed CLI (`claude`, `codex`) lands. Pointing it into the
+		// volume is what makes both survive `brood daemon setup docker`
+		// being run again.
 		"--env", "HOME="+daemonContainerHome,
 		"--mount", "type=volume,src="+daemonStateVolume+",dst=/var/lib/brood",
 		"--mount", "type=bind,src="+project+",dst=/workspace",

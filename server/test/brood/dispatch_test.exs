@@ -8,6 +8,19 @@ defmodule Brood.Server.DispatchTest do
     assert is_map(auth)
   end
 
+  test "auth.import refuses every provider with a clear error" do
+    for provider <- ["claude_code", "muse_code", "codex", "xai", "anthropic"] do
+      assert %{error: reason} =
+               Dispatch.handle(%{
+                 "id" => "import-#{provider}",
+                 "method" => "auth.import",
+                 "params" => %{"provider" => provider, "contents" => ~s({"token":"x"})}
+               })
+
+      assert reason == "#{provider} has no importable login"
+    end
+  end
+
   test "auth.set stores a TypeSafe key without selecting a conversation model" do
     dir =
       Path.join(System.tmp_dir!(), "brood-auth-set-#{System.unique_integer([:positive])}")
@@ -562,6 +575,76 @@ defmodule Brood.Server.DispatchTest do
 
     after_cancel = Dispatch.handle(%{"id" => "sched-list-2", "method" => "schedules.list"})
     refute Enum.any?(after_cancel.schedules, &(&1.name == name and &1.agent_id == agent.id))
+  end
+
+  test "auth.delete runs CLI logout for codex and returns actionable CLI guidance for other CLI providers" do
+    dir =
+      Path.join(System.tmp_dir!(), "brood-dispatch-logout-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(dir)
+    fake_codex = Path.join(dir, "codex")
+    File.write!(fake_codex, "#!/bin/sh\nexit 0\n")
+    File.chmod!(fake_codex, 0o700)
+
+    prev_exec = System.get_env("CODEX_EXECUTABLE")
+    prev_logout = Application.get_env(:brood_server, :codex_logout_runner)
+    prev_probe = Application.get_env(:brood_server, :codex_auth_probe)
+
+    on_exit(fn ->
+      if prev_exec,
+        do: System.put_env("CODEX_EXECUTABLE", prev_exec),
+        else: System.delete_env("CODEX_EXECUTABLE")
+
+      if prev_logout,
+        do: Application.put_env(:brood_server, :codex_logout_runner, prev_logout),
+        else: Application.delete_env(:brood_server, :codex_logout_runner)
+
+      if prev_probe,
+        do: Application.put_env(:brood_server, :codex_auth_probe, prev_probe),
+        else: Application.delete_env(:brood_server, :codex_auth_probe)
+
+      File.rm_rf(dir)
+    end)
+
+    System.put_env("CODEX_EXECUTABLE", fake_codex)
+    Application.put_env(:brood_server, :codex_auth_probe, fn _ -> {:error, :not_logged_in} end)
+    Application.put_env(:brood_server, :codex_logout_runner, fn _ -> :ok end)
+
+    assert %{provider: "codex", auth: %{}} =
+             Dispatch.handle(%{
+               "id" => "logout-codex-ok",
+               "method" => "auth.delete",
+               "params" => %{"provider" => "codex"}
+             })
+
+    Application.put_env(:brood_server, :codex_logout_runner, fn _ ->
+      {:error, "logout refused"}
+    end)
+
+    assert %{error: "logout refused"} =
+             Dispatch.handle(%{
+               "id" => "logout-codex-err",
+               "method" => "auth.delete",
+               "params" => %{"provider" => "codex"}
+             })
+
+    assert %{error: claude_err} =
+             Dispatch.handle(%{
+               "id" => "logout-claude",
+               "method" => "auth.delete",
+               "params" => %{"provider" => "claude_code"}
+             })
+
+    assert claude_err =~ "claude auth logout"
+
+    assert %{error: muse_err} =
+             Dispatch.handle(%{
+               "id" => "logout-muse",
+               "method" => "auth.delete",
+               "params" => %{"provider" => "muse_code"}
+             })
+
+    assert muse_err =~ "muse logout"
   end
 
   defp worktree_repo! do

@@ -21,7 +21,6 @@ defmodule Brood.Server.OllamaTest do
         "XAI_API_KEY",
         "OPENROUTER_API_KEY",
         "FIREWORKS_API_KEY",
-        "GROK_HOME",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
         "MUSE_AUTH_PATH",
@@ -33,7 +32,6 @@ defmodule Brood.Server.OllamaTest do
 
     File.mkdir_p!(state)
     System.put_env("BROOD_STATE_DIR", state)
-    System.put_env("GROK_HOME", Path.join(state, "grok-home"))
     System.put_env("CODEX_HOME", Path.join(state, "codex-home"))
     System.put_env("CLAUDE_CONFIG_DIR", Path.join(state, "claude-config"))
     System.put_env("MUSE_AUTH_PATH", Path.join(state, "muse-auth.json"))
@@ -78,7 +76,6 @@ defmodule Brood.Server.OllamaTest do
           "GEMINI_API_KEY",
           "VERTEX_API_KEY",
           "META_API_KEY",
-          "GROK_HOME",
           "CODEX_HOME",
           "CLAUDE_CONFIG_DIR",
           "MUSE_AUTH_PATH",

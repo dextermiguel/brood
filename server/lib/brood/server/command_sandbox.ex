@@ -50,6 +50,9 @@ defmodule Brood.Server.CommandSandbox do
       env_dir("GROK_HOME"),
       Path.join(home, ".claude"),
       env_dir("CLAUDE_CONFIG_DIR"),
+      Path.join(home, ".config/muse"),
+      env_dir("MUSE_AUTH_PATH"),
+      Path.join(home, ".gemini"),
       Path.join(Brood.Server.Paths.state_dir(), "auth.json")
     ]
     |> Enum.reject(&is_nil/1)

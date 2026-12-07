@@ -339,15 +339,6 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 		m.auth = result.Auth
 		m.clampLoginSelection()
 		m.applyLoginTarget()
-		if request.method == "auth.status" && m.showLogin && m.loginError == "Checking xAI sign-in…" {
-			status, _ := result.Auth.provider("xai")
-			if status.Configured {
-				*m = m.closeLogin()
-				m.status = "Signed in to xAI with Grok Build OAuth"
-				return
-			}
-			m.loginError = "Grok Build completed but no usable xAI credential was found."
-		}
 		if request.method == "auth.set" || request.method == "auth.delete" {
 			provider, model := "", ""
 			if result.DefaultModel != nil {

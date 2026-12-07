@@ -98,5 +98,20 @@ defmodule Brood.Server.Conversation.MessagesTest do
            })
 
     refute Messages.compatible_provider_session?(%{settings: %{provider: "xai", model: "g"}})
+
+    codex_good = %{
+      settings: %{provider: "codex", model: "gpt-5.6-sol"},
+      provider_session: %{
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        session_id: "thread-123",
+        cursor: 1
+      },
+      metadata: %{},
+      messages: msgs
+    }
+
+    assert Messages.compatible_provider_session?(codex_good)
+    assert length(Messages.provider_input(codex_good)) == 1
   end
 end

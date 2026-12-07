@@ -78,7 +78,28 @@ defmodule Brood.Server.ProviderUsageTest do
     assert claude.native_session?
     assert claude.per_step_usage?
 
+    codex = Capabilities.for_provider("codex")
+    assert codex.native_session?
+    refute codex.per_step_usage?
+    assert codex.steering?
+    refute codex.pruning?
+    assert codex.compaction?
+
     refute google.native_session?
     assert google.pruning?
+  end
+
+  test "Provider.Usage normalizes Codex turn.completed billing without treating cumulative input_tokens as context occupancy" do
+    usage =
+      ProviderUsage.from_codex(%{
+        "input_tokens" => 900_000,
+        "cached_input_tokens" => 850_000,
+        "output_tokens" => 250
+      })
+
+    assert usage.context_tokens == 0
+    assert usage.cached_input_tokens == 850_000
+    assert usage.uncached_input_tokens == 50_000
+    assert usage.output_tokens == 250
   end
 end

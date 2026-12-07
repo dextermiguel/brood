@@ -33,16 +33,19 @@ type cliInstaller struct {
 	script string
 }
 
-// Only CLIs the daemon genuinely cannot work without are installable. Codex and
-// xAI are deliberately absent: their providers call the vendor HTTPS API
-// directly and need only the credential file, which `brood login` imports. An
-// install command for them would download software that nothing would run.
+// Only CLIs the daemon genuinely cannot work without are installable.
 var installableCLIs = []cliInstaller{
 	{
 		name:    "claude",
 		aliases: []string{"claude-code", "claude_code"},
 		why:     "the Claude Code provider (`claude -p`) runs this binary; without it that provider is unavailable",
 		script:  "curl -fsSL https://claude.ai/install.sh | bash",
+	},
+	{
+		name:    "codex",
+		aliases: []string{"codex-cli", "openai-codex"},
+		why:     "the Codex provider (`codex exec`) runs this binary; without it that provider is unavailable",
+		script:  `set -eu; arch=$(uname -m); case "$arch" in x86_64) target=x86_64-unknown-linux-musl ;; aarch64|arm64) target=aarch64-unknown-linux-musl ;; *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac; mkdir -p "$HOME/.local/bin"; tmp=$(mktemp -d); trap 'rm -f "$tmp/codex.tar.gz" "$tmp/codex-$target" && rmdir "$tmp" 2>/dev/null || true' EXIT; curl -fsSL "https://github.com/openai/codex/releases/latest/download/codex-${target}.tar.gz" -o "$tmp/codex.tar.gz"; tar -xzf "$tmp/codex.tar.gz" -C "$tmp"; install -m 0755 "$tmp/codex-${target}" "$HOME/.local/bin/codex"`,
 	},
 }
 

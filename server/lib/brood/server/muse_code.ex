@@ -2,7 +2,7 @@ defmodule Brood.Server.MuseCode do
   @moduledoc "Muse Code CLI provider backed by Brood Agent's MCP REPL bridge."
 
   alias Brood.Server.{AgentRepl, Credentials, Prompt, ToolDescription}
-  alias Brood.Server.ClaudeCode.Bridge
+  alias Brood.Server.ReplBridge
   alias Brood.Server.Provider.{Failure, Router, Termination, Timing}
 
   @default_model "muse-spark-1.3"
@@ -124,10 +124,9 @@ defmodule Brood.Server.MuseCode do
     xdg = Path.join(root, "xdg")
     fake_muse = Path.join(xdg, "muse")
     File.mkdir_p!(fake_muse)
-    copy_muse_auth(fake_muse)
 
     bridge =
-      Bridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
+      ReplBridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
         activity: self(),
         on_event: on_tool,
         emit_tools: true
@@ -164,7 +163,7 @@ defmodule Brood.Server.MuseCode do
           {:error, "could not run Muse Code: #{Exception.message(reason)}"}
       end
     after
-      Bridge.stop(bridge)
+      ReplBridge.stop(bridge)
       File.rm(Path.join(root, "task.txt"))
       File.rm(Path.join(root, "stderr.log"))
       if Keyword.get(opts, :cleanup_root, false), do: File.rm_rf(root)
@@ -221,7 +220,7 @@ defmodule Brood.Server.MuseCode do
 
     model = Keyword.get(opts, :model, @default_model)
     workspace = Keyword.get_lazy(opts, :workspace, fn -> File.cwd!() end)
-    auth_path = Path.join(fake_muse, "auth.json")
+    src = Credentials.muse_credentials_path()
     xdg = Path.dirname(fake_muse)
 
     args =
@@ -248,19 +247,10 @@ defmodule Brood.Server.MuseCode do
         {"HOME", root},
         {"XDG_CONFIG_HOME", xdg}
       ] ++
-        if(File.exists?(auth_path), do: [{"MUSE_AUTH_PATH", auth_path}], else: []) ++
+        if(is_binary(src) and File.regular?(src), do: [{"MUSE_AUTH_PATH", src}], else: []) ++
         ambient_api_key_env()
 
     %{command: muse, stdin: task, stderr: stderr, cwd: root, env: env, args: args}
-  end
-
-  defp copy_muse_auth(fake_muse) do
-    src = Brood.Server.Credentials.muse_credentials_path()
-    dest = Path.join(fake_muse, "auth.json")
-
-    if is_binary(src) and File.regular?(src) do
-      File.cp!(src, dest)
-    end
   end
 
   defp ambient_api_key_env do
@@ -299,7 +289,7 @@ defmodule Brood.Server.MuseCode do
       end
 
     try do
-      await_port(port, consume, idle_timeout, Bridge.activity_message(bridge))
+      await_port(port, consume, idle_timeout, ReplBridge.activity_message(bridge))
     after
       reap(port, os_pid)
     end

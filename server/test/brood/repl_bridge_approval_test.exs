@@ -1,8 +1,8 @@
-defmodule Brood.Server.ClaudeBridgeApprovalTest do
+defmodule Brood.Server.ReplBridgeApprovalTest do
   use ExUnit.Case, async: false
 
   alias Brood.Server.{AgentMetadata, AgentRepl, Conversation, PermissionContext}
-  alias Brood.Server.ClaudeCode.Bridge
+  alias Brood.Server.ReplBridge
 
   @moduletag :tmp_dir
   setup %{tmp_dir: tmp} do
@@ -126,7 +126,7 @@ defmodule Brood.Server.ClaudeBridgeApprovalTest do
         %{role: "user", text: "Perform the requested external-directory task."}
       ])
 
-    bridge = Bridge.start(repl, fn -> [] end, context, conversation: conversation)
+    bridge = ReplBridge.start(repl, fn -> [] end, context, conversation: conversation)
 
     on_exit(fn ->
       :gen_tcp.close(bridge.listener)

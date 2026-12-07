@@ -48,7 +48,7 @@ var modelChoices = []modelChoice{
 	{"vertex", "gemini-2.5-pro", "Google Vertex AI · requires VERTEX_API_KEY"},
 	{"zai", "glm-5.2", "Z.ai API · requires ZAI_API_KEY"},
 	{"tinfoil", "kimi-k3-1-pro", "Tinfoil verified enclave · requires TINFOIL_API_KEY"},
-	{"xai", "grok-4.6", "Grok Build OAuth or XAI_API_KEY"},
+	{"xai", "grok-4.6", "xAI API · requires XAI_API_KEY"},
 	{"openrouter", "openai/gpt-5.2", "OpenRouter API · requires OPENROUTER_API_KEY"},
 	{"teamorouter", "gpt-5.6-sol", "TeamoRouter · requires TEAMOROUTER_API_KEY"},
 }

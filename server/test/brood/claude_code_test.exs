@@ -2,7 +2,7 @@ defmodule Brood.Server.ClaudeCodeTest do
   use ExUnit.Case, async: false
 
   alias Brood.Server.{AgentRepl, ClaudeCode, PermissionContext}
-  alias Brood.Server.ClaudeCode.Bridge
+  alias Brood.Server.ReplBridge
   alias Brood.Server.Provider.{Router, Termination}
 
   setup do
@@ -435,7 +435,7 @@ defmodule Brood.Server.ClaudeCodeTest do
 
   test "private bridge evaluates in the persistent AgentRepl and rejects a bad token" do
     {:ok, repl} = AgentRepl.start_link([])
-    bridge = Bridge.start(repl)
+    bridge = ReplBridge.start(repl)
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -469,7 +469,7 @@ defmodule Brood.Server.ClaudeCodeTest do
              bridge_eval(socket, bridge.token, 5, "value")
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   test "private bridge appends steered messages to settled tool output" do
@@ -487,7 +487,7 @@ defmodule Brood.Server.ClaudeCodeTest do
       end)
     end
 
-    bridge = Bridge.start(repl, on_inbox)
+    bridge = ReplBridge.start(repl, on_inbox)
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -513,12 +513,12 @@ defmodule Brood.Server.ClaudeCodeTest do
     assert failed =~ "seen on failure"
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   test "private bridge frames a large evaluation as one request and one response" do
     {:ok, repl} = AgentRepl.start_link([])
-    bridge = Bridge.start(repl)
+    bridge = ReplBridge.start(repl)
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [
@@ -543,7 +543,7 @@ defmodule Brood.Server.ClaudeCodeTest do
              bridge_eval(socket, bridge.token, 8, "1 + 1")
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   test "an installed but unsigned-in run names Claude Code and the sign-in command" do
@@ -805,7 +805,7 @@ defmodule Brood.Server.ClaudeCodeTest do
         %{role: "user", text: "Run this calculation."}
       ])
 
-    bridge = Bridge.start(repl, fn -> [] end, snapshot)
+    bridge = ReplBridge.start(repl, fn -> [] end, snapshot)
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -817,7 +817,7 @@ defmodule Brood.Server.ClaudeCodeTest do
                     [%{"role" => "user", "text" => "Run this calculation."}]}
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   test "a denied bridge eval emits permission.approval.* events for the client's rejection glyph" do
@@ -832,7 +832,7 @@ defmodule Brood.Server.ClaudeCodeTest do
 
     snapshot = PermissionContext.snapshot("claude-denied", [%{role: "user", text: "do it"}])
     on_event = fn event -> send(parent, {:bridge_event, event}) end
-    bridge = Bridge.start(repl, fn -> [] end, snapshot, on_event: on_event)
+    bridge = ReplBridge.start(repl, fn -> [] end, snapshot, on_event: on_event)
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -858,7 +858,7 @@ defmodule Brood.Server.ClaudeCodeTest do
                     }}
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   test "an approved bridge eval emits permission.approval.completed with outcome approved" do
@@ -873,7 +873,7 @@ defmodule Brood.Server.ClaudeCodeTest do
 
     snapshot = PermissionContext.snapshot("claude-approved", [%{role: "user", text: "do it"}])
     on_event = fn event -> send(parent, {:bridge_event, event}) end
-    bridge = Bridge.start(repl, fn -> [] end, snapshot, on_event: on_event)
+    bridge = ReplBridge.start(repl, fn -> [] end, snapshot, on_event: on_event)
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -886,7 +886,7 @@ defmodule Brood.Server.ClaudeCodeTest do
     assert_receive {:bridge_event, %{event: "permission.approval.completed", outcome: "approved"}}
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   defp complete_real(repl, claude, opts) do
@@ -1019,13 +1019,13 @@ defmodule Brood.Server.ClaudeCodeTest do
 
   @tag :tmp_dir
   test "a CLI held silent by an in-flight eval outlives the idle window", %{tmp_dir: tmp} do
-    previous = Application.fetch_env(:brood_server, :claude_bridge_heartbeat_ms)
-    Application.put_env(:brood_server, :claude_bridge_heartbeat_ms, 100)
+    previous = Application.fetch_env(:brood_server, :repl_bridge_heartbeat_ms)
+    Application.put_env(:brood_server, :repl_bridge_heartbeat_ms, 100)
 
     on_exit(fn ->
       case previous do
-        {:ok, value} -> Application.put_env(:brood_server, :claude_bridge_heartbeat_ms, value)
-        :error -> Application.delete_env(:brood_server, :claude_bridge_heartbeat_ms)
+        {:ok, value} -> Application.put_env(:brood_server, :repl_bridge_heartbeat_ms, value)
+        :error -> Application.delete_env(:brood_server, :repl_bridge_heartbeat_ms)
       end
     end)
 
@@ -1101,7 +1101,7 @@ defmodule Brood.Server.ClaudeCodeTest do
 
   test "the bridge keeps serving after the CLI reconnects" do
     {:ok, repl} = AgentRepl.start_link([])
-    bridge = Bridge.start(repl, fn -> [] end, [])
+    bridge = ReplBridge.start(repl, fn -> [] end, [])
 
     {:ok, first} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -1116,7 +1116,7 @@ defmodule Brood.Server.ClaudeCodeTest do
 
     assert %{"output" => "4"} = bridge_eval(second, bridge.token, 2, "2 + 2")
     :gen_tcp.close(second)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   test "a tool call that crashes past the eval yields a failure result and the loop survives" do
@@ -1127,7 +1127,7 @@ defmodule Brood.Server.ClaudeCodeTest do
     # become this call's failure result, not kill the bridge task (which is
     # linked to the run) and take the whole turn down with it.
     boom = fn -> raise "inbox boom" end
-    bridge = Bridge.start(repl, boom, [])
+    bridge = ReplBridge.start(repl, boom, [])
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -1143,7 +1143,7 @@ defmodule Brood.Server.ClaudeCodeTest do
              bridge_eval(socket, bridge.token, 2, "2 + 2")
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   defp await_bridge(argv) do
@@ -1276,20 +1276,20 @@ defmodule Brood.Server.ClaudeCodeTest do
   end
 
   test "a bad heartbeat override cannot kill the bridge's liveness beat" do
-    previous = Application.fetch_env(:brood_server, :claude_bridge_heartbeat_ms)
+    previous = Application.fetch_env(:brood_server, :repl_bridge_heartbeat_ms)
     # An unset key restored as nil is the shape that reached Process.sleep(nil)
     # and silently killed the beater for every later run in the VM.
-    Application.put_env(:brood_server, :claude_bridge_heartbeat_ms, nil)
+    Application.put_env(:brood_server, :repl_bridge_heartbeat_ms, nil)
 
     on_exit(fn ->
       case previous do
-        {:ok, value} -> Application.put_env(:brood_server, :claude_bridge_heartbeat_ms, value)
-        :error -> Application.delete_env(:brood_server, :claude_bridge_heartbeat_ms)
+        {:ok, value} -> Application.put_env(:brood_server, :repl_bridge_heartbeat_ms, value)
+        :error -> Application.delete_env(:brood_server, :repl_bridge_heartbeat_ms)
       end
     end)
 
     {:ok, repl} = AgentRepl.start_link([])
-    bridge = Bridge.start(repl, fn -> [] end, [], activity: self())
+    bridge = ReplBridge.start(repl, fn -> [] end, [], activity: self())
 
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, bridge.port, [:binary, packet: :line, active: false])
@@ -1310,7 +1310,7 @@ defmodule Brood.Server.ClaudeCodeTest do
     assert %{"output" => "4"} = bridge_eval(socket, bridge.token, 2, "2 + 2")
 
     :gen_tcp.close(socket)
-    Bridge.stop(bridge)
+    ReplBridge.stop(bridge)
   end
 
   defp typesafe_ok(choice, confidence) do

@@ -668,7 +668,6 @@ export type AuthProviderStatus = {
   detail?: string | null;
   env?: string | null;
   console?: string | null;
-  importable?: boolean;
 };
 
 export type AuthStatus = {
@@ -709,13 +708,6 @@ export async function setAuthCredential(
   key: string,
 ): Promise<AuthMutationResult> {
   return gateway.call("auth.set", { provider, key });
-}
-
-export async function importAuthCredential(
-  provider: string,
-  contents: string,
-): Promise<AuthMutationResult> {
-  return gateway.call("auth.import", { provider, contents });
 }
 
 export async function deleteAuthCredential(provider: string): Promise<AuthMutationResult> {

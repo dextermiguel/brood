@@ -81,6 +81,38 @@ defmodule Brood.Server.Provider.Usage do
   def from_claude_code(_), do: %__MODULE__{}
 
   @doc """
+  Normalizes a Codex CLI (`codex exec --json` `turn.completed`) usage payload.
+
+  Codex sums `input_tokens` across every model request inside a turn (and in
+  some builds across resumed turns), so it represents turn billing rather than
+  single-request context window occupancy. `context_tokens` is therefore left
+  at `0` while `uncached_input_tokens`, `cached_input_tokens`, and
+  `output_tokens` preserve the exact billing/telemetry split.
+  """
+  @spec from_codex(map() | nil) :: t()
+  def from_codex(usage) when is_map(usage) do
+    total_input = non_neg(Map.get(usage, "input_tokens"))
+    cached = non_neg(Map.get(usage, "cached_input_tokens"))
+    uncached = max(total_input - cached, 0)
+
+    output =
+      case non_neg(Map.get(usage, "output_tokens")) do
+        0 -> non_neg(Map.get(usage, "reasoning_output_tokens"))
+        n -> n
+      end
+
+    %__MODULE__{
+      context_tokens: 0,
+      uncached_input_tokens: uncached,
+      cached_input_tokens: cached,
+      cache_creation_tokens: 0,
+      output_tokens: output
+    }
+  end
+
+  def from_codex(_), do: %__MODULE__{}
+
+  @doc """
   Sums a list of per-step usages from a single turn for telemetry / billing.
   """
   @spec accumulate([t()]) :: t()
@@ -104,7 +136,14 @@ defmodule Brood.Server.Provider.Usage do
 
   def present?(usage) when is_map(usage) and map_size(usage) > 0 do
     Enum.any?(
-      ["input_tokens", "cache_read_tokens", "cache_read_input_tokens", "output_tokens"],
+      [
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_read_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens"
+      ],
       fn k -> non_neg(Map.get(usage, k)) > 0 end
     )
   end

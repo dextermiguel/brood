@@ -27,15 +27,7 @@ defmodule Brood.Server.Provider.Capabilities do
   def for_provider("antigravity"), do: Brood.Server.Antigravity.capabilities()
   def for_provider("claude_code"), do: Brood.Server.ClaudeCode.capabilities()
 
-  def for_provider("codex") do
-    %__MODULE__{
-      native_session?: true,
-      per_step_usage?: false,
-      steering?: false,
-      pruning?: false,
-      compaction?: true
-    }
-  end
+  def for_provider("codex"), do: Brood.Server.Codex.capabilities()
 
   def for_provider(_provider), do: direct_http()
 

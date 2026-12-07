@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -149,7 +148,12 @@ func runAuthStatus(b *backend, asJSON bool) int {
 		return 1
 	}
 	if asJSON {
-		encoded, err := json.MarshalIndent(report, "", "  ")
+		normalized := *report
+		normalized.ForeignLogins = []foreignLogin{}
+		if len(report.Providers) > 0 {
+			normalized.Providers = report.providers()
+		}
+		encoded, err := json.MarshalIndent(&normalized, "", "  ")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "brood auth status:", err)
 			return 1
@@ -189,25 +193,8 @@ func runLogin(b *backend, request loginRequest) int {
 		fmt.Fprint(os.Stderr, renderAuthStatus(report))
 		return 2
 	}
-	// A remote daemon cannot see a login performed next to the terminal, so
-	// the OAuth providers take a different path there: copy this machine's
-	// credential file to the daemon rather than telling the user to run a
-	// command whose effect would land on the wrong host.
-	if b.remote && request.keyFromFile == "" && importableRemotely(report, provider) {
-		return importHostLogin(b, provider)
-	}
-	if provider == "xai" && request.keyFromFile == "" && !b.remote {
-		return runXaiDeviceLogin(b)
-	}
 	if status.Env == "" {
-		// Providers with no key form authenticate through another CLI's OAuth
-		// flow, so the only useful answer is the command that performs it.
-		fmt.Fprintf(os.Stderr, "%s signs in with OAuth, not an API key.\n", providerLabel(provider))
-		if status.OAuth != nil {
-			fmt.Fprintf(os.Stderr, "  Run `%s` (%s), then start brood again.\n",
-				status.OAuth.Command, status.OAuth.Label)
-			fmt.Fprintf(os.Stderr, "  Brood Agent reuses the token it writes to %s.\n", status.OAuth.Path)
-		}
+		fmt.Fprint(os.Stderr, oauthOnlyLoginNotice(provider, status, b.remote))
 		return 2
 	}
 
@@ -259,50 +246,6 @@ func runLogin(b *backend, request loginRequest) int {
 	return 0
 }
 
-// grokDeviceLogin is injectable so the interactive device-code handoff can be
-// exercised without starting a real browser login in tests. Grok Build owns the
-// OAuth client and refresh-token format; using its documented device flow keeps
-// Brood Agent from baking a vendor client secret or a fragile auth-file format in.
-var grokDeviceLogin = func() *exec.Cmd {
-	return exec.Command("grok", "login", "--device-auth")
-}
-
-// runXaiDeviceLogin hands the terminal to Grok Build's documented device-code
-// flow. It prints the verification URL and code, waits for approval, and writes
-// the renewable OAuth session that Credentials.resolve("xai") already consumes.
-func runXaiDeviceLogin(b *backend) int {
-	fmt.Fprintln(os.Stderr, "Starting xAI device sign-in through Grok Build…")
-	cmd := grokDeviceLogin()
-	// Unlike Bubble Tea's ExecProcess, a plain exec.Cmd has no terminal streams
-	// by default. Attach all three so the verification URL and device code are
-	// actually visible when `brood login xai` is run from a shell.
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		if _, missing := err.(*exec.Error); missing {
-			fmt.Fprintln(os.Stderr, "brood login: Grok Build is required for xAI device sign-in; install `grok` or use an XAI_API_KEY.")
-		} else {
-			fmt.Fprintln(os.Stderr, "brood login: xAI device sign-in did not complete:", err)
-		}
-		return 1
-	}
-
-	report, err := fetchAuthReport(b)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "brood login: could not verify xAI sign-in:", err)
-		return 1
-	}
-	b.auth = report
-	status, _ := report.provider("xai")
-	if !status.Configured {
-		fmt.Fprintln(os.Stderr, "brood login: Grok Build completed but no usable xAI credential was found.")
-		return 1
-	}
-	fmt.Fprintln(os.Stderr, "xAI is ready — Grok Build OAuth selected.")
-	return 0
-}
-
 func runLogout(b *backend, provider string) int {
 	if provider == "" {
 		fmt.Fprintln(os.Stderr, "brood logout: name a provider")
@@ -318,7 +261,11 @@ func runLogout(b *backend, provider string) int {
 		fmt.Fprintln(os.Stderr, "brood logout:", err)
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "Removed the stored %s key.\n", providerLabel(provider))
+	if provider == "codex" {
+		fmt.Fprintln(os.Stderr, "Signed out of the Codex CLI on the daemon host (`codex logout`); this affects every `codex` use on that machine.")
+	} else {
+		fmt.Fprintf(os.Stderr, "Removed the stored %s key.\n", providerLabel(provider))
+	}
 	// Say what was not touched, so a still-working provider is not a surprise.
 	if status, ok := response.Auth.provider(provider); ok && status.Configured {
 		fmt.Fprintf(os.Stderr, "%s is still configured from %s; that source is unchanged.\n",
@@ -330,20 +277,11 @@ func runLogout(b *backend, provider string) int {
 // pickProvider is the plain-text provider picker. It shows the same badges the
 // terminal will, so the credential in use is never a mystery.
 //
-// Against a remote daemon it also lists the subscription providers. They have
-// no API-key form, so locally they are not choices at all — but remotely
-// "choose it and Brood Agent copies this machine's login over" is a real action, and
-// leaving them out would hide the credential the user most likely already has.
-func pickProvider(report *authReport, remote bool) string {
+// Only storable providers (API keys and local host URLs) are listed, both
+// locally and remotely — CLI-boundary subscription providers sign in directly
+// on the daemon's machine rather than copying host credential files.
+func pickProvider(report *authReport, _ bool) string {
 	choices := report.storable()
-	if remote {
-		for _, status := range report.providers() {
-			if status.Env != "" || !importableRemotely(report, status.Provider) {
-				continue
-			}
-			choices = append(choices, status)
-		}
-	}
 	if len(choices) == 0 {
 		return ""
 	}
@@ -354,15 +292,7 @@ func pickProvider(report *authReport, remote bool) string {
 	}
 	width := columnWidth(labels...)
 	for i, status := range choices {
-		note := ""
-		if remote {
-			if status.Env == "" {
-				note = "  — copies this machine's login"
-			} else if _, hasHostLogin := hostForeignLoginFor(status.Provider); hasHostLogin {
-				note = "  — API key, or copies this machine's login"
-			}
-		}
-		fmt.Fprintf(os.Stderr, "  %d. %s  %s%s\n", i+1, padRight(labels[i], width), statusBadge(status), note)
+		fmt.Fprintf(os.Stderr, "  %d. %s  %s\n", i+1, padRight(labels[i], width), statusBadge(status))
 	}
 	fmt.Fprintf(os.Stderr, "\nNumber [1-%d]: ", len(choices))
 
@@ -450,4 +380,48 @@ func confirmedYes() bool {
 	}
 	answer := strings.ToLower(strings.TrimSpace(line))
 	return answer == "y" || answer == "yes"
+}
+
+// oauthOnlyLoginNotice explains how to sign in to a provider that has no API key
+// form. CLI-boundary providers never copy credential files; against a remote
+// daemon they must be authenticated directly on the daemon host (using
+// `--device-auth` for headless/container environments where supported).
+func oauthOnlyLoginNotice(provider string, status providerStatus, remote bool) string {
+	var out strings.Builder
+	label := providerLabel(provider)
+	if status.OAuth == nil {
+		if remote {
+			fmt.Fprintf(&out, "%s signs in on the daemon's machine, not with an API key.\n", label)
+			fmt.Fprintf(&out, "  Brood Agent does not copy %s credentials from this host.\n", label)
+			return out.String()
+		}
+		fmt.Fprintf(&out, "%s signs in with OAuth, not an API key.\n", label)
+		return out.String()
+	}
+	if remote {
+		tool := status.OAuth.Tool
+		if tool == "" {
+			tool = provider
+		}
+		cmd := status.OAuth.Command
+		if provider == "codex" && cmd == "codex login" {
+			cmd = "codex login --device-auth"
+		}
+		fmt.Fprintf(&out, "%s signs in through the `%s` CLI on the daemon's machine, not an API key.\n", label, tool)
+		fmt.Fprintf(&out, "  Brood Agent does not copy %s credentials from this host.\n", label)
+		if installableCLI(tool) {
+			fmt.Fprintf(&out, "  Install `%s` on the daemon (`brood daemon install %s` for Docker), then run `%s` on the daemon host.\n", tool, tool, cmd)
+		} else {
+			fmt.Fprintf(&out, "  Run `%s` on the daemon host.\n", cmd)
+		}
+		return out.String()
+	}
+
+	fmt.Fprintf(&out, "%s signs in with OAuth, not an API key.\n", label)
+	fmt.Fprintf(&out, "  Run `%s` (%s), then start brood again.\n",
+		status.OAuth.Command, status.OAuth.Label)
+	if status.OAuth.Tool != "" {
+		fmt.Fprintf(&out, "  Brood Agent invokes the `%s` CLI directly and checks its login status.\n", status.OAuth.Tool)
+	}
+	return out.String()
 }

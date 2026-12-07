@@ -23,7 +23,6 @@ defmodule Brood.Server.ProviderModelCatalogTest do
         "OLLAMA_HOST",
         "HOME",
         "CODEX_HOME",
-        "GROK_HOME",
         "CLAUDE_CONFIG_DIR"
       ])
 
@@ -33,7 +32,6 @@ defmodule Brood.Server.ProviderModelCatalogTest do
     System.put_env("HOME", home)
     # Suite-wide CODEX_HOME would otherwise hide a login written at $HOME/.codex.
     System.delete_env("CODEX_HOME")
-    System.delete_env("GROK_HOME")
     System.delete_env("CLAUDE_CONFIG_DIR")
     Router.clear_remembered_limits()
 
@@ -67,7 +65,6 @@ defmodule Brood.Server.ProviderModelCatalogTest do
           "OLLAMA_HOST",
           "HOME",
           "CODEX_HOME",
-          "GROK_HOME",
           "CLAUDE_CONFIG_DIR"
         ],
         &System.delete_env/1
@@ -253,62 +250,53 @@ defmodule Brood.Server.ProviderModelCatalogTest do
     assert Enum.find(models, &(&1.model == "grok-4.5")).context_limit == 256_000
   end
 
-  test "codex list_models fetches the authenticated ChatGPT catalog", %{home: home} do
-    codex_dir = Path.join(home, ".codex")
-    File.mkdir_p!(codex_dir)
+  test "codex list_models discovers models from `codex debug models` when signed in" do
+    previous_probe = Application.get_env(:brood_server, :codex_auth_probe)
 
-    File.write!(
-      Path.join(codex_dir, "auth.json"),
-      Jason.encode!(%{
-        "auth_mode" => "chatgpt",
-        "tokens" => %{"access_token" => "tok", "account_id" => "acct"}
-      })
-    )
+    Application.put_env(:brood_server, :codex_auth_probe, fn "/fake/codex" ->
+      {:ok, "Logged in using ChatGPT\n"}
+    end)
 
-    transport = fn request ->
-      {"user-agent", "codex_cli_rs/" <> version} =
-        Enum.find(request[:headers], &match?({"user-agent", "codex_cli_rs/" <> _}, &1))
+    on_exit(fn ->
+      if previous_probe,
+        do: Application.put_env(:brood_server, :codex_auth_probe, previous_probe),
+        else: Application.delete_env(:brood_server, :codex_auth_probe)
+    end)
 
-      assert request[:url] ==
-               "https://chatgpt.com/backend-api/codex/models?client_version=#{version}"
-
-      assert {"authorization", "Bearer tok"} in request[:headers]
-      assert {"chatgpt-account-id", "acct"} in request[:headers]
-
+    runner = fn "/fake/codex" ->
       {:ok,
-       %{
-         status: 200,
-         body: %{
-           "models" => [
-             %{
-               "slug" => "gpt-5.6-luna",
-               "display_name" => "GPT-5.6 Luna",
-               "description" => "Fast Codex model",
-               "max_context_window" => 272_000,
-               "visibility" => "list"
-             },
-             %{
-               "slug" => "gpt-5.6-terra",
-               "display_name" => "GPT-5.6 Terra",
-               "context_window" => 400_000,
-               "visibility" => "list"
-             },
-             %{
-               "slug" => "gpt-6-astra",
-               "display_name" => "GPT-6-Astra",
-               "max_context_window" => 872_000,
-               "visibility" => "list"
-             },
-             %{
-               "slug" => "internal-model",
-               "visibility" => "hidden"
-             }
-           ]
-         }
-       }}
+       Jason.encode!(%{
+         "models" => [
+           %{
+             "slug" => "gpt-5.6-luna",
+             "display_name" => "GPT-5.6 Luna",
+             "description" => "Fast Codex model",
+             "max_context_window" => 272_000,
+             "visibility" => "list"
+           },
+           %{
+             "slug" => "gpt-5.6-terra",
+             "display_name" => "GPT-5.6 Terra",
+             "context_window" => 400_000,
+             "visibility" => "list"
+           },
+           %{
+             "slug" => "gpt-6-astra",
+             "display_name" => "GPT-6-Astra",
+             "max_context_window" => 872_000,
+             "visibility" => "list"
+           },
+           %{
+             "slug" => "internal-model",
+             "visibility" => "hide"
+           }
+         ]
+       })}
     end
 
-    assert {:ok, %{source: :codex_login, models: models}} = Codex.list_models(request: transport)
+    assert {:ok, %{source: :codex_subscription, models: models}} =
+             Codex.list_models(codex_executable: "/fake/codex", models_runner: runner)
+
     assert Enum.map(models, & &1.model) == ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-astra"]
     assert Enum.find(models, &(&1.model == "gpt-5.6-luna")).context_limit == 272_000
     assert Enum.find(models, &(&1.model == "gpt-5.6-terra")).context_limit == 400_000

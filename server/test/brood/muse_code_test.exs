@@ -107,6 +107,14 @@ defmodule Brood.Server.MuseCodeTest do
 
   test "Credentials.resolve finds ~/.config/muse/auth.json" do
     assert Credentials.muse_credentials_path() =~ ~r|\.config/muse/auth\.json$|
+
+    System.put_env("MUSE_AUTH_PATH", "")
+    assert Credentials.muse_credentials_path() =~ ~r|\.config/muse/auth\.json$|
+
+    System.put_env("MUSE_AUTH_PATH", "rel/muse/auth.json")
+    assert Path.type(Credentials.muse_credentials_path()) == :absolute
+    assert String.ends_with?(Credentials.muse_credentials_path(), "/rel/muse/auth.json")
+    System.delete_env("MUSE_AUTH_PATH")
   end
 
   test "complete without a credential names Muse Code and the sign-in command once" do
@@ -209,6 +217,8 @@ defmodule Brood.Server.MuseCodeTest do
 
       env = Map.new(invocation.env)
       assert is_binary(env["XDG_CONFIG_HOME"])
+      assert env["MUSE_AUTH_PATH"] == Credentials.muse_credentials_path()
+      refute File.exists?(Path.join([env["XDG_CONFIG_HOME"], "muse", "auth.json"]))
       settings_path = Path.join([env["XDG_CONFIG_HOME"], "muse", "settings.json"])
       assert File.exists?(settings_path)
       settings = File.read!(settings_path) |> Jason.decode!()
@@ -269,6 +279,92 @@ defmodule Brood.Server.MuseCodeTest do
 
     received_deltas = Agent.get(deltas, & &1) |> Enum.reverse() |> Enum.join()
     assert received_deltas == "Hello from Muse Code!"
+  end
+
+  test "complete points MUSE_AUTH_PATH directly at the user's file without copying" do
+    custom_auth = Path.join(System.get_env("HOME"), "custom-muse-auth.json")
+    File.write!(custom_auth, ~s({"accessToken":"custom"}))
+    System.put_env("MUSE_AUTH_PATH", custom_auth)
+
+    parent = self()
+    {:ok, repl} = AgentRepl.start_link([])
+
+    runner = fn invocation, consume ->
+      env = Map.new(invocation.env)
+      send(parent, {:env, env})
+
+      consume.(
+        lines([
+          %{
+            "payload_type" => "run.output.delta",
+            "payload" => %{"text" => "ok"},
+            "stream" => %{"kind" => "session", "id" => "muse-direct"}
+          }
+        ])
+      )
+
+      {:ok, 0}
+    end
+
+    assert {:ok, %{text: "ok"}} =
+             MuseCode.complete(
+               [%{role: "user", text: "ping"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               agent_id: "agent-direct-auth",
+               executable: "/bin/sh",
+               brood_executable: "/bin/sh",
+               run: runner
+             )
+
+    assert_received {:env, env}
+    assert env["MUSE_AUTH_PATH"] == custom_auth
+    refute File.exists?(Path.join([env["XDG_CONFIG_HOME"], "muse", "auth.json"]))
+  end
+
+  test "complete omits MUSE_AUTH_PATH when using META_API_KEY without an auth file" do
+    File.rm!(Credentials.muse_credentials_path())
+    System.put_env("META_API_KEY", "test-meta-key")
+
+    parent = self()
+    {:ok, repl} = AgentRepl.start_link([])
+
+    runner = fn invocation, consume ->
+      env = Map.new(invocation.env)
+      send(parent, {:env, env})
+
+      consume.(
+        lines([
+          %{
+            "payload_type" => "run.output.delta",
+            "payload" => %{"text" => "ok"},
+            "stream" => %{"kind" => "session", "id" => "muse-api"}
+          }
+        ])
+      )
+
+      {:ok, 0}
+    end
+
+    assert {:ok, %{text: "ok"}} =
+             MuseCode.complete(
+               [%{role: "user", text: "ping"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               agent_id: "agent-api-key",
+               executable: "/bin/sh",
+               brood_executable: "/bin/sh",
+               run: runner
+             )
+
+    assert_received {:env, env}
+    refute Map.has_key?(env, "MUSE_AUTH_PATH")
+    assert env["META_API_KEY"] == "test-meta-key"
+    refute File.exists?(Path.join([env["XDG_CONFIG_HOME"], "muse", "auth.json"]))
   end
 
   test "complete handles command failure with stderr details" do

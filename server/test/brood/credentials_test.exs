@@ -31,7 +31,7 @@ defmodule Brood.Server.CredentialsTest do
     # environment cannot make these assertions pass or fail by accident.
     restore =
       Map.new(
-        ["BROOD_STATE_DIR", "CODEX_HOME", "GROK_HOME", "HOME"] ++ @provider_env,
+        ["BROOD_STATE_DIR", "CODEX_HOME", "HOME"] ++ @provider_env,
         fn variable ->
           {variable, System.get_env(variable)}
         end
@@ -42,20 +42,19 @@ defmodule Brood.Server.CredentialsTest do
     System.put_env("HOME", dir)
     System.put_env("BROOD_STATE_DIR", dir)
     System.put_env("CODEX_HOME", Path.join(dir, "codex-home"))
-    System.put_env("GROK_HOME", Path.join(dir, "grok-home"))
-    previous_refresh = Application.get_env(:brood_server, :grok_oauth_refresh)
-    previous_codex_refresh = Application.get_env(:brood_server, :codex_oauth_refresh)
-    Application.delete_env(:brood_server, :grok_oauth_refresh)
-    Application.delete_env(:brood_server, :codex_oauth_refresh)
+    previous_codex_probe = Application.get_env(:brood_server, :codex_auth_probe)
+    previous_codex_exec = System.get_env("CODEX_EXECUTABLE")
+    Application.delete_env(:brood_server, :codex_auth_probe)
+    System.delete_env("CODEX_EXECUTABLE")
 
     on_exit(fn ->
-      if previous_refresh,
-        do: Application.put_env(:brood_server, :grok_oauth_refresh, previous_refresh),
-        else: Application.delete_env(:brood_server, :grok_oauth_refresh)
+      if previous_codex_probe,
+        do: Application.put_env(:brood_server, :codex_auth_probe, previous_codex_probe),
+        else: Application.delete_env(:brood_server, :codex_auth_probe)
 
-      if previous_codex_refresh,
-        do: Application.put_env(:brood_server, :codex_oauth_refresh, previous_codex_refresh),
-        else: Application.delete_env(:brood_server, :codex_oauth_refresh)
+      if previous_codex_exec,
+        do: System.put_env("CODEX_EXECUTABLE", previous_codex_exec),
+        else: System.delete_env("CODEX_EXECUTABLE")
 
       Enum.each(restore, fn
         {variable, nil} -> System.delete_env(variable)
@@ -113,248 +112,118 @@ defmodule Brood.Server.CredentialsTest do
     assert {:error, _} = Credentials.resolve("typesafe")
   end
 
-  test "uses the Grok Build OIDC credential when xAI has no explicit credential" do
-    grok_home = System.get_env("GROK_HOME")
-    File.mkdir_p!(grok_home)
+  test "xai ignores Grok Build auth files in HOME/.grok and GROK_HOME" do
+    home_grok = Path.join(System.get_env("HOME"), ".grok")
+    File.mkdir_p!(home_grok)
 
     File.write!(
-      Path.join(grok_home, "auth.json"),
-      ~S'{"https://auth.x.ai::account":{"key":"oidc-bearer"}}'
+      Path.join(home_grok, "auth.json"),
+      ~S'{"https://auth.x.ai::account":{"key":"oidc-bearer-home"}}'
     )
 
-    assert {:ok, %{type: :oauth, key: "oidc-bearer", source: :grok_build}} =
+    custom_grok = Path.join(System.get_env("HOME"), "custom-grok-home")
+    File.mkdir_p!(custom_grok)
+
+    File.write!(
+      Path.join(custom_grok, "auth.json"),
+      ~S'{"https://auth.x.ai::account":{"key":"oidc-bearer-custom"}}'
+    )
+
+    previous_grok = System.get_env("GROK_HOME")
+
+    on_exit(fn ->
+      if previous_grok,
+        do: System.put_env("GROK_HOME", previous_grok),
+        else: System.delete_env("GROK_HOME")
+    end)
+
+    System.delete_env("GROK_HOME")
+    assert {:error, reason} = Credentials.resolve("xai")
+    assert reason =~ "XAI_API_KEY"
+    refute Credentials.provider_status("xai").configured
+
+    System.put_env("GROK_HOME", custom_grok)
+    assert {:error, reason} = Credentials.resolve("xai")
+    assert reason =~ "XAI_API_KEY"
+    refute Credentials.provider_status("xai").configured
+  end
+
+  test "xai resolves from XAI_API_KEY and stored auth.json with stored precedence" do
+    System.put_env("XAI_API_KEY", "xai-env-key")
+
+    assert {:ok, %{type: :api_key, key: "xai-env-key", source: :environment}} =
+             Credentials.resolve("xai")
+
+    assert :ok = Credentials.put("xai", "xai-stored-key")
+
+    assert {:ok, %{type: :api_key, key: "xai-stored-key", source: :stored}} =
+             Credentials.resolve("xai")
+
+    assert :ok = Credentials.delete("xai")
+
+    assert {:ok, %{type: :api_key, key: "xai-env-key", source: :environment}} =
              Credentials.resolve("xai")
   end
 
-  test "refreshes an expired Grok Build token and persists rotated credentials" do
-    grok_home = System.get_env("GROK_HOME")
-    File.mkdir_p!(grok_home)
-    grok_path = Path.join(grok_home, "auth.json")
+  test "resolves Codex CLI ChatGPT subscription login via codex_auth_probe" do
+    System.put_env("CODEX_EXECUTABLE", "/fake/codex")
 
-    File.write!(
-      grok_path,
-      Jason.encode!(%{
-        "https://auth.x.ai::account" => %{
-          "key" => "expired-access-token",
-          "refresh_token" => "old-refresh-token",
-          "expires_at" => "2020-01-01T00:00:00Z",
-          "oidc_issuer" => "https://auth.x.ai",
-          "oidc_client_id" => "grok-client"
-        }
-      })
-    )
-
-    Application.put_env(:brood_server, :grok_oauth_refresh, fn issuer, entry ->
-      assert issuer == "https://auth.x.ai::account"
-      assert entry["refresh_token"] == "old-refresh-token"
-      assert entry["oidc_client_id"] == "grok-client"
-
-      {:ok,
-       %{
-         "access_token" => "new-access-token",
-         "refresh_token" => "new-refresh-token",
-         "expires_in" => 3600
-       }}
+    Application.put_env(:brood_server, :codex_auth_probe, fn "/fake/codex" ->
+      {:ok, "WARNING: PATH aliases\nLogged in using ChatGPT\n"}
     end)
-
-    assert {:ok, %{key: "new-access-token", source: :grok_build}} = Credentials.resolve("xai")
-    assert {:ok, persisted} = grok_path |> File.read!() |> Jason.decode()
-    entry = persisted["https://auth.x.ai::account"]
-    assert entry["key"] == "new-access-token"
-    assert entry["refresh_token"] == "new-refresh-token"
-
-    assert {:ok, expires_at, _offset} = DateTime.from_iso8601(entry["expires_at"])
-    assert DateTime.compare(expires_at, DateTime.utc_now()) == :gt
-
-    assert {:ok, %File.Stat{mode: mode}} = File.stat(grok_path)
-    assert Bitwise.band(mode, 0o777) == 0o600
-  end
-
-  test "returns a safe error and preserves Grok Build credentials when refresh fails" do
-    grok_home = System.get_env("GROK_HOME")
-    File.mkdir_p!(grok_home)
-    grok_path = Path.join(grok_home, "auth.json")
-
-    contents =
-      Jason.encode!(%{
-        "https://auth.x.ai::account" => %{
-          "key" => "expired-access-token",
-          "refresh_token" => "refresh-token",
-          "expires_at" => "2020-01-01T00:00:00Z"
-        }
-      })
-
-    File.write!(grok_path, contents)
-
-    Application.put_env(:brood_server, :grok_oauth_refresh, fn _, _ ->
-      {:error, "token endpoint returned HTTP 401"}
-    end)
-
-    assert {:error, message} = Credentials.resolve("xai")
-    assert message =~ "could not refresh Grok Build credentials"
-    assert message =~ "HTTP 401"
-    assert File.read!(grok_path) == contents
-  end
-
-  test "resolves the ChatGPT subscription login that codex writes" do
-    codex_home = System.get_env("CODEX_HOME")
-    File.mkdir_p!(codex_home)
-
-    File.write!(
-      Path.join(codex_home, "auth.json"),
-      Jason.encode!(%{
-        "auth_mode" => "chatgpt",
-        "tokens" => %{"access_token" => "bearer", "account_id" => "acct"}
-      })
-    )
 
     assert {:ok,
-            %{type: :oauth, access_token: "bearer", account_id: "acct", source: :codex_login}} =
+            %{
+              type: :external,
+              executable: "/fake/codex",
+              source: :codex_subscription,
+              tier: "subscription",
+              detail: "Codex signed in (ChatGPT subscription)"
+            }} = Credentials.resolve("codex")
+  end
+
+  test "resolves Codex CLI API-key login distinctly with default tier" do
+    System.put_env("CODEX_EXECUTABLE", "/fake/codex")
+
+    Application.put_env(:brood_server, :codex_auth_probe, fn "/fake/codex" ->
+      {:ok, "Logged in using an API key - sk-proj-***\n"}
+    end)
+
+    assert {:ok,
+            %{
+              type: :external,
+              executable: "/fake/codex",
+              source: :codex_api_key,
+              tier: "default",
+              detail: "Codex signed in (API key)"
+            }} = Credentials.resolve("codex")
+  end
+
+  test "reports actionable sign-in error when Codex CLI is installed but signed out" do
+    System.put_env("CODEX_EXECUTABLE", "/fake/codex")
+
+    Application.put_env(:brood_server, :codex_auth_probe, fn "/fake/codex" ->
+      {:error, :not_logged_in}
+    end)
+
+    assert {:error, "Codex is installed but not signed in; run `codex login`"} =
              Credentials.resolve("codex")
   end
 
-  test "refreshes an expiring Codex token and atomically persists rotated tokens" do
-    codex_home = System.get_env("CODEX_HOME")
-    File.mkdir_p!(codex_home)
-    codex_path = Path.join(codex_home, "auth.json")
+  test "default codex auth probe captures stderr output from `codex login status`" do
+    tmp_bin = Path.join(System.get_env("BROOD_STATE_DIR"), "fake-codex")
 
-    File.write!(
-      codex_path,
-      Jason.encode!(%{
-        "auth_mode" => "chatgpt",
-        "last_refresh" => "2020-01-01T00:00:00Z",
-        "tokens" => %{
-          "id_token" => "old-id-token",
-          "access_token" => jwt_expiring_in(30),
-          "refresh_token" => "old-refresh-token",
-          "account_id" => "acct"
-        }
-      })
-    )
+    File.write!(tmp_bin, """
+    #!/bin/sh
+    printf 'Logged in using ChatGPT\\n' >&2
+    exit 0
+    """)
 
-    Application.put_env(:brood_server, :codex_oauth_refresh, fn refresh_token ->
-      assert refresh_token == "old-refresh-token"
+    File.chmod!(tmp_bin, 0o700)
+    System.put_env("CODEX_EXECUTABLE", tmp_bin)
 
-      {:ok,
-       %{
-         "id_token" => "new-id-token",
-         "access_token" => jwt_expiring_in(3_600),
-         "refresh_token" => "new-refresh-token"
-       }}
-    end)
-
-    assert {:ok, %{access_token: refreshed_token, account_id: "acct"}} =
+    assert {:ok, %{source: :codex_subscription, executable: ^tmp_bin}} =
              Credentials.resolve("codex")
-
-    assert refreshed_token != jwt_expiring_in(30)
-    persisted = codex_path |> File.read!() |> Jason.decode!()
-    assert persisted["tokens"]["access_token"] == refreshed_token
-    assert persisted["tokens"]["id_token"] == "new-id-token"
-    assert persisted["tokens"]["refresh_token"] == "new-refresh-token"
-    assert persisted["tokens"]["account_id"] == "acct"
-    assert is_binary(persisted["last_refresh"])
-    assert {:ok, %File.Stat{mode: mode}} = File.stat(codex_path)
-    assert Bitwise.band(mode, 0o777) == 0o600
-  end
-
-  test "the supervised refresher renews Codex credentials before expiry" do
-    codex_home = System.get_env("CODEX_HOME")
-    File.mkdir_p!(codex_home)
-    codex_path = Path.join(codex_home, "auth.json")
-
-    File.write!(
-      codex_path,
-      Jason.encode!(%{
-        "auth_mode" => "chatgpt",
-        "tokens" => %{
-          "id_token" => "id-token",
-          "access_token" => jwt_expiring_in(30),
-          "refresh_token" => "refresh-token",
-          "account_id" => "acct"
-        }
-      })
-    )
-
-    test_pid = self()
-
-    Application.put_env(:brood_server, :codex_oauth_refresh, fn "refresh-token" ->
-      send(test_pid, :codex_refresh_called)
-      {:ok, %{"access_token" => jwt_expiring_in(3_600)}}
-    end)
-
-    refresher =
-      start_supervised!({Brood.Server.CodexCredentials, initial_delay_ms: :timer.hours(1)})
-
-    assert is_pid(refresher)
-    send(refresher, :refresh)
-    assert_receive :codex_refresh_called, 1_000
-
-    assert {:ok, %{access_token: access_token}} = Credentials.resolve("codex")
-
-    assert access_token ==
-             codex_path |> File.read!() |> Jason.decode!() |> get_in(["tokens", "access_token"])
-  end
-
-  test "terminal Codex refresh failures pause until the login file changes" do
-    codex_home = System.get_env("CODEX_HOME")
-    File.mkdir_p!(codex_home)
-    codex_path = Path.join(codex_home, "auth.json")
-
-    write_codex_login = fn refresh_token ->
-      File.write!(
-        codex_path,
-        Jason.encode!(%{
-          "auth_mode" => "chatgpt",
-          "tokens" => %{
-            "access_token" => jwt_expiring_in(30),
-            "refresh_token" => refresh_token,
-            "account_id" => "acct"
-          }
-        })
-      )
-    end
-
-    write_codex_login.("rejected-refresh-token")
-    test_pid = self()
-
-    Application.put_env(:brood_server, :codex_oauth_refresh, fn refresh_token ->
-      send(test_pid, {:codex_refresh_attempt, refresh_token})
-      {:error, "token endpoint returned HTTP 401"}
-    end)
-
-    refresher =
-      start_supervised!({Brood.Server.CodexCredentials, initial_delay_ms: :timer.hours(1)})
-
-    send(refresher, :refresh)
-    assert_receive {:codex_refresh_attempt, "rejected-refresh-token"}, 1_000
-
-    send(refresher, :refresh)
-    refute_receive {:codex_refresh_attempt, _}, 100
-
-    write_codex_login.("replacement-refresh-token")
-    send(refresher, :refresh)
-    assert_receive {:codex_refresh_attempt, "replacement-refresh-token"}, 1_000
-
-    send(refresher, :refresh)
-    refute_receive {:codex_refresh_attempt, _}, 100
-  end
-
-  test "an expiring Codex file without a refresh token gives actionable recovery" do
-    codex_home = System.get_env("CODEX_HOME")
-    File.mkdir_p!(codex_home)
-    codex_path = Path.join(codex_home, "auth.json")
-
-    File.write!(
-      codex_path,
-      Jason.encode!(%{
-        "auth_mode" => "chatgpt",
-        "tokens" => %{"access_token" => jwt_expiring_in(30), "account_id" => "acct"}
-      })
-    )
-
-    assert {:error, message} = Credentials.resolve("codex")
-    assert message =~ "cli_auth_credentials_store"
-    assert message =~ "codex login --device-auth"
   end
 
   test "put stores a key readable only by its owner and resolve reports it as stored" do
@@ -447,34 +316,33 @@ defmodule Brood.Server.CredentialsTest do
     assert Bitwise.band(mode, 0o777) == 0o600
   end
 
-  # Two providers can be authenticated by another vendor's CLI. Onboarding has to
-  # offer those sign-ins, so they are described as data rather than prose.
+  # Subscription providers authenticated by another vendor's CLI are described
+  # as data rather than prose so onboarding can offer those sign-ins.
   test "external_login describes the OAuth sign-in another CLI performs" do
-    assert %{tool: "grok", command: "brood login xai", label: label, path: path} =
-             Credentials.external_login("xai")
+    codex_login = Credentials.external_login("codex")
+    assert %{tool: "codex", command: "codex login"} = codex_login
+    refute Map.has_key?(codex_login, :path)
 
-    assert label =~ "xAI device sign-in"
-    assert path == Credentials.grok_path()
-    assert path == Path.join(System.get_env("GROK_HOME"), "auth.json")
+    claude_login = Credentials.external_login("claude_code")
+    assert %{tool: "claude", command: "claude auth login"} = claude_login
+    refute Map.has_key?(claude_login, :path)
 
-    assert %{tool: "codex", command: "codex login", path: codex_path} =
-             Credentials.external_login("codex")
-
-    assert codex_path == Credentials.codex_path()
+    muse_login = Credentials.external_login("muse_code")
+    assert %{tool: "muse", command: "muse login"} = muse_login
+    refute Map.has_key?(muse_login, :path)
 
     # A provider reachable only by API key must not advertise a sign-in.
+    assert Credentials.external_login("xai") == nil
     assert Credentials.external_login("anthropic") == nil
     assert Credentials.external_login("openai") == nil
     assert Credentials.external_login("openrouter") == nil
   end
 
-  # xAI is the one provider with both routes: losing either from the status would
-  # cost a user an option they already have.
-  test "status offers both an API key and an OAuth sign-in for xAI" do
+  test "status reports API-key-only providers without an OAuth sign-in" do
     by_provider = Map.new(Credentials.status(), &{&1.provider, &1})
 
     assert by_provider["xai"].env == "XAI_API_KEY"
-    assert by_provider["xai"].oauth.command == "brood login xai"
+    assert by_provider["xai"].oauth == nil
 
     assert by_provider["codex"].env == nil
     assert by_provider["codex"].oauth.command == "codex login"
@@ -482,21 +350,14 @@ defmodule Brood.Server.CredentialsTest do
     assert by_provider["anthropic"].oauth == nil
   end
 
-  test "report lists every reusable sign-in with the path it consults" do
+  test "report omits CLI-boundary providers without advertised credential paths from foreign_logins" do
     report = Credentials.report()
 
     tools = Enum.map(report.foreign_logins, & &1.tool)
-    assert "codex" in tools
-    assert "grok" in tools
-
-    by_tool = Map.new(report.foreign_logins, &{&1.tool, &1})
-    assert by_tool["codex"].label != ""
-    assert by_tool["grok"].label != ""
-
-    # The paths follow CODEX_HOME and GROK_HOME, so onboarding never names a file
-    # it did not actually read.
-    assert by_tool["codex"].path == Path.join(System.get_env("CODEX_HOME"), "auth.json")
-    assert by_tool["grok"].path == Path.join(System.get_env("GROK_HOME"), "auth.json")
+    refute "codex" in tools
+    refute "claude" in tools
+    refute "muse" in tools
+    refute "grok" in tools
   end
 
   test "report is protocol-shaped and never carries key material" do
@@ -559,49 +420,6 @@ defmodule Brood.Server.CredentialsTest do
     assert by_provider["openai"].env == "OPENAI_API_KEY"
     assert by_provider["anthropic"].console =~ "console.anthropic.com"
     assert Credentials.configured?()
-  end
-
-  test "a failed Grok Build refresh is cached until the auth file changes" do
-    home = System.tmp_dir!() |> Path.join("grok-cache-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(Path.join(home, ".grok"))
-    previous_home = System.get_env("GROK_HOME")
-    System.put_env("GROK_HOME", Path.join(home, ".grok"))
-
-    on_exit(fn ->
-      if previous_home,
-        do: System.put_env("GROK_HOME", previous_home),
-        else: System.delete_env("GROK_HOME")
-    end)
-
-    entry = %{
-      "https://auth.x.ai::account" => %{
-        "key" => "expired-key",
-        "refresh_token" => "dead-refresh",
-        "oidc_issuer" => "https://auth.x.ai",
-        "expires_at" => "2020-01-01T00:00:00Z"
-      }
-    }
-
-    File.write!(Path.join([home, ".grok", "auth.json"]), Jason.encode!(entry))
-
-    counter = :counters.new(1, [])
-
-    previous_refresh = Application.get_env(:brood_server, :grok_oauth_refresh)
-
-    Application.put_env(:brood_server, :grok_oauth_refresh, fn _issuer, _entry ->
-      :counters.add(counter, 1, 1)
-      {:error, "token endpoint returned HTTP 401"}
-    end)
-
-    on_exit(fn ->
-      Application.put_env(:brood_server, :grok_oauth_refresh, previous_refresh)
-    end)
-
-    assert %{configured: false} = Credentials.provider_status("xai")
-    assert %{configured: false} = Credentials.provider_status("xai")
-    assert %{configured: false} = Credentials.provider_status("xai")
-
-    assert :counters.get(counter, 1) == 1
   end
 
   test "report marks environment-only providers as configured with the env source" do
@@ -800,8 +618,44 @@ defmodule Brood.Server.CredentialsTest do
     assert credential.key == "lmstudio"
   end
 
-  defp jwt_expiring_in(seconds) do
-    payload = Jason.encode!(%{"exp" => System.system_time(:second) + seconds})
-    "header.#{Base.url_encode64(payload, padding: false)}.signature"
+  test "logout_cli signs out codex via the CLI and invalidates cached auth probes" do
+    dir = Path.join(System.tmp_dir!(), "codex-logout-test-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    fake_codex = Path.join(dir, "codex")
+    File.write!(fake_codex, "#!/bin/sh\nexit 0\n")
+    File.chmod!(fake_codex, 0o700)
+
+    previous_logout = Application.get_env(:brood_server, :codex_logout_runner)
+
+    on_exit(fn ->
+      if previous_logout,
+        do: Application.put_env(:brood_server, :codex_logout_runner, previous_logout),
+        else: Application.delete_env(:brood_server, :codex_logout_runner)
+
+      File.rm_rf(dir)
+    end)
+
+    System.put_env("CODEX_EXECUTABLE", fake_codex)
+    parent = self()
+
+    Application.put_env(:brood_server, :codex_logout_runner, fn path ->
+      send(parent, {:codex_logout, path})
+      :ok
+    end)
+
+    assert :ok = Credentials.logout_cli("codex")
+    assert_receive {:codex_logout, ^fake_codex}
+    assert :unsupported = Credentials.logout_cli("xai")
+    assert :unsupported = Credentials.logout_cli("openai")
+
+    # Also verify the real default runner surfaces non-zero exit diagnostics.
+    Application.delete_env(:brood_server, :codex_logout_runner)
+    failing_codex = Path.join(dir, "failing-codex")
+    File.write!(failing_codex, "#!/bin/sh\necho 'keychain locked' >&2\nexit 1\n")
+    File.chmod!(failing_codex, 0o700)
+    System.put_env("CODEX_EXECUTABLE", failing_codex)
+
+    assert {:error, reason} = Credentials.logout_cli("codex")
+    assert reason =~ "keychain locked"
   end
 end

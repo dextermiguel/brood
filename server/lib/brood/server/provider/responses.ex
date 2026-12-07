@@ -1,7 +1,6 @@
 defmodule Brood.Server.Provider.Responses do
   @moduledoc """
-  Shared engine for every Responses-API provider (OpenAI, OpenRouter, xAI,
-  Codex).
+  Shared engine for every Responses-API provider (OpenAI, OpenRouter, xAI).
 
   The adapters differ only in wire identity — endpoint, auth headers, extra
   payload fields, error-message prefix — which they pass in as a config map.

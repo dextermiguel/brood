@@ -24,14 +24,15 @@ type providerStatus struct {
 	Console    string         `json:"console"`
 	Detail     string         `json:"detail"`
 	OAuth      *externalLogin `json:"oauth"`
-	// Importable marks a provider whose credential is a file another CLI
-	// wrote, which a terminal can copy to the daemon it is talking to.
+	// Importable is retained only for wire compatibility with older daemons;
+	// normalizeProviderStatus always clears it because Brood Agent never copies
+	// vendor CLI credential files from the host machine.
 	Importable bool `json:"importable"`
 }
 
 // externalLogin is an OAuth sign-in performed by another CLI on this machine.
 // Brood Agent reuses the token that CLI wrote rather than running the flow itself,
-// so a user already signed in with `codex login` or `grok login` needs no key.
+// so a user already signed in with `codex login` needs no key.
 type externalLogin struct {
 	Tool    string `json:"tool"`
 	Command string `json:"command"`
@@ -50,7 +51,7 @@ type authReport struct {
 	ForeignLogins []foreignLogin   `json:"foreign_logins"`
 }
 
-// foreignLogin is another tool's credential file that Brood Agent will reuse.
+// foreignLogin is a legacy daemon report entry for external CLI login paths (no longer populated).
 type foreignLogin struct {
 	Tool  string `json:"tool"`
 	Label string `json:"label"`
@@ -64,13 +65,31 @@ func (login foreignLogin) label() string {
 	return login.Tool
 }
 
+// normalizeProviderStatus strips legacy xAI OAuth metadata, clears Importable
+// for every provider, and clears OAuth.Path on a copied struct so an older
+// daemon never leaks daemon-side credential paths or causes this client to
+// offer copying vendor CLI credential files.
+func normalizeProviderStatus(status providerStatus) providerStatus {
+	status.Importable = false
+	if status.Provider == "xai" {
+		status.OAuth = nil
+		return status
+	}
+	if status.OAuth != nil {
+		copied := *status.OAuth
+		copied.Path = ""
+		status.OAuth = &copied
+	}
+	return status
+}
+
 func (r *authReport) provider(id string) (providerStatus, bool) {
 	if r == nil {
 		return providerStatus{}, false
 	}
 	for _, status := range r.Providers {
 		if status.Provider == id {
-			return status, true
+			return normalizeProviderStatus(status), true
 		}
 	}
 	return providerStatus{}, false
@@ -85,7 +104,7 @@ func (r *authReport) storable() []providerStatus {
 	storable := make([]providerStatus, 0, len(r.Providers))
 	for _, status := range r.Providers {
 		if status.Env != "" {
-			storable = append(storable, status)
+			storable = append(storable, normalizeProviderStatus(status))
 		}
 	}
 	return storable
@@ -99,10 +118,10 @@ func sourceLabel(status providerStatus) string {
 		return "stored"
 	case "environment":
 		return "env: " + status.Env
-	case "codex_login":
-		return "ChatGPT login"
-	case "grok_build":
-		return "Grok Build login"
+	case "codex_subscription":
+		return "via codex CLI (codex exec)"
+	case "codex_api_key":
+		return "OPENAI_API_KEY via codex CLI (metered)"
 	case "claude_code_subscription":
 		return "via claude CLI (claude -p)"
 	case "claude_code_credentials":
@@ -174,8 +193,9 @@ func remoteCredentialGuide(report *authReport) string {
 // export a variable, run `codex login` — acts on the machine the user is typing
 // on. When the daemon is a container, none of it reaches the daemon, so
 // following the guide exactly produces no change and reads as a broken product.
-// In remote mode the only instruction that works is `brood login`, which sends
-// the credential over the authenticated connection.
+// In remote mode API keys are sent over the authenticated connection with
+// `brood login`, while CLI-boundary providers must be signed in on the
+// daemon's own machine.
 func setupGuideFor(report *authReport, remote bool) string {
 	var out strings.Builder
 
@@ -215,17 +235,9 @@ func setupGuideFor(report *authReport, remote bool) string {
 			action := "run `" + status.OAuth.Command + "`"
 			hint := status.OAuth.Label
 			if remote {
-				// The host's own login is the source: `brood login` copies it
-				// to the daemon rather than asking for it again.
-				action = "brood login " + status.Provider
-				hint = "copies this machine's " + status.OAuth.Tool + " login to the daemon"
-				// A provider with both ways in resolves to the same command
-				// remotely, so it gets one row naming both rather than the
-				// same command printed twice.
-				if last := len(rows) - 1; last >= 0 && rows[last].action == action {
-					rows[last].hint = "API key, or copies this machine's " + status.OAuth.Tool + " login"
-					continue
-				}
+				// CLI-boundary providers never copy host credential files;
+				// sign in directly on the daemon's own machine.
+				action = "on the daemon: `" + status.OAuth.Command + "`"
 			}
 			rows = append(rows, row{label, action, hint})
 		}
@@ -278,11 +290,6 @@ func checkedSummaryRemote(report *authReport) string {
 		path = report.StorePath
 	}
 	rows = append(rows, [2]string{"credential store", path})
-	if report != nil {
-		for _, login := range report.ForeignLogins {
-			rows = append(rows, [2]string{login.label(), login.Path})
-		}
-	}
 
 	labels := []string{}
 	for _, row := range rows {
@@ -310,11 +317,15 @@ func (r *authReport) providers() []providerStatus {
 			{Provider: "fireworks", Env: "FIREWORKS_API_KEY", Console: "fireworks.ai/account/api-keys"},
 			{Provider: "tinfoil", Env: "TINFOIL_API_KEY", Console: "dash.tinfoil.sh"},
 			{Provider: "zai", Env: "ZAI_API_KEY", Console: "z.ai/manage-apikey/apikey-list"},
-			{Provider: "xai", Env: "XAI_API_KEY", Console: "console.x.ai", OAuth: &externalLogin{Tool: "grok", Command: "brood login xai", Label: "xAI device sign-in (via Grok Build)"}},
+			{Provider: "xai", Env: "XAI_API_KEY", Console: "console.x.ai"},
 			{Provider: "codex", Console: "sign in with a ChatGPT subscription", OAuth: &externalLogin{Tool: "codex", Command: "codex login", Label: "ChatGPT subscription (OAuth)"}},
 		}
 	}
-	return r.Providers
+	out := make([]providerStatus, len(r.Providers))
+	for i, status := range r.Providers {
+		out[i] = normalizeProviderStatus(status)
+	}
+	return out
 }
 
 func checkedSummary(report *authReport) string {
@@ -338,11 +349,6 @@ func checkedSummary(report *authReport) string {
 	rows := [][2]string{
 		{"environment", strings.Join(variables, ", ")},
 		{"credential store", path + " (" + store + ")"},
-	}
-	if report != nil {
-		for _, login := range report.ForeignLogins {
-			rows = append(rows, [2]string{login.label(), login.Path})
-		}
 	}
 
 	labels := []string{}

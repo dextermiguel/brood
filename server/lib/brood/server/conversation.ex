@@ -1298,7 +1298,7 @@ defmodule Brood.Server.Conversation do
   defp stored_provider_session_valid?(state), do: Messages.stored_provider_session_valid?(state)
 
   defp invalidate_provider_session(%{task: %{provider: provider}} = state)
-       when provider in ["claude_code", "antigravity"] do
+       when provider in ["claude_code", "antigravity", "codex"] do
     if state.store?, do: :ok = ConversationStore.clear_provider_session(state.agent_id)
 
     %{
@@ -1747,7 +1747,10 @@ defmodule Brood.Server.Conversation do
 
   defp stale_provider_session?(reason) when is_binary(reason) do
     Regex.match?(~r/conversation\s+"[^"]+"\s+not found/i, reason) or
-      String.contains?(reason, "No conversation found with session ID")
+      Regex.match?(~r/codex\s+thread\s+[^\s]+\s+not found/i, reason) or
+      Regex.match?(~r/no\s+rollout\s+found\s+for\s+thread/i, reason) or
+      String.contains?(reason, "No conversation found with session ID") or
+      String.contains?(reason, "No saved session found")
   end
 
   # This process is deliberately unlinked from the conversation. It observes
@@ -2001,7 +2004,7 @@ defmodule Brood.Server.Conversation do
          %{session_id: session_id} = response_session,
          messages
        )
-       when provider in ["claude_code", "antigravity"] and is_binary(session_id) and
+       when provider in ["claude_code", "antigravity", "codex"] and is_binary(session_id) and
               session_id != "" do
     base = %{
       provider: provider,

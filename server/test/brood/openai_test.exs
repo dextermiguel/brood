@@ -1,7 +1,7 @@
 defmodule Brood.Server.OpenAITest do
   use ExUnit.Case, async: false
 
-  alias Brood.Server.{AgentRepl, Codex, Credentials, OpenAI, PermissionContext, Prompt}
+  alias Brood.Server.{AgentRepl, OpenAI, PermissionContext, Prompt}
 
   setup do
     previous_key = System.get_env("OPENAI_API_KEY")
@@ -39,51 +39,6 @@ defmodule Brood.Server.OpenAITest do
     end)
 
     :ok
-  end
-
-  test "Codex requests low text verbosity" do
-    assert :ok =
-             Credentials.import_foreign(
-               "codex",
-               Jason.encode!(%{
-                 "auth_mode" => "chatgpt",
-                 "tokens" => %{
-                   "access_token" => "test-codex-token",
-                   "account_id" => "test-account"
-                 }
-               })
-             )
-
-    # import_foreign writes CODEX_HOME/auth.json. That path must stay under
-    # tmp — the previous setup only stubbed BROOD_STATE_DIR and clobbered
-    # the developer's real ~/.codex/auth.json.
-    assert String.starts_with?(
-             Path.expand(Credentials.codex_path()),
-             Path.expand(System.tmp_dir!()) <> "/"
-           )
-
-    test_pid = self()
-
-    transport = fn request ->
-      send(test_pid, {:codex_request, request})
-      request[:into].({:data, final_response()}, {nil, nil})
-      {:ok, %{status: 200}}
-    end
-
-    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-verbosity")
-
-    assert {:ok, %{text: "done"}} =
-             Codex.complete(
-               [%{role: "user", text: "answer briefly"}],
-               repl,
-               fn _ -> :ok end,
-               fn _ -> :ok end,
-               fn -> [] end,
-               request: transport
-             )
-
-    assert_receive {:codex_request, request}
-    assert request[:json][:text] == %{verbosity: "low"}
   end
 
   test "uses API-key credentials and continues streamed function calls" do
@@ -490,67 +445,6 @@ defmodule Brood.Server.OpenAITest do
     "data: " <> payload <> "\n\n"
   end
 
-  test "a Codex credential refresh 401 names Codex and the sign-in command" do
-    File.mkdir_p!(System.get_env("CODEX_HOME"))
-
-    File.write!(
-      Path.join(System.get_env("CODEX_HOME"), "auth.json"),
-      Jason.encode!(%{
-        "auth_mode" => "chatgpt",
-        "last_refresh" => "2020-01-01T00:00:00Z",
-        "tokens" => %{
-          "access_token" => jwt_expiring_in(30),
-          "refresh_token" => "rejected-refresh",
-          "account_id" => "acct"
-        }
-      })
-    )
-
-    previous = Application.get_env(:brood_server, :codex_oauth_refresh)
-
-    Application.put_env(:brood_server, :codex_oauth_refresh, fn _refresh_token ->
-      {:error, "token endpoint returned HTTP 401"}
-    end)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:brood_server, :codex_oauth_refresh, previous),
-        else: Application.delete_env(:brood_server, :codex_oauth_refresh)
-    end)
-
-    {:ok, repl} = AgentRepl.start_link([])
-
-    assert {:error, error} =
-             Codex.complete(
-               [%{role: "user", text: "hello"}],
-               repl,
-               fn _ -> :ok end,
-               fn _ -> :ok end,
-               fn -> [] end
-             )
-
-    assert error =~ "Codex"
-    assert error =~ "(token endpoint returned HTTP 401)"
-    assert length(String.split(error, "codex login")) == 2
-  end
-
-  test "a Codex run with no login file names Codex and the sign-in command once" do
-    {:ok, repl} = AgentRepl.start_link([])
-
-    assert {:error, error} =
-             Codex.complete(
-               [%{role: "user", text: "hello"}],
-               repl,
-               fn _ -> :ok end,
-               fn _ -> :ok end,
-               fn -> [] end
-             )
-
-    assert error =~ "Codex"
-    assert error =~ "not logged in"
-    assert length(String.split(error, "codex login")) == 2
-  end
-
   test "an OpenAI run with no credential names OpenAI and the login command once" do
     previous = System.get_env("OPENAI_API_KEY")
     System.delete_env("OPENAI_API_KEY")
@@ -644,11 +538,6 @@ defmodule Brood.Server.OpenAITest do
     assert error =~ "HTTP 400"
     refute error =~ "()"
     refute error =~ "brood login"
-  end
-
-  defp jwt_expiring_in(seconds) do
-    payload = Jason.encode!(%{"exp" => System.system_time(:second) + seconds})
-    "header.#{Base.url_encode64(payload, padding: false)}.signature"
   end
 
   defp final_response do

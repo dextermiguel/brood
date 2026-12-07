@@ -164,44 +164,8 @@ defmodule Brood.Server.XAITest do
     GenServer.stop(repl)
   end
 
-  test "a failed Grok refresh names xAI and the xAI login command" do
-    previous_key = System.get_env("XAI_API_KEY")
-    previous_grok = System.get_env("GROK_HOME")
-    grok_home = Path.join(System.get_env("BROOD_STATE_DIR"), "grok-home")
+  test "missing xAI credentials report API-key remediation" do
     System.delete_env("XAI_API_KEY")
-    System.put_env("GROK_HOME", grok_home)
-    File.mkdir_p!(grok_home)
-
-    File.write!(
-      Path.join(grok_home, "auth.json"),
-      Jason.encode!(%{
-        "https://auth.x.ai::account" => %{
-          "key" => "expired-access-token",
-          "refresh_token" => "refresh-token",
-          "expires_at" => "2020-01-01T00:00:00Z"
-        }
-      })
-    )
-
-    previous_refresh = Application.get_env(:brood_server, :grok_oauth_refresh)
-
-    Application.put_env(:brood_server, :grok_oauth_refresh, fn _, _ ->
-      {:error, "token endpoint returned HTTP 401"}
-    end)
-
-    on_exit(fn ->
-      if previous_key,
-        do: System.put_env("XAI_API_KEY", previous_key),
-        else: System.delete_env("XAI_API_KEY")
-
-      if previous_grok,
-        do: System.put_env("GROK_HOME", previous_grok),
-        else: System.delete_env("GROK_HOME")
-
-      if previous_refresh,
-        do: Application.put_env(:brood_server, :grok_oauth_refresh, previous_refresh),
-        else: Application.delete_env(:brood_server, :grok_oauth_refresh)
-    end)
 
     {:ok, repl} = AgentRepl.start_link([])
 
@@ -215,8 +179,32 @@ defmodule Brood.Server.XAITest do
              )
 
     assert error =~ "xAI"
-    assert error =~ "(could not refresh Grok Build credentials"
-    assert length(String.split(error, "brood login xai")) == 2
+    assert error =~ "brood login xai"
+    assert error =~ "XAI_API_KEY"
+    GenServer.stop(repl)
+  end
+
+  test "HTTP 401 from xAI reports API-key remediation" do
+    transport = fn _request ->
+      {:ok, %{status: 401, body: ~s({"error":{"message":"Incorrect API key"}})}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:error, error} =
+             XAI.complete(
+               [%{role: "user", text: "hello"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               request: transport
+             )
+
+    assert error =~ "xAI returned HTTP 401"
+    assert error =~ "brood login xai"
+    assert error =~ "XAI_API_KEY"
+    GenServer.stop(repl)
   end
 
   test "prefers a stored xAI credential" do

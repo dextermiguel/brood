@@ -10,7 +10,7 @@ defmodule Brood.Server.Conversation.Messages do
   # are useful audit evidence but are never provider input. Use an allow-list so
   # an unknown/corrupt role cannot poison a later request after a restart.
   @provider_roles ["user", "assistant", "tool"]
-  @session_providers ["claude_code", "antigravity"]
+  @session_providers ["claude_code", "antigravity", "codex"]
 
   def provider_roles, do: @provider_roles
 

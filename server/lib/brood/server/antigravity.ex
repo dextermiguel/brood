@@ -2,7 +2,7 @@ defmodule Brood.Server.Antigravity do
   @moduledoc "Google Antigravity CLI provider backed by Brood Agent's MCP REPL bridge."
 
   alias Brood.Server.{AgentRepl, Credentials, Prompt, ToolDescription}
-  alias Brood.Server.ClaudeCode.Bridge
+  alias Brood.Server.ReplBridge
   alias Brood.Server.Provider.{Capabilities, Event, Failure, Router, Termination, Timing}
   alias Brood.Server.Provider.Usage, as: ProviderUsage
 
@@ -333,7 +333,7 @@ defmodule Brood.Server.Antigravity do
     end
 
     bridge =
-      Bridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
+      ReplBridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
         activity: self(),
         on_event: on_tool
       )
@@ -369,7 +369,7 @@ defmodule Brood.Server.Antigravity do
           {:error, "could not run Antigravity CLI: #{Exception.message(reason)}"}
       end
     after
-      Bridge.stop(bridge)
+      ReplBridge.stop(bridge)
       File.rm_rf(root)
     end
   end
@@ -684,7 +684,7 @@ defmodule Brood.Server.Antigravity do
       end
 
     try do
-      await_port(port, consume, idle_timeout, Bridge.activity_message(bridge))
+      await_port(port, consume, idle_timeout, ReplBridge.activity_message(bridge))
     after
       reap(port, os_pid)
     end

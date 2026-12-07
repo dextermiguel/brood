@@ -44,10 +44,11 @@ examples, not a roster to search in source.
 must resolve or the terminal refuses to start.
 
 Examples: `anthropic`, `openai`, `openrouter`, `teamorouter`, `fireworks`,
-`zai`, `xai` (API key or Grok Build in `~/.grok/auth.json`; `GROK_HOME`
-overrides), `codex` (ChatGPT subscription via `codex login` / `~/.codex/auth.json`;
-`CODEX_HOME` overrides; no API-key form), `claude_code` (detects `claude` on
-PATH only; Brood Agent never reads its credentials).
+`zai`, `xai`, plus CLI-boundary subscription providers (`claude_code`, `codex`,
+`muse_code`, `antigravity`). CLI-boundary providers always sign in on the
+daemon's machine via their own vendor CLI (`claude auth login`, `codex login`,
+`muse login`, `agy`) — Brood Agent never copies vendor CLI credential files
+across hosts or locally.
 
 Resolution precedence (stored credentials are authoritative — a malformed
 stored entry does NOT fall through to an env var):
@@ -58,7 +59,8 @@ stored entry does NOT fall through to an env var):
    `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `TEAMOROUTER_API_KEY`,
    `FIREWORKS_API_KEY`, `ZAI_API_KEY`, `XAI_API_KEY`, `OLLAMA_HOST`,
    `LLAMA_CPP_HOST`)
-3. Another tool's login on this machine (`codex`, `xai`, `claude_code` as above)
+3. Another tool's login on the daemon's machine (`claude_code`, `codex`,
+   `muse_code`, `antigravity` as above)
 
 ### Local host (`ollama`, `llamacpp`)
 

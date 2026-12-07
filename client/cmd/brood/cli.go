@@ -19,7 +19,7 @@ Usage:
   brood login [provider]      Store a credential for a provider (prompts)
   brood login <provider> --api-key -
                                  Read the key (or Ollama host) from stdin
-  brood logout <provider>     Remove a stored credential, and any imported login
+  brood logout <provider>     Remove a stored credential (or sign out of a CLI provider)
   brood auth status [--json]  Show which credential each provider would use;
                               exits 1 when no provider is usable
   brood exec [options] [--] <prompt>
@@ -53,11 +53,10 @@ Daemon — where agents actually run. Local by default; ` + "`connect`" + ` and
                               provider CLIs listed under ` + "`daemon install`" + `.
   brood daemon install <cli>  Install a provider CLI on a Docker daemon, from
                               the vendor's own installer, into its state volume.
-                              Installable: claude — a provider binary Brood Agent
-                              executes (` + "`claude -p`" + `; Muse Code runs ` + "`muse exec`" + `
-                              from the daemon's own install). codex and xai
-                              need no CLI: those providers call the vendor API
-                              directly and need only the credential file.
+                              Installable: claude, codex — provider binaries Brood
+                              Agent executes (` + "`claude -p`" + `, ` + "`codex exec`" + `;
+                              Muse Code runs ` + "`muse exec`" + ` from the daemon's own
+                              install).
 
 Mesh — link separate Brood daemons so their agents can message each other.
 Peers authenticate with one shared token; ` + "`Brood.send \"<node>/<agent-id>\"`" + `
@@ -85,7 +84,7 @@ Providers:
   fireworks     FIREWORKS_API_KEY      fireworks.ai/account/api-keys
   tinfoil       TINFOIL_API_KEY        dash.tinfoil.sh (verified enclave)
   zai           ZAI_API_KEY            z.ai/manage-apikey/apikey-list
-  xai           XAI_API_KEY            console.x.ai, or Grok Build OAuth
+  xai           XAI_API_KEY            console.x.ai
   codex         ChatGPT subscription   run ` + "`codex login`" + `
   claude_code   Claude subscription    run ` + "`claude auth login`" + `
   muse_code     Meta subscription      run ` + "`muse login`" + `
@@ -96,22 +95,23 @@ Providers:
 Credentials resolve in this order, and the winning source is always displayed:
   1. a credential stored by ` + "`brood login`" + ` (auth.json, readable only by you)
   2. the provider's environment variable
-  3. another tool's login on the daemon's machine (~/.codex/auth.json, ~/.grok/auth.json)
+  3. a signed-in vendor CLI on the daemon's machine (e.g. ` + "`codex login`" + `, ` + "`claude auth login`" + `) or another tool's login
 
 All three are read where the DAEMON runs, not where you typed the command. With
-a remote daemon, exporting a key in this shell or running ` + "`codex login`" + ` here has
-no effect on it — use ` + "`brood login`" + `, which sends the credential over the
-authenticated connection.
+a remote daemon, exporting a key in this shell or signing into a vendor CLI here
+has no effect on it — use ` + "`brood login`" + ` to store API keys on the daemon, or sign
+in directly on the daemon's machine for CLI-boundary providers (` + "`codex`" + `,
+` + "`claude_code`" + `, ` + "`muse_code`" + `).
 
-For codex, xai, and claude_code there is no key to type: against a remote
-daemon ` + "`brood login <provider>`" + ` copies THIS machine's existing login file to
-it (~/.codex/auth.json, ~/.grok/auth.json, ~/.claude/.credentials.json). So the
-sequence is ` + "`codex login`" + ` here, then ` + "`brood login codex`" + ` to send it over.
+Brood Agent never copies vendor CLI credential files from this host to a daemon.
+For Docker daemons, install optional CLIs on the daemon with ` + "`brood daemon install`" + `
+(` + "`claude`" + `, ` + "`codex`" + `) and sign in directly on the daemon host (e.g. ` + "`codex login --device-auth`" + `,
+` + "`claude auth login`" + `, ` + "`muse login`" + `).
 
 Scripting notes:
   * ` + "`brood auth status --json`" + ` is the machine-readable form. Each provider
-    carries configured, source, env, and importable; no key material is ever
-    included. Exit 0 means at least one provider is usable.
+    carries configured, source, and env; no key material is ever included.
+    Exit 0 means at least one provider is usable.
   * ` + "`brood login <provider> --api-key -`" + ` is the only non-interactive way to
     store a key; without it, login prompts and needs a terminal.
   * ` + "`brood exec`" + ` is the non-interactive agent runner. Prompt on the command

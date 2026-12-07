@@ -26,7 +26,6 @@ import {
   deleteMCPServer,
   getAuthStatus,
   getDefaults,
-  importAuthCredential,
   listMCPServers,
   listModels,
   type MCPListResult,
@@ -64,7 +63,6 @@ function ProviderAuthRow({
   const [key, setKey] = useState("");
   const [revealKey, setRevealKey] = useState(false);
   const [setting, setSetting] = useState(!provider.configured);
-  const [contents, setContents] = useState("");
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -73,7 +71,6 @@ function ProviderAuthRow({
     setSetting(!provider.configured);
     setKey("");
     setRevealKey(false);
-    setContents("");
     setConfirmingRemove(false);
   }, [provider.configured]);
 
@@ -89,20 +86,6 @@ function ProviderAuthRow({
       await refresh();
       setKey("");
       setRevealKey(false);
-    } catch (reason) {
-      setError(actionError(reason));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const importLogin = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      await importAuthCredential(provider.provider, contents);
-      await refresh();
-      setContents("");
     } catch (reason) {
       setError(actionError(reason));
     } finally {
@@ -165,6 +148,12 @@ function ProviderAuthRow({
         ) : null}
         {confirmingRemove ? (
           <>
+            {provider.provider === "codex" ? (
+              <p className="w-full text-xs text-muted-foreground">
+                Runs `codex logout` on the daemon host, signing out the Codex CLI for every tool
+                on that machine.
+              </p>
+            ) : null}
             <Button
               type="button"
               size="sm"
@@ -210,27 +199,6 @@ function ProviderAuthRow({
           </Button>
           <Button type="button" size="sm" disabled={busy || !key} onClick={() => void saveKey()}>
             Save
-          </Button>
-        </div>
-      ) : null}
-      {provider.importable ? (
-        <div className="flex flex-wrap items-start gap-2">
-          <label className="min-w-0 flex-1">
-            <span className="sr-only">Import {provider.provider} login</span>
-            <textarea
-              value={contents}
-              onChange={(event) => setContents(event.target.value)}
-              className="min-h-20 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring/40"
-            />
-          </label>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy || !contents}
-            onClick={() => void importLogin()}
-          >
-            Import from local tool
           </Button>
         </div>
       ) : null}

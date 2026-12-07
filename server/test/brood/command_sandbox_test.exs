@@ -33,7 +33,8 @@ defmodule Brood.Server.CommandSandboxTest do
   end
 
   test "suite-default Codex home is under tmp, not the login home" do
-    path = Path.expand(Brood.Server.Credentials.codex_path())
+    codex_home = System.get_env("CODEX_HOME", Path.join(System.user_home!(), ".codex"))
+    path = Path.expand(Path.join(codex_home, "auth.json"))
     tmp = Path.expand(System.tmp_dir!()) <> "/"
     login = Path.join(System.user_home!(), ".codex")
 

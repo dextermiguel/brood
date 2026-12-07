@@ -2,7 +2,7 @@ defmodule Brood.Server.ClaudeCode do
   @moduledoc "Claude Code print-mode provider backed by Brood Agent's MCP REPL bridge."
 
   alias Brood.Server.{AgentRepl, Credentials, Prompt, ToolDescription}
-  alias Brood.Server.ClaudeCode.Bridge
+  alias Brood.Server.ReplBridge
   alias Brood.Server.Provider.{Capabilities, Failure, Router, Termination, Timing}
 
   @tool "mcp__brood__elixir_repl"
@@ -11,7 +11,7 @@ defmodule Brood.Server.ClaudeCode do
   # Idle limit for a run: how long it may stay completely silent before it is
   # declared stuck. "Silent" means neither the CLI stream nor the REPL bridge
   # showed a sign of life, so a legitimately long eval keeps the run alive
-  # while a wedged one does not (see await_port and Bridge's heartbeat).
+  # while a wedged one does not (see await_port and ReplBridge's heartbeat).
   #
   # This was 10 minutes against stream output alone, which never once fired in
   # practice: a run that sat 30 minutes waiting on a tool call it had already
@@ -466,7 +466,7 @@ defmodule Brood.Server.ClaudeCode do
     File.chmod!(root, 0o700)
 
     bridge =
-      Bridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
+      ReplBridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
         activity: self(),
         on_event: on_tool,
         conversation: Keyword.get(opts, :conversation)
@@ -498,7 +498,7 @@ defmodule Brood.Server.ClaudeCode do
         {:error, reason} -> {:error, "could not run Claude Code: #{Exception.message(reason)}"}
       end
     after
-      Bridge.stop(bridge)
+      ReplBridge.stop(bridge)
       File.rm_rf(root)
     end
   end
@@ -656,7 +656,7 @@ defmodule Brood.Server.ClaudeCode do
       end
 
     try do
-      await_port(port, consume, idle_timeout, Bridge.activity_message(bridge))
+      await_port(port, consume, idle_timeout, ReplBridge.activity_message(bridge))
     after
       reap(port, os_pid)
     end

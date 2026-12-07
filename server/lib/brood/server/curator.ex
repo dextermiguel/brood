@@ -216,10 +216,11 @@ defmodule Brood.Server.Curator do
     prompt = prompt(state)
     run = state.curate
     repl = state.repl
+    agent_id = state.agent_id
 
     task =
       Task.Supervisor.async_nolink(Brood.Server.TaskSupervisor, fn ->
-        run_curation(run, prompt, repl)
+        run_curation(run, prompt, repl, agent_id)
       end)
 
     %{
@@ -245,19 +246,21 @@ defmodule Brood.Server.Curator do
     """
   end
 
-  defp run_curation(run, prompt, _repl) when is_function(run, 1), do: run.(prompt)
+  defp run_curation(run, prompt, _repl, _agent_id) when is_function(run, 1), do: run.(prompt)
 
-  defp run_curation(nil, prompt, repl) do
+  defp run_curation(nil, prompt, repl, agent_id) do
     case Codex.complete(
            [%{role: "user", text: prompt}],
            repl,
            fn _delta -> :ok end,
            fn _event -> :ok end,
            fn -> [] end,
+           agent_id: agent_id,
            model: @model,
            effort: @effort,
            instructions: @instructions,
-           max_rounds: @max_rounds
+           max_rounds: @max_rounds,
+           ephemeral: true
          ) do
       {:ok, %{text: text}} -> {:ok, text}
       error -> error

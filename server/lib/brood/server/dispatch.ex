@@ -143,10 +143,8 @@ defmodule Brood.Server.Dispatch do
     end
   end
 
-  # Imports another tool's login from the terminal's machine. A remote daemon
-  # cannot be reached by running `codex login` next to the terminal, so the
-  # terminal sends the credential file it already has over the authenticated
-  # connection instead.
+  # Retained for protocol compatibility with older clients; Brood Agent never
+  # copies or imports vendor CLI credential files across hosts.
   defp dispatch(
          %{
            "id" => id,
@@ -156,18 +154,8 @@ defmodule Brood.Server.Dispatch do
          server
        )
        when is_binary(provider) and is_binary(contents) do
-    case Credentials.import_foreign(provider, contents) do
-      :ok ->
-        result =
-          auth_status()
-          |> Map.put(:provider, provider)
-          |> Map.put(:default_model, Router.provider_default_model(provider))
-
-        send(server, {:response, id, result})
-
-      {:error, reason} ->
-        send(server, {:response, id, %{error: reason}})
-    end
+    {:error, reason} = Credentials.import_foreign(provider, contents)
+    send(server, {:response, id, %{error: reason}})
   end
 
   defp dispatch(
@@ -175,21 +163,23 @@ defmodule Brood.Server.Dispatch do
          server
        )
        when is_binary(provider) do
-    # `brood logout` must clear whichever credential the user actually set. An
-    # imported login is not in auth.json, so deleting only the stored key would
-    # report success while the provider kept working from the import.
+    # `brood logout` clears whichever credential the user actually set (a
+    # stored API key in auth.json or a CLI-boundary provider logout).
     stored = Credentials.delete(provider)
-    imported = if Credentials.importable?(provider), do: Credentials.delete_foreign(provider)
+    cli_logout = Credentials.logout_cli(provider)
 
-    case {stored, imported} do
-      {{:error, reason}, nil} ->
-        send(server, {:response, id, %{error: reason}})
+    case {stored, cli_logout} do
+      {_, {:error, cli_reason}} ->
+        send(server, {:response, id, %{error: cli_reason}})
 
-      {{:error, stored_reason}, {:error, _imported_reason}} ->
-        send(server, {:response, id, %{error: stored_reason}})
-
-      _ ->
+      {:ok, _} ->
         send(server, {:response, id, Map.put(auth_status(), :provider, provider)})
+
+      {_, :ok} ->
+        send(server, {:response, id, Map.put(auth_status(), :provider, provider)})
+
+      {{:error, reason}, :unsupported} ->
+        send(server, {:response, id, %{error: cli_logout_guidance(provider, reason)}})
     end
   end
 
@@ -1325,6 +1315,17 @@ defmodule Brood.Server.Dispatch do
   end
 
   defp store_credential(provider, key), do: Credentials.put(provider, key)
+
+  defp cli_logout_guidance("claude_code", _reason),
+    do: "Claude Code manages its own sign-in; run `claude auth logout` on the daemon host"
+
+  defp cli_logout_guidance("muse_code", _reason),
+    do: "Muse Code manages its own sign-in; run `muse logout` on the daemon host"
+
+  defp cli_logout_guidance("antigravity", _reason),
+    do: "Antigravity manages its own sign-in; sign out via the `agy` CLI on the daemon host"
+
+  defp cli_logout_guidance(_provider, reason), do: reason
 
   defp auth_status, do: %{auth: Credentials.report()}
 

@@ -14,17 +14,6 @@ func (m model) loginChoices() []providerStatus {
 	return m.auth.providers()
 }
 
-type xaiDeviceLoginFinishedMsg struct{ err error }
-
-// startXaiDeviceLogin temporarily hands the real terminal to Grok Build. Its
-// device flow works over SSH too: it prints a verification URL/code and polls
-// until approved, then writes the renewable session Brood Agent reuses.
-func startXaiDeviceLogin() tea.Cmd {
-	return tea.ExecProcess(grokDeviceLogin(), func(err error) tea.Msg {
-		return xaiDeviceLoginFinishedMsg{err: err}
-	})
-}
-
 func (m *model) clampLoginSelection() {
 	limit := len(m.loginChoices()) - 1
 	m.loginSelected = clamp(m.loginSelected, 0, max(0, limit))
@@ -44,10 +33,6 @@ func (m *model) applyLoginTarget() {
 			continue
 		}
 		m.loginSelected = index
-		if status.Provider == "xai" {
-			m.loginError = "Press Enter to start xAI device sign-in."
-			return
-		}
 		if status.Env == "" {
 			m.loginError = signInInstruction(status)
 			return
@@ -116,11 +101,6 @@ func (m model) handleLoginKey(msg tea.KeyMsg) (model, tea.Cmd) {
 			return m.closeLogin(), nil
 		}
 		status := choices[m.loginSelected]
-		if status.Provider == "xai" {
-			m.loginSaving = true
-			m.loginError = ""
-			return m, startXaiDeviceLogin()
-		}
 		if status.Env == "" {
 			// Nothing to type: another CLI owns this provider's OAuth flow.
 			m.loginError = signInInstruction(status)

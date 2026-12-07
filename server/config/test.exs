@@ -62,7 +62,6 @@ end
 
 for {variable, relative} <- [
       {"CODEX_HOME", "codex-home"},
-      {"GROK_HOME", "grok-home"},
       {"CLAUDE_CONFIG_DIR", "claude-config"},
       {"MUSE_AUTH_PATH", "muse-auth.json"},
       {"ANTIGRAVITY_HOME", "antigravity-home"}
@@ -95,9 +94,3 @@ ambient_keys =
   end
 
 config :brood_server, ambient_live_keys: ambient_keys
-
-# Credential resolution must never hit the network in tests: an expired
-# ambient Grok Build login otherwise makes every Credentials.status/0 call
-# (agent summaries, metadata defaults) attempt a live OAuth refresh.
-config :brood_server,
-  grok_oauth_refresh: fn _issuer, _entry -> {:error, "refresh disabled in test"} end
