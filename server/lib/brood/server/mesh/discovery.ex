@@ -28,6 +28,7 @@ defmodule Brood.Server.Mesh.Discovery do
       config: config,
       supervisor: Keyword.get(options, :supervisor, Mesh.PeerSupervisor),
       interval: Keyword.get(options, :interval, @default_interval_ms),
+      tick_timer: nil,
       peers: %{}
     }
 
@@ -158,7 +159,11 @@ defmodule Brood.Server.Mesh.Discovery do
   end
 
   defp schedule_tick(state) do
-    if state.interval > 0, do: Process.send_after(self(), :tick, state.interval)
-    state
+    if state.tick_timer, do: Process.cancel_timer(state.tick_timer)
+
+    timer =
+      if state.interval > 0, do: Process.send_after(self(), :tick, state.interval), else: nil
+
+    %{state | tick_timer: timer}
   end
 end

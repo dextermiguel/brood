@@ -13,6 +13,7 @@ defmodule Brood.Server.WorkdirGate do
     case {Paths.normalize_root(path), Paths.normalize_root(root)} do
       {nil, _} -> false
       {_, nil} -> false
+      {normalized, "/"} -> String.starts_with?(normalized, "/")
       {normalized, base} -> normalized == base or String.starts_with?(normalized, base <> "/")
     end
   end

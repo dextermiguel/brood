@@ -27,7 +27,8 @@ defmodule Brood do
     Skill,
     Spill,
     Template,
-    Todo
+    Todo,
+    WorktreeLock
   }
 
   @type agent_id :: String.t()
@@ -408,7 +409,12 @@ defmodule Brood do
         if background? do
           run_background_shell(command, cd, env, timeout, redactions)
         else
-          run_foreground_shell(command, cd, env, timeout, redactions)
+          # Foreground shell commands (tests, builds, SSH, scripts) can run for
+          # minutes. Release the worktree lock across the subprocess wait so
+          # peer agents on the same project root are never starved.
+          WorktreeLock.without_lock(root, fn ->
+            run_foreground_shell(command, cd, env, timeout, redactions)
+          end)
         end
     end
   end
@@ -839,38 +845,40 @@ defmodule Brood do
       payments_owner = Enum.find(peers, &(&1.name == "payments-api"))
   """
   def agents(opts \\ []) when is_list(opts) do
-    cross_project? =
-      Keyword.get(opts, :cross_project, false) or Keyword.get(opts, :all_projects, false)
+    WorktreeLock.without_lock(Paths.agent_project_root(), fn ->
+      cross_project? =
+        Keyword.get(opts, :cross_project, false) or Keyword.get(opts, :all_projects, false)
 
-    include_archived? = Keyword.get(opts, :include_archived, false)
-    caller_root = caller_project_root()
+      include_archived? = Keyword.get(opts, :include_archived, false)
+      caller_root = caller_project_root()
 
-    local =
-      Agents.list()
-      |> then(fn list ->
-        if include_archived?, do: list, else: Enum.reject(list, & &1.archived)
-      end)
-      |> then(fn list ->
-        if cross_project?,
-          do: list,
-          else: Enum.filter(list, &Agents.same_project?(&1[:project_root], caller_root))
-      end)
+      local =
+        Agents.list()
+        |> then(fn list ->
+          if include_archived?, do: list, else: Enum.reject(list, & &1.archived)
+        end)
+        |> then(fn list ->
+          if cross_project?,
+            do: list,
+            else: Enum.filter(list, &Agents.same_project?(&1[:project_root], caller_root))
+        end)
 
-    case Keyword.get(opts, :node) do
-      # Naming a node means "that machine's agents", not "that machine's plus
-      # mine": a caller that asked for one node and got its own roster mixed
-      # in would address the wrong agent the first time two nodes ran the same
-      # lane name.
-      node when is_binary(node) ->
-        if node == Mesh.node_name(),
-          do: local,
-          else: remote_agents(node, include_archived?)
+      case Keyword.get(opts, :node) do
+        # Naming a node means "that machine's agents", not "that machine's plus
+        # mine": a caller that asked for one node and got its own roster mixed
+        # in would address the wrong agent the first time two nodes ran the same
+        # lane name.
+        node when is_binary(node) ->
+          if node == Mesh.node_name(),
+            do: local,
+            else: remote_agents(node, include_archived?)
 
-      _ ->
-        if Keyword.get(opts, :cross_machine, false) == true,
-          do: local ++ remote_agents(nil, include_archived?),
-          else: local
-    end
+        _ ->
+          if Keyword.get(opts, :cross_machine, false) == true,
+            do: local ++ remote_agents(nil, include_archived?),
+            else: local
+      end
+    end)
   end
 
   # The default roster stays strictly local and project-scoped: a prompt that
@@ -1267,10 +1275,12 @@ defmodule Brood do
   def ask(questions, _opts) do
     case Brood.Server.Question.normalize(questions) do
       {:ok, payload} ->
-        case Agents.post_question(whoami(), payload) do
-          :ok -> {:ok, :awaiting_user}
-          {:error, _} = error -> error
-        end
+        WorktreeLock.without_lock(Paths.agent_project_root(), fn ->
+          case Agents.post_question(whoami(), payload) do
+            :ok -> {:ok, :awaiting_user}
+            {:error, _} = error -> error
+          end
+        end)
 
       {:error, _} = error ->
         error
@@ -1314,10 +1324,12 @@ defmodule Brood do
   def ask_secret(request, _opts) do
     case Brood.Server.SecretRequest.normalize(request) do
       {:ok, payload} ->
-        case Agents.post_secret(whoami(), payload) do
-          :ok -> {:ok, :awaiting_user}
-          {:error, _} = error -> error
-        end
+        WorktreeLock.without_lock(Paths.agent_project_root(), fn ->
+          case Agents.post_secret(whoami(), payload) do
+            :ok -> {:ok, :awaiting_user}
+            {:error, _} = error -> error
+          end
+        end)
 
       {:error, _} = error ->
         error
@@ -1469,7 +1481,11 @@ defmodule Brood do
   The file is read only at boot, so an edit to it has no effect until this is
   called; a newly added server stays absent from `Brood.mcp/0` until then.
   """
-  def mcp_reload, do: Brood.Server.MCP.Manager.reload()
+  def mcp_reload do
+    WorktreeLock.without_lock(Paths.agent_project_root(), fn ->
+      Brood.Server.MCP.Manager.reload()
+    end)
+  end
 
   @doc """
   Loaded userland Elixir extensions, including project-local extensions for
@@ -2101,17 +2117,19 @@ defmodule Brood do
   """
   def send(agent_id, text, opts)
       when is_binary(agent_id) and is_binary(text) and is_list(opts) do
-    case Mesh.split_address(agent_id) do
-      {:ok, node, target} when node != "" ->
-        if node == Mesh.node_name() do
-          send_local(target, text, opts)
-        else
-          send_over_mesh(node, target, text)
-        end
+    WorktreeLock.without_lock(Paths.agent_project_root(), fn ->
+      case Mesh.split_address(agent_id) do
+        {:ok, node, target} when node != "" ->
+          if node == Mesh.node_name() do
+            send_local(target, text, opts)
+          else
+            send_over_mesh(node, target, text)
+          end
 
-      _ ->
-        send_local(agent_id, text, opts)
-    end
+        _ ->
+          send_local(agent_id, text, opts)
+      end
+    end)
   end
 
   defp send_local(agent_id, text, opts) do

@@ -178,7 +178,7 @@ defmodule Brood.Server.Agents do
 
   # Kept as a compatibility alias for callers of the original reaper API.
   def reap_empty, do: reap_idle()
-  def reap_idle, do: GenServer.call(@name, :reap_idle)
+  def reap_idle, do: GenServer.call(@name, :reap_idle, 30_000)
 
   # Deferred self-removal: deleting an agent mid-run would kill its
   # conversation before the final handoff message reaches the user, so
@@ -532,9 +532,13 @@ defmodule Brood.Server.Agents do
         candidates
         |> Enum.reduce([], fn {id, pid}, acc ->
           if idle_for?(id, pid, now) and companion_jobs_idle?(id) do
-            case close(id) do
-              {:ok, _} -> [id | acc]
-              _ -> acc
+            try do
+              case close(id) do
+                {:ok, _} -> [id | acc]
+                _ -> acc
+              end
+            catch
+              :exit, _ -> acc
             end
           else
             acc

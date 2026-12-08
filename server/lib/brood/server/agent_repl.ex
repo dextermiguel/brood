@@ -175,7 +175,15 @@ defmodule Brood.Server.AgentRepl do
                           :grep,
                           :gather,
                           :agents,
+                          :send,
+                          :ask,
+                          :ask_secret,
                           :todos,
+                          :todo_add,
+                          :todo_start,
+                          :todo_complete,
+                          :todo_remove,
+                          :todo_clear,
                           :skills,
                           :templates,
                           :template,
@@ -185,7 +193,8 @@ defmodule Brood.Server.AgentRepl do
                           :inbox,
                           :secrets,
                           :repl_failures,
-                          :job_output
+                          :job_output,
+                          :mcp_reload
                         ])
 
   @safe_read_file_funs MapSet.new([

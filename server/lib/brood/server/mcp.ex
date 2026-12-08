@@ -8,7 +8,7 @@ defmodule Brood.Server.MCP do
   $BROOD_STATE_DIR/mcp.json and shared across all agents.
   """
 
-  alias Brood.Server.Attachments
+  alias Brood.Server.{Attachments, Paths, WorktreeLock}
   alias Brood.Server.MCP.Client
 
   @registry Brood.Server.MCP.ClientRegistry
@@ -28,14 +28,16 @@ defmodule Brood.Server.MCP do
   @doc "Calls one tool and renders its content to a string result."
   def call(server_id, tool_name, arguments \\ %{})
       when is_binary(server_id) and is_binary(tool_name) and is_map(arguments) do
-    with {:ok, pid} <- resolve(server_id),
-         {:ok, result} <- Client.call_tool(pid, tool_name, arguments) do
-      caption = "Image from MCP tool #{server_id}/#{tool_name}"
+    WorktreeLock.without_lock(Paths.agent_project_root(), fn ->
+      with {:ok, pid} <- resolve(server_id),
+           {:ok, result} <- Client.call_tool(pid, tool_name, arguments) do
+        caption = "Image from MCP tool #{server_id}/#{tool_name}"
 
-      if result["isError"] == true,
-        do: {:error, render_result(result, caption)},
-        else: {:ok, render_result(result, caption)}
-    end
+        if result["isError"] == true,
+          do: {:error, render_result(result, caption)},
+          else: {:ok, render_result(result, caption)}
+      end
+    end)
   catch
     :exit, reason -> {:error, "MCP tool call failed: #{inspect(reason)}"}
   end

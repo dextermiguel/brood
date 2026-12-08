@@ -1,7 +1,28 @@
 defmodule Brood.Server.WorktreeLockTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias Brood.Server.{AgentMetadata, AgentRepl, WorktreeLock}
+
+  defmodule SlowMcpClient do
+    use GenServer
+
+    def start_link(server_id) do
+      GenServer.start_link(__MODULE__, :ok,
+        name: {:via, Registry, {Brood.Server.MCP.ClientRegistry, server_id}}
+      )
+    end
+
+    @impl true
+    def init(:ok), do: {:ok, %{}}
+
+    @impl true
+    def handle_call({:call_tool, _name, args}, _from, state) do
+      Process.sleep(Map.get(args, "sleep_ms", 0))
+      {:reply, {:ok, %{"content" => [%{"type" => "text", "text" => "slow mcp ok"}]}}, state}
+    end
+  end
 
   test "eval stats are keyed by agent id, not a process id" do
     agent_id = "stats-#{System.unique_integer([:positive])}"
@@ -197,22 +218,22 @@ defmodule Brood.Server.WorktreeLockTest do
     assert after_b -- before_b == ["b.txt"]
   end
 
-  test "acquire retries then waits for the holder to release" do
+  test "acquire retries and acquires when holder releases within the bounded retry cap" do
     {:ok, lock} = WorktreeLock.start_link(name: :"wt_lock_#{System.unique_integer([:positive])}")
     root = "root-#{System.unique_integer([:positive])}"
     parent = self()
-    hold_ms = 500
 
-    previous = Application.get_env(:brood_server, :worktree_lock_acquire_timeout)
-    Application.put_env(:brood_server, :worktree_lock_acquire_timeout, 50)
-    Application.put_env(:brood_server, :worktree_lock_watchdog_ms, 30)
+    # Longer than a single 60ms acquire attempt, shorter than 3 attempts (3 * 60 + 2 * 100 = 380ms).
+    hold_ms = 140
+
+    previous_timeout = Application.get_env(:brood_server, :worktree_lock_acquire_timeout)
+    previous_watchdog = Application.get_env(:brood_server, :worktree_lock_watchdog_ms)
+    Application.put_env(:brood_server, :worktree_lock_acquire_timeout, 60)
+    Application.put_env(:brood_server, :worktree_lock_watchdog_ms, 40)
 
     on_exit(fn ->
-      Application.delete_env(:brood_server, :worktree_lock_watchdog_ms)
-
-      if previous,
-        do: Application.put_env(:brood_server, :worktree_lock_acquire_timeout, previous),
-        else: Application.delete_env(:brood_server, :worktree_lock_acquire_timeout)
+      restore_env(:worktree_lock_watchdog_ms, previous_watchdog)
+      restore_env(:worktree_lock_acquire_timeout, previous_timeout)
     end)
 
     holder =
@@ -220,23 +241,159 @@ defmodule Brood.Server.WorktreeLockTest do
         WorktreeLock.with_lock(
           root,
           fn ->
-            send(parent, {:held, System.monotonic_time(:millisecond)})
+            send(parent, :held)
             Process.sleep(hold_ms)
+            System.monotonic_time(:millisecond)
           end,
           lock
         )
       end)
 
-    assert_receive {:held, hold_start}, 1_000
+    assert_receive :held, 1_000
 
-    waited_from = System.monotonic_time(:millisecond)
-    waiter = Task.async(fn -> WorktreeLock.with_lock(root, fn -> :acquired end, lock) end)
-    assert Task.await(waiter, 5_000) == :acquired
-    waited = System.monotonic_time(:millisecond) - waited_from
-    remaining = hold_ms - (waited_from - hold_start)
+    waiter =
+      Task.async(fn ->
+        WorktreeLock.with_lock(
+          root,
+          fn ->
+            started = System.monotonic_time(:millisecond)
+            %{holder: holder_pid} = WorktreeLock.holder(root, lock)
+            {started, holder_pid == self()}
+          end,
+          lock
+        )
+      end)
 
-    assert waited >= remaining
-    Task.await(holder, 5_000)
+    holder_finished = Task.await(holder, 5_000)
+    {waiter_started, owns_lock?} = Task.await(waiter, 5_000)
+
+    assert owns_lock?
+    assert waiter_started >= holder_finished
+  end
+
+  test "acquire degrades open after bounded retries when a holder stays wedged, without stealing the lock" do
+    {:ok, lock} = WorktreeLock.start_link(name: :"wt_lock_#{System.unique_integer([:positive])}")
+    root = "root-#{System.unique_integer([:positive])}"
+    parent = self()
+
+    previous_timeout = Application.get_env(:brood_server, :worktree_lock_acquire_timeout)
+    previous_watchdog = Application.get_env(:brood_server, :worktree_lock_watchdog_ms)
+    Application.put_env(:brood_server, :worktree_lock_acquire_timeout, 40)
+    Application.put_env(:brood_server, :worktree_lock_watchdog_ms, 25)
+
+    handler_id = "wl-degraded-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler_id,
+      [:brood, :worktree_lock, :degraded],
+      &__MODULE__.forward_telemetry/4,
+      parent
+    )
+
+    on_exit(fn ->
+      :telemetry.detach(handler_id)
+      restore_env(:worktree_lock_watchdog_ms, previous_watchdog)
+      restore_env(:worktree_lock_acquire_timeout, previous_timeout)
+    end)
+
+    holder =
+      spawn(fn ->
+        WorktreeLock.with_lock(
+          root,
+          fn ->
+            send(parent, {:held, self()})
+            Process.sleep(:infinity)
+          end,
+          lock
+        )
+      end)
+
+    on_exit(fn -> if Process.alive?(holder), do: Process.exit(holder, :kill) end)
+    assert_receive {:held, ^holder}, 1_000
+
+    {elapsed_us, {result, log}} =
+      :timer.tc(fn ->
+        capture_log(fn ->
+          res = WorktreeLock.with_lock(root, fn -> :ran_unlocked end, lock)
+          send(parent, {:waiter_result, res})
+        end)
+        |> then(fn log ->
+          assert_receive {:waiter_result, res}, 1_000
+          {res, log}
+        end)
+      end)
+
+    assert result == :ran_unlocked
+    # Bounded wait: 3 attempts * 40ms + 2 sleeps * 100ms ≈ 320ms, never hangs.
+    assert div(elapsed_us, 1000) < 2_000
+    assert log =~ "degrading open"
+    assert log =~ inspect(holder)
+    assert log =~ "Process.sleep"
+
+    assert_receive {:telemetry, [:brood, :worktree_lock, :degraded], %{attempts: 3},
+                    %{root: ^root}},
+                   1_000
+
+    # Degrading open must leave the original holder's lock intact (not stolen or freed).
+    assert %{holder: ^holder} = WorktreeLock.holder(root, lock)
+
+    # Once the wedged holder exits, the lock is cleanly available again.
+    Process.exit(holder, :kill)
+    assert WorktreeLock.with_lock(root, fn -> :recovered end, lock) == :recovered
+  end
+
+  test "without_lock re-acquire degrades open cleanly if a peer wedges the lock while suspended" do
+    {:ok, lock} = WorktreeLock.start_link(name: :"wt_lock_#{System.unique_integer([:positive])}")
+    root = "root-#{System.unique_integer([:positive])}"
+    parent = self()
+
+    previous_timeout = Application.get_env(:brood_server, :worktree_lock_acquire_timeout)
+    previous_watchdog = Application.get_env(:brood_server, :worktree_lock_watchdog_ms)
+    Application.put_env(:brood_server, :worktree_lock_acquire_timeout, 30)
+    Application.put_env(:brood_server, :worktree_lock_watchdog_ms, 20)
+
+    on_exit(fn ->
+      restore_env(:worktree_lock_watchdog_ms, previous_watchdog)
+      restore_env(:worktree_lock_acquire_timeout, previous_timeout)
+    end)
+
+    wedger =
+      spawn(fn ->
+        receive do
+          :grab ->
+            WorktreeLock.with_lock(
+              root,
+              fn ->
+                send(parent, :wedger_holding)
+                Process.sleep(:infinity)
+              end,
+              lock
+            )
+        end
+      end)
+
+    on_exit(fn -> if Process.alive?(wedger), do: Process.exit(wedger, :kill) end)
+
+    result =
+      WorktreeLock.with_lock(
+        root,
+        fn ->
+          WorktreeLock.without_lock(
+            root,
+            fn ->
+              send(wedger, :grab)
+              assert_receive :wedger_holding, 1_000
+              :external_work_done
+            end,
+            lock
+          )
+        end,
+        lock
+      )
+
+    # Returned cleanly without MatchError or deadlock, and did not steal wedger's lock.
+    assert result == :external_work_done
+    assert %{holder: ^wedger} = WorktreeLock.holder(root, lock)
   end
 
   test "a raised function still releases the lock" do
@@ -675,6 +832,145 @@ defmodule Brood.Server.WorktreeLockTest do
     assert s4.files_changed == 1
     assert [%{path: "captured.txt", status: "added"}] = s4.diff
   end
+
+  @tag :tmp_dir
+  test "foreground Brood.sh suspends WorktreeLock for both out-of-root and in-project commands",
+       %{tmp_dir: tmp} do
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      System.put_env("BROOD_STATE_DIR", Application.fetch_env!(:brood_server, :test_state_dir))
+    end)
+
+    work = Path.join(tmp, "repo")
+    # Prefix-trap sibling ("repo-other" starts with "repo") proves boundary check works.
+    other_repo = Path.join(tmp, "repo-other")
+    File.mkdir_p!(work)
+    File.mkdir_p!(other_repo)
+    git!(work, ["init", "--quiet"])
+    git!(work, ["config", "user.email", "test@example.com"])
+    git!(work, ["config", "user.name", "WorktreeLock Test"])
+    git!(work, ["commit", "--quiet", "--allow-empty", "-m", "seed"])
+
+    a_id = "wt-sh-a-#{System.unique_integer([:positive])}"
+    b_id = "wt-sh-b-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.update(a_id, %{project_root: work})
+    :ok = AgentMetadata.update(b_id, %{project_root: work})
+
+    {:ok, repl_a} = AgentRepl.start_link(agent_id: a_id, permission_mode: "allow_all")
+    {:ok, repl_b} = AgentRepl.start_link(agent_id: b_id, permission_mode: "allow_all")
+
+    # 1. Out-of-root Brood.sh suspends the lock so sibling B is NOT starved.
+    out_of_root_code = ~s|Brood.sh("sleep 1.2 && echo done", cd: #{inspect(other_repo)})|
+
+    task_a =
+      Task.async(fn -> AgentRepl.eval(repl_a, out_of_root_code, fn _ -> :ok end, stats: true) end)
+
+    Process.sleep(200)
+
+    {peer_us, {:ok, peer_out}} =
+      :timer.tc(fn ->
+        AgentRepl.eval(
+          repl_b,
+          ~s|File.write!(Path.join(project_root, "peer_unblocked.txt"), "ok"); :peer_done|,
+          fn _ -> :ok end,
+          stats: true
+        )
+      end)
+
+    assert peer_out =~ ":peer_done"
+    assert div(peer_us, 1000) < 600
+    peer_stats = WorktreeLock.take_stats(b_id)
+    assert Enum.map(peer_stats.diff, & &1.path) == ["peer_unblocked.txt"]
+
+    assert {:ok, a_out} = Task.await(task_a, 10_000)
+    assert a_out =~ "done"
+    _ = WorktreeLock.take_stats(a_id)
+
+    # 2. In-project Brood.sh also suspends the lock so a long test/build/SSH command
+    # never stalls peer agents on the same project_root.
+    in_root_code = ~s|Brood.sh("sleep 1.2 && echo from_sh > in_project.txt")|
+
+    task_a2 =
+      Task.async(fn -> AgentRepl.eval(repl_a, in_root_code, fn _ -> :ok end, stats: true) end)
+
+    Process.sleep(200)
+
+    {peer2_us, {:ok, peer2_out}} =
+      :timer.tc(fn ->
+        AgentRepl.eval(
+          repl_b,
+          ~s|File.write!(Path.join(project_root, "during_sh.txt"), "ok"); :b2_done|,
+          fn _ -> :ok end,
+          stats: true
+        )
+      end)
+
+    assert peer2_out =~ ":b2_done"
+    assert div(peer2_us, 1000) < 600
+
+    assert {:ok, _} = Task.await(task_a2, 10_000)
+    stats_a2 = WorktreeLock.take_stats(a_id)
+    assert "in_project.txt" in Enum.map(stats_a2.diff, & &1.path)
+  end
+
+  @tag :tmp_dir
+  test "Brood.mcp/3 suspends WorktreeLock so peers on the same project_root are not starved", %{
+    tmp_dir: tmp
+  } do
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      System.put_env("BROOD_STATE_DIR", Application.fetch_env!(:brood_server, :test_state_dir))
+    end)
+
+    work = Path.join(tmp, "worktree")
+    File.mkdir_p!(work)
+    git!(work, ["init", "--quiet"])
+    git!(work, ["config", "user.email", "test@example.com"])
+    git!(work, ["config", "user.name", "WorktreeLock Test"])
+    git!(work, ["commit", "--quiet", "--allow-empty", "-m", "seed"])
+
+    server_id = "slow-mcp-#{System.unique_integer([:positive])}"
+    {:ok, _mcp_pid} = start_supervised({SlowMcpClient, server_id})
+
+    a_id = "wt-mcp-a-#{System.unique_integer([:positive])}"
+    b_id = "wt-mcp-b-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.update(a_id, %{project_root: work})
+    :ok = AgentMetadata.update(b_id, %{project_root: work})
+
+    {:ok, repl_a} = AgentRepl.start_link(agent_id: a_id, permission_mode: "allow_all")
+    {:ok, repl_b} = AgentRepl.start_link(agent_id: b_id, permission_mode: "allow_all")
+
+    mcp_code = ~s|Brood.mcp(#{inspect(server_id)}, "slow", %{"sleep_ms" => 1_200})|
+    task_a = Task.async(fn -> AgentRepl.eval(repl_a, mcp_code, fn _ -> :ok end, stats: true) end)
+    Process.sleep(150)
+
+    {peer_us, {:ok, peer_out}} =
+      :timer.tc(fn ->
+        AgentRepl.eval(
+          repl_b,
+          ~s|File.write!(Path.join(project_root, "during_mcp.txt"), "ok"); :mcp_peer_done|,
+          fn _ -> :ok end,
+          stats: true
+        )
+      end)
+
+    assert peer_out =~ ":mcp_peer_done"
+    assert div(peer_us, 1000) < 600
+    peer_stats = WorktreeLock.take_stats(b_id)
+    assert Enum.map(peer_stats.diff, & &1.path) == ["during_mcp.txt"]
+
+    assert {:ok, a_out} = Task.await(task_a, 10_000)
+    assert a_out =~ "slow mcp ok"
+  end
+
+  def forward_telemetry(event, measurements, metadata, target) do
+    send(target, {:telemetry, event, measurements, metadata})
+  end
+
+  defp restore_env(key, nil), do: Application.delete_env(:brood_server, key)
+  defp restore_env(key, value), do: Application.put_env(:brood_server, key, value)
 
   defp capture_window(dir, lock, work) do
     WorktreeLock.with_lock(

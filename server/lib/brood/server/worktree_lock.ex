@@ -27,10 +27,11 @@ defmodule Brood.Server.WorktreeLock do
   # wedged eval used to stall every other agent on the same worktree with no
   # symptom beyond "everything hangs". After @watchdog_ms a watchdog logs the
   # current holder and its stacktrace. Acquire retries a bounded number of
-  # times with @acquire_timeout per attempt, then waits until the lock is
-  # released rather than running unlocked.
-  @watchdog_ms :timer.seconds(15)
-  @acquire_timeout :timer.seconds(20)
+  # times with @acquire_timeout per attempt, then degrades open (logs the
+  # holder with its stacktrace and runs unlocked) so one stuck holder can
+  # never deadlock peer agents indefinitely.
+  @watchdog_ms :timer.seconds(3)
+  @acquire_timeout :timer.seconds(2)
   @acquire_attempts 3
   @retry_sleep_ms 100
 
@@ -39,6 +40,13 @@ defmodule Brood.Server.WorktreeLock do
 
   def acquire_timeout,
     do: Application.get_env(:brood_server, :worktree_lock_acquire_timeout, @acquire_timeout)
+
+  def acquire_attempts do
+    case Application.get_env(:brood_server, :worktree_lock_acquire_attempts, @acquire_attempts) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @acquire_attempts
+    end
+  end
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, :ok, name: Keyword.get(opts, :name, @name))
@@ -51,12 +59,16 @@ defmodule Brood.Server.WorktreeLock do
         fun.()
 
       _pid ->
-        :ok = acquire(server, root)
+        case acquire(server, root) do
+          :ok ->
+            try do
+              fun.()
+            after
+              GenServer.cast(server, {:release, root, self()})
+            end
 
-        try do
-          fun.()
-        after
-          GenServer.cast(server, {:release, root, self()})
+          :degraded ->
+            fun.()
         end
     end
   end
@@ -70,9 +82,10 @@ defmodule Brood.Server.WorktreeLock do
   process does not hold `root` (or the lock server is not running), `fun` runs
   directly.
 
-  Used around blocking waits such as `BackgroundJobs.await/3` so a locked eval
-  cannot deadlock against a background job that needs the same worktree lock,
-  nor starve peer agents on the same worktree while waiting.
+  Used around blocking external/non-worktree waits (such as `BackgroundJobs.await/3`,
+  MCP tool calls, `Brood.ask/2`, and out-of-root `Brood.sh/2`) so a locked eval
+  cannot deadlock against a background job or starve peer agents on the same
+  worktree while waiting.
   """
   def without_lock(root, fun, server \\ @name) when is_function(fun, 0) do
     case GenServer.whereis(server) do
@@ -80,7 +93,7 @@ defmodule Brood.Server.WorktreeLock do
         fun.()
 
       _pid ->
-        case GenServer.call(server, {:suspend, root}) do
+        case suspend(server, root) do
           :not_held ->
             fun.()
 
@@ -89,7 +102,7 @@ defmodule Brood.Server.WorktreeLock do
               fun.()
             after
               if GenServer.whereis(server) do
-                :ok = acquire(server, root, count)
+                _ = acquire(server, root, count)
               end
             end
         end
@@ -104,60 +117,95 @@ defmodule Brood.Server.WorktreeLock do
     end
   end
 
+  defp suspend(server, root) do
+    GenServer.call(server, {:suspend, root})
+  catch
+    :exit, {:noproc, _} -> :not_held
+  end
+
   defp acquire(server, root, count \\ 1) do
-    case call_acquire(server, root, count, acquire_timeout()) do
-      :ok -> :ok
-      {:error, :timeout} -> retry_acquire(server, root, count, @acquire_attempts - 1)
+    attempts = acquire_attempts()
+    watchdog = start_watchdog(server, root, self())
+
+    try do
+      do_acquire(server, root, count, attempts, attempts)
+    after
+      Process.exit(watchdog, :kill)
     end
   end
 
-  defp retry_acquire(server, root, count, 0) do
-    call_acquire(server, root, count, :infinity)
-  end
-
-  defp retry_acquire(server, root, count, remaining) do
-    Process.sleep(@retry_sleep_ms)
-
+  defp do_acquire(server, root, count, remaining, total) when remaining > 0 do
     case call_acquire(server, root, count, acquire_timeout()) do
-      :ok -> :ok
-      {:error, :timeout} -> retry_acquire(server, root, count, remaining - 1)
+      :ok ->
+        :ok
+
+      {:error, :timeout} when remaining > 1 ->
+        Process.sleep(@retry_sleep_ms)
+        do_acquire(server, root, count, remaining - 1, total)
+
+      {:error, :timeout} ->
+        log_degraded(server, root, total)
+        :degraded
+
+      {:error, :noproc} ->
+        :degraded
     end
   end
 
   defp call_acquire(server, root, count, timeout) do
-    watchdog = start_watchdog(server, root, self())
+    req_id = make_ref()
 
     try do
-      GenServer.call(server, {:acquire, root, count}, timeout)
+      GenServer.call(server, {:acquire, root, count, req_id}, timeout)
     catch
       :exit, {:timeout, _} ->
         # The request may have been granted in the race window; cancel drops
         # it from the queue or releases it so the lock is never left orphaned.
-        GenServer.cast(server, {:cancel, root, self()})
+        GenServer.cast(server, {:cancel, root, self(), req_id})
         {:error, :timeout}
-    after
-      Process.exit(watchdog, :kill)
+
+      :exit, {:noproc, _} ->
+        {:error, :noproc}
     end
+  end
+
+  defp log_degraded(server, root, attempts) do
+    :telemetry.execute(
+      [:brood, :worktree_lock, :degraded],
+      %{held_ms: held_ms(server, root, 0), attempts: attempts},
+      %{root: root, waiter: inspect(self())}
+    )
+
+    Logger.warning(
+      "worktree lock for #{inspect(root)} timed out after #{attempts} attempts; " <>
+        "#{inspect(self())} is degrading open (running unlocked). #{describe_holder(server, root)}"
+    )
   end
 
   defp start_watchdog(server, root, waiter) do
     delay = watchdog_ms()
 
     spawn(fn ->
-      Process.sleep(delay)
+      ref = Process.monitor(waiter)
 
-      # The warning names one incident; the telemetry event makes contention
-      # countable, with how long the current holder has already had the lock.
-      :telemetry.execute(
-        [:brood, :worktree_lock, :contended],
-        %{held_ms: held_ms(server, root, delay)},
-        %{root: root, waiter: inspect(waiter)}
-      )
+      receive do
+        {:DOWN, ^ref, :process, ^waiter, _reason} ->
+          :ok
+      after
+        delay ->
+          # The warning names one incident; the telemetry event makes contention
+          # countable, with how long the current holder has already had the lock.
+          :telemetry.execute(
+            [:brood, :worktree_lock, :contended],
+            %{held_ms: held_ms(server, root, delay)},
+            %{root: root, waiter: inspect(waiter)}
+          )
 
-      Logger.warning(
-        "worktree lock for #{inspect(root)} still held after #{delay}ms; " <>
-          "#{inspect(waiter)} is waiting. #{describe_holder(server, root)}"
-      )
+          Logger.warning(
+            "worktree lock for #{inspect(root)} still held after #{delay}ms; " <>
+              "#{inspect(waiter)} is waiting. #{describe_holder(server, root)}"
+          )
+      end
     end)
   end
 
@@ -240,13 +288,17 @@ defmodule Brood.Server.WorktreeLock do
 
   @impl true
   def handle_call({:acquire, root}, from, state) do
-    handle_call({:acquire, root, 1}, from, state)
+    handle_call({:acquire, root, 1, nil}, from, state)
   end
 
-  def handle_call({:acquire, root, count}, {pid, _tag} = from, state) do
+  def handle_call({:acquire, root, count}, from, state) do
+    handle_call({:acquire, root, count, nil}, from, state)
+  end
+
+  def handle_call({:acquire, root, count, req_id}, {pid, _tag} = from, state) do
     case state.locks[root] do
       nil ->
-        {:reply, :ok, grant(state, root, pid, :queue.new(), count)}
+        {:reply, :ok, grant(state, root, pid, :queue.new(), count, req_id)}
 
       %{holder: ^pid} = lock ->
         # Reentrant for the same process so a nested eval path cannot deadlock.
@@ -254,7 +306,7 @@ defmodule Brood.Server.WorktreeLock do
 
       lock ->
         {:noreply,
-         put_lock(state, root, %{lock | queue: :queue.in({from, pid, count}, lock.queue)})}
+         put_lock(state, root, %{lock | queue: :queue.in({from, pid, count, req_id}, lock.queue)})}
     end
   end
 
@@ -302,18 +354,11 @@ defmodule Brood.Server.WorktreeLock do
   # lock outright if it was granted in the race window. Without this the lock
   # would be handed to a process that has already moved on and never releases.
   def handle_cast({:cancel, root, pid}, state) do
-    case state.locks[root] do
-      %{holder: ^pid} = lock ->
-        Process.demonitor(lock.monitor, [:flush])
-        {:noreply, pass_on(state, root)}
+    cancel_waiter(state, root, pid, :any)
+  end
 
-      %{queue: queue} = lock ->
-        filtered = :queue.filter(fn {_from, waiter, _count} -> waiter != pid end, queue)
-        {:noreply, put_lock(state, root, %{lock | queue: filtered})}
-
-      nil ->
-        {:noreply, state}
-    end
+  def handle_cast({:cancel, root, pid, req_id}, state) do
+    cancel_waiter(state, root, pid, req_id)
   end
 
   @impl true
@@ -330,13 +375,36 @@ defmodule Brood.Server.WorktreeLock do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp grant(state, root, pid, queue, count) do
+  defp cancel_waiter(state, root, pid, req_id) do
+    case state.locks[root] do
+      %{holder: ^pid} = lock when req_id == :any or lock.req_id == req_id ->
+        Process.demonitor(lock.monitor, [:flush])
+        {:noreply, pass_on(state, root)}
+
+      %{queue: queue} = lock ->
+        filtered =
+          :queue.filter(
+            fn {_from, waiter, _count, entry_req_id} ->
+              waiter != pid or (req_id != :any and entry_req_id != req_id)
+            end,
+            queue
+          )
+
+        {:noreply, put_lock(state, root, %{lock | queue: filtered})}
+
+      nil ->
+        {:noreply, state}
+    end
+  end
+
+  defp grant(state, root, pid, queue, count, req_id) do
     monitor = Process.monitor(pid)
 
     put_lock(state, root, %{
       holder: pid,
       monitor: monitor,
       count: count,
+      req_id: req_id,
       queue: queue,
       since: System.monotonic_time(:millisecond)
     })
@@ -361,8 +429,8 @@ defmodule Brood.Server.WorktreeLock do
     lock = state.locks[root]
 
     case :queue.out(lock.queue) do
-      {{:value, {from, pid, count}}, rest} ->
-        state = grant(state, root, pid, rest, count)
+      {{:value, {from, pid, count, req_id}}, rest} ->
+        state = grant(state, root, pid, rest, count, req_id)
         GenServer.reply(from, :ok)
         state
 

@@ -2,6 +2,8 @@ defmodule Brood.Server.MeshDiscoveryTest do
   # Not async: drives the injected tailnet probe and mesh identity, both global.
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias Brood.MeshTestPeer
   alias Brood.Server.Mesh
   alias Brood.Server.Mesh.{Discovery, Roster}
@@ -400,6 +402,202 @@ defmodule Brood.Server.MeshDiscoveryTest do
              end,
              40_000
            )
+  end
+
+  describe "reconnect backoff and log suppression" do
+    test "exponentially backs off past 2^5, caps at max_backoff_ms, suppresses per-tick disconnect logs, and resets on reconnect" do
+      # Bind a real TCP socket that accepts and immediately closes connections so we
+      # can record the exact monotonic timestamps of every real Mesh.Peer dial attempt.
+      {:ok, listen_sock} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+      {:ok, port} = :inet.port(listen_sock)
+      parent = self()
+
+      acceptor =
+        spawn_link(fn ->
+          accept_and_reject(listen_sock, parent)
+        end)
+
+      on_exit(fn ->
+        if Process.alive?(acceptor), do: Process.exit(acceptor, :kill)
+        :gen_tcp.close(listen_sock)
+      end)
+
+      url = "ws://127.0.0.1:#{port}/mesh"
+
+      # With initial=5ms and max=320ms:
+      # attempt 0: 5..10ms, 1: 10..15ms, 2: 20..25ms, 3: 40..45ms,
+      # 4: 80..85ms, 5: 160..165ms, 6: 320..325ms (exceeds 2^5=32x initial!), 7: 320..325ms.
+      {peer, outage_log} =
+        capture_log([level: :debug], fn ->
+          {:ok, peer} =
+            Mesh.Peer.start_link(
+              url: url,
+              token: @token,
+              source: "tailscale",
+              node: "unreachable-phone",
+              initial_backoff_ms: 5,
+              max_backoff_ms: 320
+            )
+
+          send(parent, {:peer_pid, peer})
+
+          # Collect 9 real dial timestamps (attempts 0..8 -> 8 backoff intervals).
+          timestamps =
+            for _ <- 1..9 do
+              assert_receive {:dial_attempt, ts}, 3_000
+              ts
+            end
+
+          send(parent, {:timestamps, timestamps})
+        end)
+        |> then(fn log ->
+          assert_receive {:peer_pid, peer}, 1_000
+          {peer, log}
+        end)
+
+      on_exit(fn ->
+        Process.unlink(peer)
+        if Process.alive?(peer), do: Process.exit(peer, :kill)
+      end)
+
+      assert_receive {:timestamps, timestamps}, 1_000
+
+      intervals =
+        timestamps
+        |> Enum.chunk_every(2, 1, :discard)
+        |> Enum.map(fn [a, b] -> b - a end)
+
+      # Early retries stay fast, later retries ramp well beyond 2^5 * initial (160ms),
+      # and plateau near max_backoff_ms (320ms) instead of capping at 160ms.
+      assert Enum.at(intervals, 0) < 100
+      assert Enum.at(intervals, 5) >= 140
+      assert Enum.at(intervals, 6) >= 280
+      assert Enum.at(intervals, 7) >= 280
+
+      # Only the initial disconnect and one max-backoff suppression notice are logged,
+      # NOT one log line per failed reconnect attempt.
+      disconnect_lines =
+        outage_log
+        |> String.split("\n")
+        |> Enum.filter(&String.contains?(&1, "#{url} disconnected, reconnecting in"))
+
+      suppressed_lines =
+        outage_log
+        |> String.split("\n")
+        |> Enum.filter(&String.contains?(&1, "#{url} still unreachable after"))
+
+      assert length(disconnect_lines) == 1
+      assert length(suppressed_lines) == 1
+
+      # Now replace the rejecting socket with a real Mesh listener on the same port:
+      # the peer must reconnect, log recovery cleanly, and reset backoff/suppression.
+      Process.unlink(acceptor)
+      Process.exit(acceptor, :kill)
+      :ok = :gen_tcp.close(listen_sock)
+
+      reconnect_log =
+        capture_log([level: :debug], fn ->
+          start_supervised!(
+            {Mesh.Supervisor,
+             config: %{
+               token: @token,
+               node_name: "node-alpha",
+               port: port,
+               listen_ip: "127.0.0.1",
+               peers: [],
+               discover_tailscale: false
+             },
+             discovery_interval: 0}
+          )
+
+          assert eventually(fn ->
+                   if Enum.any?(Roster.links(), &(&1.pid == peer and &1.connected)),
+                     do: {:ok, :reconnected}
+                 end)
+        end)
+
+      assert reconnect_log =~ "#{url} reconnected after"
+
+      # A subsequent disconnect after recovery logs once again (suppression state reset).
+      second_disconnect_log =
+        capture_log([level: :debug], fn ->
+          :ok = Supervisor.terminate_child(Mesh.Supervisor, :brood_mesh_listener)
+
+          assert eventually(fn ->
+                   case Enum.find(Roster.links(), &(&1.pid == peer)) do
+                     %{connected: false} -> {:ok, :disconnected}
+                     _ -> nil
+                   end
+                 end)
+        end)
+
+      assert second_disconnect_log =~ "#{url} disconnected, reconnecting in"
+    end
+
+    test "discovery preserves backed-off peer processes across ticks and manual refreshes" do
+      listen_port = free_port!()
+      dead_port = free_port!()
+      url = "ws://127.0.0.1:#{dead_port}/mesh"
+
+      tailnet_with_peers(%{
+        "phone" => %{
+          "DNSName" => "phone.ts.net.",
+          "Online" => true,
+          "TailscaleIPs" => ["127.0.0.2"]
+        }
+      })
+
+      start_supervised!(
+        {Mesh.Supervisor,
+         config: %{
+           token: @token,
+           node_name: "node-alpha",
+           port: listen_port,
+           listen_ip: "127.0.0.1",
+           peers: [url],
+           discover_tailscale: true
+         },
+         discovery_interval: 40}
+      )
+
+      initial_peers =
+        eventually(fn ->
+          links = Enum.filter(Roster.links(), &(&1.direction == :outbound))
+
+          if length(links) == 2 do
+            {:ok, Map.new(links, &{&1.address, &1.pid})}
+          end
+        end)
+
+      # Let several discovery ticks fire and also invoke manual refreshes:
+      # neither may tear down and respawn the backed-off Peer processes.
+      Process.sleep(220)
+      assert {:ok, _} = Discovery.refresh()
+      assert {:ok, _} = Discovery.refresh()
+      Process.sleep(100)
+
+      after_peers =
+        Roster.links()
+        |> Enum.filter(&(&1.direction == :outbound))
+        |> Map.new(&{&1.address, &1.pid})
+
+      assert after_peers == initial_peers
+      assert Enum.all?(Map.values(after_peers), &Process.alive?/1)
+    end
+  end
+
+  defp accept_and_reject(listen_sock, parent) do
+    case :gen_tcp.accept(listen_sock) do
+      {:ok, sock} ->
+        send(parent, {:dial_attempt, System.monotonic_time(:millisecond)})
+        :gen_tcp.close(sock)
+        accept_and_reject(listen_sock, parent)
+
+      {:error, :closed} ->
+        :ok
+    end
   end
 
   defp connected_outbound,

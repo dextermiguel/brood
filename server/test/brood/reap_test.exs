@@ -75,6 +75,35 @@ defmodule Brood.Server.ReapTest do
     assert is_pid(Process.whereis(AgentReaper))
   end
 
+  test "agent reaper survives a timed-out sweep and runs the next sweep" do
+    parent = self()
+    counter = :counters.new(1, [])
+
+    {:ok, pid} =
+      AgentReaper.start_link(
+        name: nil,
+        initial_delay: 10,
+        interval: 20,
+        sweep_fn: fn ->
+          attempt = :counters.get(counter, 1) + 1
+          :counters.put(counter, 1, attempt)
+          send(parent, {:sweep_attempt, attempt})
+
+          if attempt == 1 do
+            exit({:timeout, {GenServer, :call, [Agents, :reap_idle, 5000]}})
+          end
+
+          {:ok, []}
+        end
+      )
+
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    assert_receive {:sweep_attempt, 1}, 1_000
+    assert_receive {:sweep_attempt, 2}, 1_000
+    assert Process.alive?(pid)
+  end
+
   @tag :tmp_dir
   test "reap snapshots do not block capacity", %{tmp_dir: tmp} do
     System.put_env("BROOD_STATE_DIR", tmp)
