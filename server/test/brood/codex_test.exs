@@ -188,11 +188,12 @@ defmodule Brood.Server.CodexTest do
     assert "agents.enabled=false" in cfgs
     assert "features.shell_tool=false" in cfgs
     assert "features.unified_exec=false" in cfgs
-    assert "features.code_mode_host=false" in cfgs
+    refute "features.code_mode_host=false" in cfgs
     assert "features.skip_host_skill_discovery=true" in cfgs
     assert "features.omit_skill_descriptions=true" in cfgs
     assert ~s(mcp_servers.brood.command="/fake/brood") in cfgs
     assert "mcp_servers.brood.enabled=true" in cfgs
+    assert ~s(mcp_servers.brood.tools.elixir_repl.approval_mode="approve") in cfgs
     assert Enum.any?(cfgs, &String.starts_with?(&1, "mcp_servers.brood.args=[\"__mcp_stdio\","))
     assert Enum.any?(cfgs, &(&1 =~ ~s(matcher=".*")))
   end
@@ -230,7 +231,10 @@ defmodule Brood.Server.CodexTest do
     refute "-C" in inv.args
     refute "--color" in inv.args
     assert Enum.take(inv.args, -2) == ["01999999-aaaa-7bbb-8ccc-111111111111", "-"]
-    assert ~s(sandbox_mode="read-only") in config_values(inv.args)
+    cfgs = config_values(inv.args)
+    assert ~s(sandbox_mode="read-only") in cfgs
+    refute "features.code_mode_host=false" in cfgs
+    assert ~s(mcp_servers.brood.tools.elixir_repl.approval_mode="approve") in cfgs
   end
 
   test "mismatched model or provider does not resume and starts a fresh exec turn" do
@@ -292,6 +296,7 @@ defmodule Brood.Server.CodexTest do
     refute "resume" in inv.args
 
     cfgs = config_values(inv.args)
+    assert "features.code_mode_host=false" in cfgs
     refute Enum.any?(cfgs, &String.starts_with?(&1, "mcp_servers.brood."))
     assert Enum.any?(cfgs, &(&1 =~ ~s(matcher=".*")))
   end

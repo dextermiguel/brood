@@ -615,7 +615,6 @@ defmodule Brood.Server.Codex do
       "features.computer_use=false",
       "features.image_generation=false",
       "features.multi_agent=false",
-      "features.code_mode_host=false",
       "features.skip_host_skill_discovery=true",
       "features.omit_skill_descriptions=true",
       "hooks.PreToolUse=[{matcher=#{toml_string(matcher)},hooks=[{type=\"command\",command=#{toml_string(hook)}}]}]"
@@ -623,7 +622,7 @@ defmodule Brood.Server.Codex do
 
     mcp =
       if tools_disabled? do
-        []
+        ["features.code_mode_host=false"]
       else
         mcp_args = [
           "__mcp_stdio",
@@ -633,10 +632,17 @@ defmodule Brood.Server.Codex do
           agent_id
         ]
 
+        # Codex CLI models with `tool_mode: "code_mode_only"` route all tool
+        # discovery and MCP calls through `code_mode_host`, so it must stay
+        # enabled on tool-enabled turns while `deny-builtin.sh` blocks built-ins.
+        # Pre-approving `brood.elixir_repl` prevents `approval_policy="never"`
+        # from rejecting Brood's own MCP bridge; Brood's permission gate still
+        # governs every eval inside ReplBridge.
         [
           "mcp_servers.brood.command=#{toml_string(brood)}",
           "mcp_servers.brood.args=#{toml_string_array(mcp_args)}",
-          "mcp_servers.brood.enabled=true"
+          "mcp_servers.brood.enabled=true",
+          "mcp_servers.brood.tools.elixir_repl.approval_mode=\"approve\""
         ]
       end
 
