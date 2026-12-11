@@ -2030,8 +2030,14 @@ defmodule Brood.Server.Conversation do
       cursor: length(replayable(messages))
     }
 
-    case Map.get(response_session, :version) do
-      version when is_integer(version) -> Map.put(base, :version, version)
+    base =
+      case Map.get(response_session, :version) do
+        version when is_integer(version) -> Map.put(base, :version, version)
+        _ -> base
+      end
+
+    case Map.get(response_session, :cwd) do
+      cwd when is_binary(cwd) and cwd != "" -> Map.put(base, :cwd, cwd)
       _ -> base
     end
   end

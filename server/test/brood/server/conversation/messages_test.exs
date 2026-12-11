@@ -105,7 +105,9 @@ defmodule Brood.Server.Conversation.MessagesTest do
         provider: "codex",
         model: "gpt-5.6-sol",
         session_id: "thread-123",
-        cursor: 1
+        cursor: 1,
+        version: Brood.Server.Codex.session_version(),
+        cwd: Brood.Server.Codex.sandbox_dir()
       },
       metadata: %{},
       messages: msgs
@@ -113,5 +115,17 @@ defmodule Brood.Server.Conversation.MessagesTest do
 
     assert Messages.compatible_provider_session?(codex_good)
     assert length(Messages.provider_input(codex_good)) == 1
+
+    codex_legacy =
+      update_in(codex_good, [:provider_session], &Map.delete(&1, :version))
+
+    refute Messages.compatible_provider_session?(codex_legacy)
+    assert length(Messages.provider_input(codex_legacy)) == 2
+
+    codex_relocated =
+      put_in(codex_good, [:provider_session, :cwd], "/different/state/codex-sandbox")
+
+    refute Messages.compatible_provider_session?(codex_relocated)
+    assert length(Messages.provider_input(codex_relocated)) == 2
   end
 end

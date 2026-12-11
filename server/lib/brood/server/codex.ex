@@ -29,6 +29,25 @@ defmodule Brood.Server.Codex do
   @reap_grace_ms 2_000
   @discovered_models_key {__MODULE__, :discovered_models}
   @effort_ladder ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+  # Bump whenever Codex session persistence invariants change so legacy threads
+  # (e.g. v1 sessions created with an ephemeral deleted `-C` cwd) are not resumed
+  # and instead recover cleanly via canonical transcript replay.
+  @session_version 2
+
+  @doc "Current persisted Codex CLI session schema version."
+  def session_version, do: @session_version
+
+  @doc "Persistent empty sandbox directory used as Codex CLI's `-C` / `cwd` across resumed turns."
+  def sandbox_dir, do: Path.join(Paths.state_dir(), "codex-sandbox")
+
+  @doc "Returns true when a persisted Codex session matches the current schema version and sandbox directory."
+  def session_compatible?(session, expected_cwd \\ sandbox_dir())
+
+  def session_compatible?(%{version: @session_version, cwd: cwd}, expected_cwd)
+      when is_binary(cwd) and cwd != "" and is_binary(expected_cwd),
+      do: cwd == expected_cwd
+
+  def session_compatible?(_session, _expected_cwd), do: false
 
   @models [
     %{
@@ -369,7 +388,13 @@ defmodule Brood.Server.Codex do
 
           provider_session =
             if not ephemeral? and is_binary(result.session_id) and result.session_id != "" do
-              %{provider: "codex", model: resolved_model, session_id: result.session_id}
+              %{
+                provider: "codex",
+                model: resolved_model,
+                session_id: result.session_id,
+                version: @session_version,
+                cwd: result.cwd
+              }
             else
               nil
             end
@@ -501,10 +526,12 @@ defmodule Brood.Server.Codex do
     ephemeral? = tools_disabled? or Keyword.get(opts, :ephemeral, false) == true
     model = Keyword.get(opts, :model, @default_model)
 
+    cwd = ensure_sandbox_dir!(opts)
+
     resume_id =
       if ephemeral?,
         do: nil,
-        else: resume_session_id(Keyword.get(opts, :provider_session), model)
+        else: resume_session_id(Keyword.get(opts, :provider_session), model, cwd)
 
     instructions = Keyword.get_lazy(opts, :instructions, fn -> Prompt.compose(opts) end)
 
@@ -524,15 +551,16 @@ defmodule Brood.Server.Codex do
     effort = resolve_effort(model, Keyword.get(opts, :effort, "medium"))
 
     config_args =
-      build_config_args(prompt, hook, effort, tools_disabled?, brood, bridge, agent_id)
+      build_config_args(prompt, hook, effort, tools_disabled?, brood, bridge, agent_id, cwd)
 
     ephemeral_args = if ephemeral?, do: ["--ephemeral"], else: []
 
     args =
       case resume_id do
         session_id when is_binary(session_id) ->
-          # `codex exec resume` does not accept `-C` or `--color`; cwd is set
-          # via `cd: root` on Port.open and sandbox via `-c sandbox_mode="read-only"`.
+          # `codex exec resume` does not accept `-C` or `--color`; Codex restores
+          # the thread's original `cwd` when spawning MCP servers and hooks, so
+          # `cwd` must be the persistent `sandbox_dir` (never the ephemeral `root`).
           [
             "exec",
             "resume",
@@ -561,7 +589,7 @@ defmodule Brood.Server.Codex do
             model,
             "--dangerously-bypass-hook-trust",
             "-C",
-            root
+            cwd
           ] ++
             ephemeral_args ++
             image_args ++
@@ -572,7 +600,7 @@ defmodule Brood.Server.Codex do
     %{
       command: codex,
       args: args,
-      cwd: root,
+      cwd: cwd,
       stdin: task,
       stderr: stderr,
       prompt: prompt,
@@ -583,7 +611,14 @@ defmodule Brood.Server.Codex do
     }
   end
 
-  defp build_config_args(prompt, hook, effort, tools_disabled?, brood, bridge, agent_id) do
+  defp ensure_sandbox_dir!(opts) do
+    dir = Keyword.get_lazy(opts, :sandbox_dir, &sandbox_dir/0)
+    File.mkdir_p!(dir)
+    File.chmod!(dir, 0o700)
+    dir
+  end
+
+  defp build_config_args(prompt, hook, effort, tools_disabled?, brood, bridge, agent_id, cwd) do
     # Match every tool via ".*" and enforce a strict allowlist inside
     # `deny-builtin.sh` (only `mcp__brood__*` is allowed on normal turns;
     # nothing is allowed when `tools: []`), blocking all built-in and
@@ -641,6 +676,7 @@ defmodule Brood.Server.Codex do
         [
           "mcp_servers.brood.command=#{toml_string(brood)}",
           "mcp_servers.brood.args=#{toml_string_array(mcp_args)}",
+          "mcp_servers.brood.cwd=#{toml_string(cwd)}",
           "mcp_servers.brood.enabled=true",
           "mcp_servers.brood.tools.elixir_repl.approval_mode=\"approve\""
         ]
@@ -703,11 +739,16 @@ defmodule Brood.Server.Codex do
     end
   end
 
-  defp resume_session_id(%{provider: "codex", model: model, session_id: session_id}, model)
-       when is_binary(session_id) and session_id != "",
-       do: session_id
+  defp resume_session_id(
+         %{provider: "codex", model: model, session_id: session_id} = session,
+         model,
+         expected_cwd
+       )
+       when is_binary(session_id) and session_id != "" do
+    if session_compatible?(session, expected_cwd), do: session_id, else: nil
+  end
 
-  defp resume_session_id(_, _model), do: nil
+  defp resume_session_id(_, _model, _expected_cwd), do: nil
 
   defp materialize_images(messages, root) do
     messages
@@ -860,6 +901,7 @@ defmodule Brood.Server.Codex do
       t_first: nil,
       text: nil,
       model: Keyword.get(opts, :model, @default_model),
+      cwd: invocation.cwd,
       resume_id: invocation.resume_id,
       session_id: invocation.resume_id,
       stale_session_error: nil,
@@ -909,6 +951,7 @@ defmodule Brood.Server.Codex do
       t_first: nil,
       text: nil,
       model: @default_model,
+      cwd: nil,
       resume_id: nil,
       session_id: nil,
       stale_session_error: nil,

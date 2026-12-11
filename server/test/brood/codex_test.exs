@@ -137,7 +137,9 @@ defmodule Brood.Server.CodexTest do
     assert response.provider_session == %{
              provider: "codex",
              model: "gpt-5.6-sol",
-             session_id: "thread-001"
+             session_id: "thread-001",
+             version: Codex.session_version(),
+             cwd: Codex.sandbox_dir()
            }
 
     assert deltas == ["hello from codex"]
@@ -191,7 +193,11 @@ defmodule Brood.Server.CodexTest do
     refute "features.code_mode_host=false" in cfgs
     assert "features.skip_host_skill_discovery=true" in cfgs
     assert "features.omit_skill_descriptions=true" in cfgs
+    assert inv.cwd == Codex.sandbox_dir()
+    assert File.dir?(inv.cwd)
+    refute File.exists?(inv.prompt)
     assert ~s(mcp_servers.brood.command="/fake/brood") in cfgs
+    assert ~s(mcp_servers.brood.cwd="#{inv.cwd}") in cfgs
     assert "mcp_servers.brood.enabled=true" in cfgs
     assert ~s(mcp_servers.brood.tools.elixir_repl.approval_mode="approve") in cfgs
     assert Enum.any?(cfgs, &String.starts_with?(&1, "mcp_servers.brood.args=[\"__mcp_stdio\","))
@@ -218,23 +224,139 @@ defmodule Brood.Server.CodexTest do
         provider_session: %{
           provider: "codex",
           model: "gpt-5.6-sol",
-          session_id: "01999999-aaaa-7bbb-8ccc-111111111111"
+          session_id: "01999999-aaaa-7bbb-8ccc-111111111111",
+          version: Codex.session_version(),
+          cwd: Codex.sandbox_dir()
         }
       )
 
     assert {:ok, response} = result
     assert response.text == "resumed ok"
     assert response.provider_session.session_id == "01999999-aaaa-7bbb-8ccc-111111111111"
+    assert response.provider_session.version == Codex.session_version()
+    assert response.provider_session.cwd == Codex.sandbox_dir()
 
     assert_receive {:invocation, inv}
     assert Enum.take(inv.args, 2) == ["exec", "resume"]
     refute "-C" in inv.args
     refute "--color" in inv.args
+    assert inv.cwd == Codex.sandbox_dir()
+    assert File.dir?(inv.cwd)
     assert Enum.take(inv.args, -2) == ["01999999-aaaa-7bbb-8ccc-111111111111", "-"]
     cfgs = config_values(inv.args)
     assert ~s(sandbox_mode="read-only") in cfgs
     refute "features.code_mode_host=false" in cfgs
+    assert ~s(mcp_servers.brood.cwd="#{inv.cwd}") in cfgs
     assert ~s(mcp_servers.brood.tools.elixir_repl.approval_mode="approve") in cfgs
+  end
+
+  test "legacy codex provider_session without current version starts a fresh exec turn instead of resuming" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-legacy-version")
+
+    events = [
+      %{"type" => "thread.started", "thread_id" => "thread-v2"},
+      %{
+        "type" => "item.completed",
+        "item" => %{"id" => "item_0", "type" => "agent_message", "text" => "replayed fresh"}
+      },
+      %{"type" => "turn.completed", "usage" => %{"input_tokens" => 120, "output_tokens" => 8}}
+    ]
+
+    {result, _deltas, _tools} =
+      complete_with_events(
+        [%{role: "user", text: "follow up"}],
+        repl,
+        events,
+        model: "gpt-5.6-sol",
+        provider_session: %{
+          provider: "codex",
+          model: "gpt-5.6-sol",
+          session_id: "thread-legacy-deleted-cwd"
+        }
+      )
+
+    assert {:ok,
+            %{
+              text: "replayed fresh",
+              provider_session: %{session_id: "thread-v2", version: v, cwd: cwd}
+            }} = result
+
+    assert v == Codex.session_version()
+    assert cwd == Codex.sandbox_dir()
+    assert_receive {:invocation, inv}
+    assert Enum.take(inv.args, 2) == ["exec", "--json"]
+    refute "resume" in inv.args
+  end
+
+  test "codex provider_session with relocated sandbox cwd starts fresh, and deleted current sandbox is recreated before resume" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-cwd-guard")
+
+    fresh_events = [
+      %{"type" => "thread.started", "thread_id" => "thread-relocated-fresh"},
+      %{
+        "type" => "item.completed",
+        "item" => %{"id" => "item_0", "type" => "agent_message", "text" => "fresh cwd"}
+      },
+      %{"type" => "turn.completed", "usage" => %{"input_tokens" => 90, "output_tokens" => 6}}
+    ]
+
+    # Relocated state_dir (matching version, different cwd) must NOT resume.
+    {relocated_res, _d, _t} =
+      complete_with_events(
+        [%{role: "user", text: "after move"}],
+        repl,
+        fresh_events,
+        model: "gpt-5.6-sol",
+        provider_session: %{
+          provider: "codex",
+          model: "gpt-5.6-sol",
+          session_id: "thread-old-state-dir",
+          version: Codex.session_version(),
+          cwd: "/some/other/state_dir/codex-sandbox"
+        }
+      )
+
+    assert {:ok, %{provider_session: %{session_id: "thread-relocated-fresh", cwd: current_cwd}}} =
+             relocated_res
+
+    assert current_cwd == Codex.sandbox_dir()
+    assert_receive {:invocation, fresh_inv}
+    assert Enum.take(fresh_inv.args, 2) == ["exec", "--json"]
+    refute "resume" in fresh_inv.args
+
+    # Deleting the current sandbox_dir externally between turns must recreate it
+    # before spawning `codex exec resume` so hooks and MCP still have a valid cwd.
+    File.rm_rf!(current_cwd)
+    refute File.dir?(current_cwd)
+
+    resume_events = [
+      %{
+        "type" => "item.completed",
+        "item" => %{"id" => "item_1", "type" => "agent_message", "text" => "recreated ok"}
+      },
+      %{"type" => "turn.completed", "usage" => %{"input_tokens" => 80, "output_tokens" => 5}}
+    ]
+
+    {resumed_res, _d, _t} =
+      complete_with_events(
+        [%{role: "user", text: "after sandbox rm"}],
+        repl,
+        resume_events,
+        model: "gpt-5.6-sol",
+        provider_session: %{
+          provider: "codex",
+          model: "gpt-5.6-sol",
+          session_id: "thread-relocated-fresh",
+          version: Codex.session_version(),
+          cwd: current_cwd
+        }
+      )
+
+    assert {:ok, %{text: "recreated ok"}} = resumed_res
+    assert_receive {:invocation, resume_inv}
+    assert Enum.take(resume_inv.args, 2) == ["exec", "resume"]
+    assert resume_inv.cwd == current_cwd
+    assert File.dir?(resume_inv.cwd)
   end
 
   test "mismatched model or provider does not resume and starts a fresh exec turn" do
@@ -258,7 +380,9 @@ defmodule Brood.Server.CodexTest do
         provider_session: %{
           provider: "codex",
           model: "gpt-5.6-sol",
-          session_id: "thread-old"
+          session_id: "thread-old",
+          version: Codex.session_version(),
+          cwd: Codex.sandbox_dir()
         }
       )
 
@@ -840,7 +964,9 @@ defmodule Brood.Server.CodexTest do
         provider_session: %{
           provider: "codex",
           model: "gpt-5.6-sol",
-          session_id: "thread-expected-old"
+          session_id: "thread-expected-old",
+          version: Codex.session_version(),
+          cwd: Codex.sandbox_dir()
         }
       )
 
@@ -1001,7 +1127,9 @@ defmodule Brood.Server.CodexTest do
                provider_session: %{
                  provider: "codex",
                  model: "gpt-5.6-luna",
-                 session_id: "missing-thread-123"
+                 session_id: "missing-thread-123",
+                 version: Codex.session_version(),
+                 cwd: Codex.sandbox_dir()
                }
              )
 

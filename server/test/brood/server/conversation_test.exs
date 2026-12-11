@@ -875,7 +875,9 @@ defmodule Brood.Server.ConversationTest do
          provider_session: %{
            provider: "codex",
            model: "gpt-5.6-sol",
-           session_id: "thread-xyz"
+           session_id: "thread-xyz",
+           version: Brood.Server.Codex.session_version(),
+           cwd: Brood.Server.Codex.sandbox_dir()
          }
        }}
     end
@@ -918,6 +920,23 @@ defmodule Brood.Server.ConversationTest do
     assert [%{role: "user", content: [%{text: "second message"}]}] =
              Brood.Server.Conversation.Messages.provider_input(next_state)
 
+    # A legacy v1 codex provider_session (missing version) must NOT slice so the
+    # next turn replays full canonical history into a fresh persistent-cwd thread.
+    legacy_state = %{
+      next_state
+      | provider_session: Map.delete(next_state.provider_session, :version)
+    }
+
+    refute Brood.Server.Conversation.Messages.compatible_provider_session?(legacy_state)
+    assert length(Brood.Server.Conversation.Messages.provider_input(legacy_state)) == 3
+
+    # A codex session from a relocated state_dir (mismatched cwd) must also replay full history.
+    relocated_state =
+      put_in(next_state, [:provider_session, :cwd], "/relocated/state_dir/codex-sandbox")
+
+    refute Brood.Server.Conversation.Messages.compatible_provider_session?(relocated_state)
+    assert length(Brood.Server.Conversation.Messages.provider_input(relocated_state)) == 3
+
     assert {:ok, _} = Conversation.submit("second message", conversation)
     assert_receive {:turn_input, _turn2_messages}, 1_000
     assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
@@ -947,7 +966,9 @@ defmodule Brood.Server.ConversationTest do
              provider_session: %{
                provider: "codex",
                model: "gpt-5.6-sol",
-               session_id: "thr-1"
+               session_id: "thr-1",
+               version: Brood.Server.Codex.session_version(),
+               cwd: Brood.Server.Codex.sandbox_dir()
              }
            }}
 
@@ -968,7 +989,9 @@ defmodule Brood.Server.ConversationTest do
              provider_session: %{
                provider: "codex",
                model: "gpt-5.6-sol",
-               session_id: "thr-fresh"
+               session_id: "thr-fresh",
+               version: Brood.Server.Codex.session_version(),
+               cwd: Brood.Server.Codex.sandbox_dir()
              }
            }}
       end

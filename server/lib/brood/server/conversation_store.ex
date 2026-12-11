@@ -517,7 +517,8 @@ defmodule Brood.Server.ConversationStore do
     "model" => :model,
     "session_id" => :session_id,
     "cursor" => :cursor,
-    "version" => :version
+    "version" => :version,
+    "cwd" => :cwd
   }
 
   defp provider_session_from_event(session) do

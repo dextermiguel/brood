@@ -54,6 +54,9 @@ defmodule Brood.Server.Conversation.Messages do
   defp session_version_compatible?("antigravity", session),
     do: Map.get(session, :version) == Brood.Server.Antigravity.session_version()
 
+  defp session_version_compatible?("codex", session),
+    do: Brood.Server.Codex.session_compatible?(session)
+
   defp session_version_compatible?(_provider, _session), do: true
 
   # Muse exec starts fresh each turn and returns no native continuation. Never
