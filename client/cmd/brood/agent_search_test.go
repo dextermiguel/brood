@@ -76,6 +76,37 @@ func TestAgentSearchViewUsesSharedPinnedChromeAndTextbox(t *testing.T) {
 	}
 }
 
+func TestAgentSearchViewShowsTemplateModelAndSkipsTemplateBoilerplate(t *testing.T) {
+	m := testModel()
+	m.width, m.height = 140, 24
+	m.resize()
+	m.agents = []agentSummary{
+		{
+			ID:                      "w-1",
+			Name:                    "cdr-implementer",
+			Template:                "implementer",
+			Description:             "Implements a scoped change and verifies it with tests.",
+			DescriptionFromTemplate: true,
+			Preview:                 "Tuning sorcerer cooldowns",
+			Model:                   "claude-opus-5-5",
+			Effort:                  "high",
+			Status:                  "idle",
+		},
+	}
+	m.showAgentSearch = true
+	m.agentSearch.Focus()
+
+	view := xansi.Strip(m.agentSearchView())
+	for _, want := range []string{"[implementer]", "claude-opus-5-5 · high", "Tuning sorcerer cooldowns"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in search view:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "Implements a scoped change and verifies it with tests.") {
+		t.Fatalf("search view repeated template boilerplate:\n%s", view)
+	}
+}
+
 func TestAgentSearchNavigationOpensFilteredSelection(t *testing.T) {
 	m := testModel()
 	m.agents = []agentSummary{

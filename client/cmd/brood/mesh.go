@@ -392,5 +392,9 @@ func (m *model) applyMeshStatus(raw json.RawMessage) {
 		m.status = err.Error()
 		return
 	}
+	changed := meshRemoteNamesChanged(m.mesh, status)
 	m.mesh = status
+	if changed {
+		m.invalidateTranscriptNames()
+	}
 }

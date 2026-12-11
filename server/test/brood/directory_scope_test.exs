@@ -212,6 +212,77 @@ defmodule Brood.Server.DirectoryScopeTest do
     assert WorktreeStats.capture().root == Paths.project_root()
   end
 
+  test "scoped agents.list still returns daemon-wide agent_names for cross-project peer labels" do
+    root_a = tmp_root("names-a")
+    root_b = tmp_root("names-b")
+
+    {:ok, a} = Agents.create(project_root: root_a)
+    {:ok, b} = Agents.create(project_root: root_b)
+
+    on_exit(fn ->
+      Agents.delete(a.id)
+      Agents.delete(b.id)
+    end)
+
+    {:ok, _} = Agents.update_metadata(a.id, %{name: "alpha-lane-#{a.id}"})
+    {:ok, _} = Agents.update_metadata(b.id, %{name: "telegram-peer-#{b.id}"})
+
+    %{agents: scoped_agents, agent_names: names} =
+      Dispatch.handle(%{"id" => "list", "method" => "agents.list", "params" => %{}}, root_a)
+
+    scoped_ids = Enum.map(scoped_agents, & &1.id)
+    assert a.id in scoped_ids
+    refute b.id in scoped_ids
+
+    assert names[a.id] == "alpha-lane-#{a.id}"
+    assert names[b.id] == "telegram-peer-#{b.id}"
+
+    # Deleting a named peer keeps its name in the delete agents.updated broadcast
+    # and subsequent agents.list responses so parent transcripts stay readable,
+    # without re-shipping historical deleted names on unrelated later broadcasts.
+    :ok = Agents.subscribe(self())
+
+    # Drain the initial subscribe snapshot (before deletion).
+    assert_receive {:conversation_event, %{event: "agents.updated", agents: initial_agents}},
+                   2_000
+
+    assert Enum.any?(initial_agents, &(&1.id == b.id))
+
+    assert :ok = Agents.delete(b.id)
+
+    assert_receive {:conversation_event,
+                    %{
+                      event: "agents.updated",
+                      agents: after_delete_agents,
+                      agent_names: broadcast_names
+                    }},
+                   2_000
+
+    refute Enum.any?(after_delete_agents, &(&1.id == b.id))
+    assert broadcast_names[b.id] == "telegram-peer-#{b.id}"
+
+    # Subsequent non-delete broadcasts must not keep re-shipping historical
+    # deleted names on every roster update (prevents O(history) broadcast bloat).
+    assert {:ok, c} = Agents.create(project_root: root_a)
+    on_exit(fn -> Agents.delete(c.id) end)
+
+    assert_receive {:conversation_event,
+                    %{
+                      event: "agents.updated",
+                      agents: after_create_agents,
+                      agent_names: next_broadcast_names
+                    }},
+                   2_000
+
+    assert Enum.any?(after_create_agents, &(&1.id == c.id))
+    refute Map.has_key?(next_broadcast_names, b.id)
+
+    %{agent_names: names_after_delete} =
+      Dispatch.handle(%{"id" => "list-2", "method" => "agents.list", "params" => %{}}, root_a)
+
+    assert names_after_delete[b.id] == "telegram-peer-#{b.id}"
+  end
+
   defp list(scope, params \\ %{}) do
     %{agents: agents} =
       Dispatch.handle(%{"id" => "list", "method" => "agents.list", "params" => params}, scope)

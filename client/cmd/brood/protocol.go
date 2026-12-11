@@ -160,6 +160,7 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 	var result struct {
 		Conversation *conversationPayload `json:"conversation"`
 		Agents       []agentSummary       `json:"agents"`
+		AgentNames   map[string]string    `json:"agent_names"`
 		Agent        *agentSummary        `json:"agent"`
 		Models       []modelStatus        `json:"models"`
 		Auth         *authReport          `json:"auth"`
@@ -386,7 +387,9 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 	}
 	if result.Agents != nil && request.sequence >= m.agentRevision {
 		previousSelected := m.selectedAgentID()
+		previousAgents := m.agents
 		m.agents = result.Agents
+		m.syncAgentNames(previousAgents, m.agents, result.AgentNames)
 		// The server keeps unread set until a read is acknowledged, so a
 		// roster snapshot in flight while a turn finalized on screen would
 		// otherwise badge the conversation this terminal is attached to.
@@ -425,6 +428,7 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 		// agents.create and agents.update both answer with an agent
 		// summary; replace in place on update so the list has no
 		// duplicates.
+		prevName := m.agentDisplayName(result.Agent.ID)
 		replaced := false
 		for index := range m.agents {
 			if m.agents[index].ID == result.Agent.ID {
@@ -435,6 +439,7 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 		if !replaced {
 			m.agents = append(m.agents, *result.Agent)
 		}
+		m.recordAgentName(prevName, *result.Agent)
 		if request.method == "agents.create" || request.method == "conversation.new" || request.method == "conversation.fork" || request.method == "worktree.create" {
 			m.activeAgentID = result.Agent.ID
 			m.agentRevision = max(m.agentRevision, request.sequence)
@@ -535,7 +540,11 @@ func (m *model) applyEvent(envelope protocolMessage) {
 		m.onTodosUpdated(envelope)
 	case "mesh.changed":
 		if envelope.Mesh != nil {
+			changed := meshRemoteNamesChanged(m.mesh, *envelope.Mesh)
 			m.mesh = *envelope.Mesh
+			if changed {
+				m.invalidateTranscriptNames()
+			}
 		}
 	case "schedules.changed":
 		m.schedules = envelope.Schedules
@@ -630,20 +639,25 @@ func (m *model) onAgentUpdated(envelope protocolMessage) {
 	if envelope.Agent == nil {
 		return
 	}
+	prevName := m.agentDisplayName(envelope.Agent.ID)
 	for index := range m.agents {
 		if m.agents[index].ID == envelope.Agent.ID {
 			m.agents[index] = *envelope.Agent
+			m.recordAgentName(prevName, *envelope.Agent)
 			m.reconcileRosterUnread()
 			return
 		}
 	}
 	m.agents = append(m.agents, *envelope.Agent)
+	m.recordAgentName(prevName, *envelope.Agent)
 	m.reconcileRosterUnread()
 }
 
 func (m *model) onAgentsUpdated(envelope protocolMessage) {
 	previousSelected := m.selectedAgentID()
+	previousAgents := m.agents
 	m.agents = envelope.Agents
+	m.syncAgentNames(previousAgents, m.agents, envelope.AgentNames)
 	m.reconcileRosterUnread()
 	if envelope.AgentLimit > 0 {
 		m.agentLimit = envelope.AgentLimit

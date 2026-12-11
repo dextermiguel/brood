@@ -111,13 +111,26 @@ defmodule Brood.Server.Agents do
   def list(scope \\ nil)
 
   def list(scope) when is_nil(scope) or is_binary(scope) do
+    list_with_names(scope) |> elem(0)
+  end
+
+  @doc """
+  Returns `{summaries, agent_names}` for `scope` while keeping `agent_names`
+  daemon-wide (`%{id => name}`) so project-scoped terminals can still resolve
+  names of cross-project peers in message envelopes.
+  """
+  def list_with_names(scope \\ nil)
+
+  def list_with_names(scope) when is_nil(scope) or is_binary(scope) do
     # Copy the inventory under the registry lock; disk and conversation reads
     # belong to the caller, not the process that also handles create and REPL calls.
-    agents = inventory()
-    summaries_for_agents(agents, scope)
+    {agents, deleted_names} = inventory_with_deleted_names()
+    summaries_and_names(agents, scope, deleted_names)
   end
 
   def inventory, do: GenServer.call(@name, :inventory)
+
+  defp inventory_with_deleted_names, do: GenServer.call(@name, :inventory_with_deleted_names)
 
   @doc """
   The agents one terminal scope may see: only agents whose project scope equals
@@ -370,19 +383,28 @@ defmodule Brood.Server.Agents do
         ids -> ids
       end
 
-    {ids, subagents} =
-      Enum.reduce(inventoried, {[], MapSet.new()}, fn id, {kept, subs} ->
+    {ids, subagents, deleted_names} =
+      Enum.reduce(inventoried, {[], MapSet.new(), %{}}, fn id, {kept, subs, del_names} ->
         metadata = AgentMetadata.load(id)
 
         cond do
           metadata[:deleted] == true ->
-            {kept, subs}
+            del_names =
+              case metadata[:name] do
+                name when is_binary(name) and name != "" and name != id ->
+                  Map.put(del_names, id, name)
+
+                _ ->
+                  del_names
+              end
+
+            {kept, subs, del_names}
 
           metadata[:subagent] == true ->
-            {[id | kept], MapSet.put(subs, id)}
+            {[id | kept], MapSet.put(subs, id), del_names}
 
           true ->
-            {[id | kept], subs}
+            {[id | kept], subs, del_names}
         end
       end)
 
@@ -413,6 +435,7 @@ defmodule Brood.Server.Agents do
       %{
         agents: live_agents,
         subagents: subagents,
+        deleted_names: deleted_names,
         subscribers: MapSet.new(),
         subscriber_kinds: %{},
         monitors: %{},
@@ -485,6 +508,9 @@ defmodule Brood.Server.Agents do
   def handle_call(:inventory, _from, state),
     do: {:reply, state.agents, state}
 
+  def handle_call(:inventory_with_deleted_names, _from, state),
+    do: {:reply, {state.agents, state.deleted_names}, state}
+
   def handle_call(:capacity, _from, state) do
     {:reply, %{limit: agent_limit(), live: live_agent_count(state)}, state}
   end
@@ -492,7 +518,13 @@ defmodule Brood.Server.Agents do
   def handle_call({:delete, id}, _from, state) do
     case delete_agent(state, id) do
       {:ok, state} ->
-        broadcast_agents(state)
+        deleted_extra =
+          case Map.fetch(state.deleted_names, id) do
+            {:ok, name} -> %{id => name}
+            :error -> %{}
+          end
+
+        broadcast_agents(state, deleted_extra)
         {:reply, :ok, state}
 
       {:error, reason} ->
@@ -1563,7 +1595,7 @@ defmodule Brood.Server.Agents do
     %{state | bg_broadcast_timer: ref}
   end
 
-  defp broadcast_agents(state) do
+  defp broadcast_agents(state, extra_names \\ %{}) do
     if MapSet.size(state.subscribers) > 0 do
       subscribers = state.subscribers
       agents = state.agents
@@ -1571,9 +1603,12 @@ defmodule Brood.Server.Agents do
       live = live_agent_count(state)
 
       Task.Supervisor.start_child(Brood.Server.TaskSupervisor, fn ->
+        {summaries, agent_names} = summaries_and_names(agents, nil, extra_names)
+
         event = %{
           event: "agents.updated",
-          agents: summaries_for_agents(agents, nil),
+          agents: summaries,
+          agent_names: agent_names,
           agent_limit: limit,
           live_agent_count: live
         }
@@ -1586,9 +1621,12 @@ defmodule Brood.Server.Agents do
   end
 
   defp agents_event(state) do
+    {summaries, agent_names} = summaries_and_names(state.agents, nil, state.deleted_names)
+
     %{
       event: "agents.updated",
-      agents: summaries_for_agents(state.agents, nil),
+      agents: summaries,
+      agent_names: agent_names,
       agent_limit: agent_limit(),
       live_agent_count: live_agent_count(state)
     }
@@ -1706,6 +1744,12 @@ defmodule Brood.Server.Agents do
           _ = terminate_agent_process(id, nil)
       end
 
+      deleted_name =
+        case AgentMetadata.load(id)[:name] do
+          name when is_binary(name) and name != "" and name != id -> name
+          _ -> nil
+        end
+
       :ok = AgentMetadata.update(id, %{deleted: true})
 
       # Deleting a parent must not leave durable but unreachable children.
@@ -1720,9 +1764,15 @@ defmodule Brood.Server.Agents do
         :ok = AgentMetadata.update(child_id, %{subagent: false, parent_id: nil})
       end)
 
+      deleted_names =
+        if is_binary(deleted_name),
+          do: Map.put(state.deleted_names, id, deleted_name),
+          else: state.deleted_names
+
       state = %{
         state
         | agents: Map.delete(state.agents, id),
+          deleted_names: deleted_names,
           subagents:
             state.subagents
             |> MapSet.delete(id)
@@ -1987,11 +2037,14 @@ defmodule Brood.Server.Agents do
   # out concurrently is safe and turns that sum into ~max(snapshot latency).
   # `ordered: true` keeps summaries paired with their `{id, pid}` input so the
   # later `Enum.sort/2` output is unaffected by fan-out order.
-  defp summaries_for_agents(agents, scope) do
+  defp summaries_for_agents(agents, scope), do: summaries_and_names(agents, scope, %{}) |> elem(0)
+
+  defp summaries_and_names(agents, scope, deleted_names) do
+    all_entries = Enum.map(agents, fn {id, pid} -> {id, pid, AgentMetadata.load(id)} end)
+    agent_names = Map.merge(deleted_names, agent_names_from_entries(all_entries))
+
     entries =
-      agents
-      |> Enum.map(fn {id, pid} -> {id, pid, AgentMetadata.load(id)} end)
-      |> Enum.reject(fn {_id, _pid, metadata} ->
+      Enum.reject(all_entries, fn {_id, _pid, metadata} ->
         is_binary(scope) and not same_project?(metadata[:project_root], scope)
       end)
 
@@ -2009,23 +2062,40 @@ defmodule Brood.Server.Agents do
          Map.put(metadata, :roster_git_branch, Map.get(branches, attached_work_root(metadata)))}
       end)
 
-    Brood.Server.TaskSupervisor
-    |> Task.Supervisor.async_stream_nolink(
-      entries,
-      fn {id, pid, metadata} -> summary(id, pid, credential_statuses, metadata) end,
-      max_concurrency: 8,
-      ordered: true,
-      timeout: 15_000,
-      on_timeout: :kill_task,
-      zip_input_on_exit: true
-    )
-    |> Enum.map(fn
-      {:ok, summary} -> summary
-      {:exit, {{id, _pid, _metadata}, :timeout}} -> fallback_summary(id, credential_statuses)
-      {:exit, {{id, _pid, metadata}, _reason}} -> summary(id, nil, credential_statuses, metadata)
+    summaries =
+      Brood.Server.TaskSupervisor
+      |> Task.Supervisor.async_stream_nolink(
+        entries,
+        fn {id, pid, metadata} -> summary(id, pid, credential_statuses, metadata) end,
+        max_concurrency: 8,
+        ordered: true,
+        timeout: 15_000,
+        on_timeout: :kill_task,
+        zip_input_on_exit: true
+      )
+      |> Enum.map(fn
+        {:ok, summary} ->
+          summary
+
+        {:exit, {{id, _pid, _metadata}, :timeout}} ->
+          fallback_summary(id, credential_statuses)
+
+        {:exit, {{id, _pid, metadata}, _reason}} ->
+          summary(id, nil, credential_statuses, metadata)
+      end)
+      |> in_scope(scope)
+      |> Enum.sort(&older_summary?/2)
+
+    {summaries, agent_names}
+  end
+
+  defp agent_names_from_entries(entries) do
+    Enum.reduce(entries, %{}, fn {id, _pid, metadata}, acc ->
+      case metadata[:name] do
+        name when is_binary(name) and name != "" and name != id -> Map.put(acc, id, name)
+        _ -> acc
+      end
     end)
-    |> in_scope(scope)
-    |> Enum.sort(&older_summary?/2)
   end
 
   # List oldest conversations first so recency increases from top to bottom.
@@ -2241,6 +2311,8 @@ defmodule Brood.Server.Agents do
       id: id,
       name: metadata.name,
       description: metadata.description,
+      template: metadata[:template],
+      description_from_template: description_from_template?(metadata),
       role: AgentMetadata.role(metadata),
       pinned: metadata.pinned,
       archived: metadata.archived,
@@ -2268,7 +2340,7 @@ defmodule Brood.Server.Agents do
       queue_count: 0,
       background_job_count: BackgroundJobs.count(id),
       unread: terminal_unread(metadata),
-      preview: metadata.preview,
+      preview: clean_preview(metadata.preview),
       last_active_at: last_active_at(id, metadata)
     }
   end
@@ -2290,6 +2362,8 @@ defmodule Brood.Server.Agents do
       id: id,
       name: metadata.name,
       description: metadata.description,
+      template: metadata[:template],
+      description_from_template: description_from_template?(metadata),
       role: AgentMetadata.role(metadata),
       pinned: metadata.pinned,
       archived: metadata.archived,
@@ -2326,6 +2400,8 @@ defmodule Brood.Server.Agents do
         id: id,
         name: id,
         description: "",
+        template: nil,
+        description_from_template: false,
         role: "assistant",
         pinned: false,
         archived: false,
@@ -2363,6 +2439,8 @@ defmodule Brood.Server.Agents do
       id: id,
       name: metadata.name,
       description: metadata.description,
+      template: metadata[:template],
+      description_from_template: description_from_template?(metadata),
       role: AgentMetadata.role(metadata),
       pinned: metadata.pinned,
       archived: metadata.archived,
@@ -2407,6 +2485,21 @@ defmodule Brood.Server.Agents do
   defp semantic_status("inactive", _metadata), do: "inactive"
   defp semantic_status(_status, _metadata), do: "idle"
 
+  defp description_from_template?(metadata) do
+    cond do
+      metadata[:description_from_template] == true ->
+        true
+
+      is_nil(metadata[:template]) and metadata[:subagent] == true and
+        is_binary(metadata[:description]) and metadata[:description] != "" ->
+        # Legacy pre-upgrade subagents whose metadata predates `description_from_template`.
+        metadata.description in Template.builtin_descriptions()
+
+      true ->
+        false
+    end
+  end
+
   defp preview([]), do: "New agent"
 
   defp preview(messages) do
@@ -2414,9 +2507,29 @@ defmodule Brood.Server.Agents do
     |> Enum.reject(&(&1[:role] == "reasoning"))
     |> Enum.reverse()
     |> Enum.find_value("Working…", &Map.get(&1, :text))
-    |> String.replace(~r/\s+/, " ")
-    |> String.slice(0, 72)
+    |> clean_preview()
+    |> case do
+      "" -> "Working…"
+      cleaned -> cleaned
+    end
   end
+
+  defp clean_preview(""), do: ""
+
+  defp clean_preview(text) when is_binary(text) do
+    stripped =
+      text
+      |> String.replace(~r/\A\s*\[(?:from|to):\s+[^\]]+\]\s*/u, "")
+      |> String.replace(~r/\s+/, " ")
+      |> String.trim()
+
+    case stripped do
+      "" -> ""
+      cleaned -> String.slice(cleaned, 0, 72)
+    end
+  end
+
+  defp clean_preview(_), do: "New agent"
 
   defp last_active_at(_id, metadata) do
     [metadata[:last_active_at], metadata[:last_received_at], metadata[:created_at]]

@@ -95,6 +95,7 @@ type model struct {
 	historyFillBlocked  bool
 	pendingDraftAgentID string
 	agents              []agentSummary
+	agentNames          map[string]string
 	activeAgentID       string
 	displayedAgentID    string
 	lastAgentFile       string
@@ -203,22 +204,22 @@ type model struct {
 	// TUI, web, and Telegram render the identical numbers. The *Known flags
 	// keep an absent figure rendering as unknown rather than zero, and fall
 	// back to the legacy fields for a payload that predates the accounting.
-	contextUsed            int
-	contextUsedKnown       bool
-	contextUsedPct         float64
-	contextUsedPctKnown    bool
-	contextCompactsAt      int
-	contextCompactImminent bool
-	contextSource          string
-	effort                 string
-	serviceTier            string
-	fastMode               bool
+	contextUsed                int
+	contextUsedKnown           bool
+	contextUsedPct             float64
+	contextUsedPctKnown        bool
+	contextCompactsAt          int
+	contextCompactImminent     bool
+	contextSource              string
+	effort                     string
+	serviceTier                string
+	fastMode                   bool
 	orchestrator               bool
 	pendingOrchestrator        *bool
 	orchestratorUpdateInFlight bool
-	permissionMode         string
-	allowOutsideWorkdir    bool
-	runMode                string
+	permissionMode             string
+	allowOutsideWorkdir        bool
+	runMode                    string
 	// Install-wide defaults shown by the settings page and used to seed new
 	// conversations. They remain separate from active-chat state even though
 	// /model deliberately updates both model selections together.
@@ -246,10 +247,10 @@ type model struct {
 	// events from the killed process cannot clone the last assistant row or
 	// reopen a tool card. It is not the same as loading: tests and reconnect
 	// apply stream events on an idle model, and those must still land.
-	turnCancelled              bool
-	retrieving                 bool // an authoritative conversation snapshot is in flight
-	creatingAgent              bool
-	redirectAgentID            string
+	turnCancelled        bool
+	retrieving           bool // an authoritative conversation snapshot is in flight
+	creatingAgent        bool
+	redirectAgentID      string
 	compacting           bool
 	compactingAgentID    string
 	compactingStarted    time.Time
@@ -258,17 +259,17 @@ type model struct {
 	handoffTargetAgentID string
 	handoffDeadline      time.Time
 	handoffCommitSent    bool
-	generationStarted          time.Time
-	incomingChars              int
-	spinnerFrame               int
-	spinnerTicking             bool
-	receiving                  bool
-	reasoning                  bool
-	currentThought             string
-	toolActivity               string
-	permissionActivity         string
-	queuedMessages             int
-	queuedInbox                []message
+	generationStarted    time.Time
+	incomingChars        int
+	spinnerFrame         int
+	spinnerTicking       bool
+	receiving            bool
+	reasoning            bool
+	currentThought       string
+	toolActivity         string
+	permissionActivity   string
+	queuedMessages       int
+	queuedInbox          []message
 	// pendingAttachments are inline [Image #N] tokens staged in the composer;
 	// pastedBlocks maps [Pasted text #N ...] tokens back to their full text.
 	pendingAttachments []pendingAttachment
@@ -386,17 +387,17 @@ type model struct {
 	// never disagree about which rows exist.
 	conv conversationData
 
-	pinnedToBottom       bool
-	todosCollapsed       bool   // ctrl+t hides the plan; the activity bar keeps the tally
-	transcript           string // rendered conversation before bottom-anchor padding
-	transcriptGen        int    // bumped whenever transcript is rebuilt
-	appliedTranscriptGen int    // last generation pushed into the viewport
-	appliedPaddingHeight int    // viewport height at that push
-	appliedPaddingValid  bool
-	expandedPeers        map[string]bool // ctrl+p toggles peer envelope bodies
-	expandedTools        map[string]bool // per-card script expand
-	foldScrollY             map[string]int // YOffset saved when a card was expanded
-	focusedTool             string         // tool key focused for ctrl+e / tab
+	pinnedToBottom          bool
+	todosCollapsed          bool   // ctrl+t hides the plan; the activity bar keeps the tally
+	transcript              string // rendered conversation before bottom-anchor padding
+	transcriptGen           int    // bumped whenever transcript is rebuilt
+	appliedTranscriptGen    int    // last generation pushed into the viewport
+	appliedPaddingHeight    int    // viewport height at that push
+	appliedPaddingValid     bool
+	expandedPeers           map[string]bool // ctrl+p toggles peer envelope bodies
+	expandedTools           map[string]bool // per-card script expand
+	foldScrollY             map[string]int  // YOffset saved when a card was expanded
+	focusedTool             string          // tool key focused for ctrl+e / tab
 	transcriptPadding       int
 	summaryJumpActive       bool // ctrl+p scrolled to reveal an expanded summary
 	summaryJumpReturnPinned bool

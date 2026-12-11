@@ -7,8 +7,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
-	xansi "github.com/charmbracelet/x/ansi"
 )
 
 // selectActiveAgent points the roster cursor at the open conversation. It
@@ -151,15 +149,7 @@ func (m model) agentNameOrID(agentID string) string {
 	if agentID == "" {
 		return ""
 	}
-	for _, agent := range m.agents {
-		if agent.ID == agentID {
-			if agent.Name != "" {
-				return agent.Name
-			}
-			return agent.ID
-		}
-	}
-	return agentID
+	return m.agentDisplayName(agentID)
 }
 
 func (m model) agentPresent(agentID string) bool {
@@ -760,39 +750,36 @@ func (m model) handleAgentSearchKey(msg tea.KeyMsg) (model, tea.Cmd) {
 }
 
 func (m model) agentSearchView() string {
-	width := m.listWidth()
+	now := time.Now()
+	d := agentListData{width: m.listWidth()}
 	entries := m.agentSearchEntries()
-	rows := make([]string, 0, len(entries))
-	selectedRow := 0
 	for _, index := range entries {
 		agent := m.agents[index]
-		marker, style := "  ", hintStyle
-		if index == m.selectedAgent {
-			marker, style = "❯ ", userStyle
-			selectedRow = len(rows)
-		}
 		label := agent.Name
 		if label == "" {
 			label = agent.ID
 		}
-		icon := m.agentStatusIcon(agent.Status)
-		if icon != "" {
-			icon += " "
+		row := agentRowData{
+			selected: index == m.selectedAgent,
+			status:   agent.Status,
+			spinner:  spinnerFrames[m.spinnerFrame%len(spinnerFrames)],
+			label:    label,
+			unread:   m.unreadCount(agent),
+			template: strings.TrimSpace(agent.Template),
+			model:    agentModelLabel(agent),
+			detail:   agentDetailLabel(agent),
+			worktree: worktreeLabel(agent),
+			activity: agentActivityLabel(agent, now),
 		}
-		left := style.Render(marker) + icon + style.Render(label)
-		if agent.Description != "" {
-			left += hintStyle.Render(" · " + agent.Description)
+		if row.selected {
+			d.selectedRow = len(d.lines)
 		}
-		right := hintStyle.Render(agentListRightLabel(worktreeLabel(agent), agentActivityLabel(agent, time.Now())))
-		available := max(1, width-lipgloss.Width(right)-1)
-		left = xansi.Truncate(left, available, "…")
-		gap := max(1, width-lipgloss.Width(left)-lipgloss.Width(right))
-		rows = append(rows, left+strings.Repeat(" ", gap)+right)
+		d.lines = append(d.lines, agentListLine{kind: agentLineRow, row: row})
 	}
 	if len(entries) == 0 {
-		rows = append(rows, hintStyle.Render("No agents match your search."))
+		d.lines = append(d.lines, agentListLine{kind: agentLineHint, text: "No agents match your search."})
 	}
-	return m.overlayFrame(rows, selectedRow, m.agentSearch.View(), "search", m.agentRuntimeSummary())
+	return m.overlayFrame(renderAgentList(d), d.selectedRow, m.agentSearch.View(), "search", m.agentRuntimeSummary())
 }
 
 // agentListView renders the conversation list inside the conversation chrome so the

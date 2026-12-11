@@ -282,15 +282,26 @@ defmodule Brood.Server.Template do
     end
   end
 
+  @builtin_descriptions for {_id, %{metadata: %{"description" => desc}}} <- @builtins,
+                            is_binary(desc) and desc != "",
+                            do: desc
+
+  @doc "Compile-time list of built-in template descriptions (zero disk I/O) for legacy subagents."
+  def builtin_descriptions, do: @builtin_descriptions
+
   def materialize(id, agent_id) do
     case load(id) do
       {:ok, template} ->
         :ok = AgentMetadata.create(agent_id)
+        from_template? = is_binary(template[:description]) and template[:description] != ""
 
         :ok =
           AgentMetadata.update(
             agent_id,
-            Map.take(template, [:name, :description, :service_tier])
+            template
+            |> Map.take([:name, :description, :service_tier])
+            |> Map.put(:template, template.id)
+            |> Map.put(:description_from_template, from_template?)
           )
 
         :ok = pin_template_model(agent_id, template)

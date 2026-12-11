@@ -226,6 +226,60 @@ defmodule Brood.Server.TemplateMaterializeTest do
     assert raw["description"] == "new"
   end
 
+  test "template spawn persists template id, flags unmodified boilerplate, and strips envelope from preview" do
+    template =
+      write_template(%{
+        "description" => "Template boilerplate description.",
+        "provider" => "claude_code",
+        "model" => "claude-opus-5-5",
+        "effort" => "high"
+      })
+
+    {:ok, parent} = Agents.create()
+    on_exit(fn -> Agents.delete(parent.id) end)
+
+    assert {:ok, default_desc_id} =
+             Agents.spawn(parent.id, template, "Fix CDR scaling", 0, name: "cdr-impl")
+
+    on_exit(fn -> Agents.delete(default_desc_id) end)
+
+    assert {:ok, custom_desc_id} =
+             Agents.spawn(parent.id, template, "Audit loot", 0,
+               name: "loot-impl",
+               description: "Custom scoped task description"
+             )
+
+    on_exit(fn -> Agents.delete(custom_desc_id) end)
+
+    assert AgentMetadata.load(default_desc_id).template == template
+    assert AgentMetadata.load(custom_desc_id).template == template
+
+    summaries = Agents.list() |> Map.new(&{&1.id, &1})
+
+    default_summary = summaries[default_desc_id]
+    assert default_summary.template == template
+    assert default_summary.description_from_template == true
+    assert default_summary.model == "claude-opus-5-5"
+    assert default_summary.effort == "high"
+    refute String.starts_with?(default_summary.preview, "[from:")
+
+    custom_summary = summaries[custom_desc_id]
+    assert custom_summary.template == template
+    assert custom_summary.description == "Custom scoped task description"
+    assert custom_summary.description_from_template == false
+
+    # Editing or removing the source template on disk must not flip the flag
+    # back to false on already-spawned agents.
+    File.rm_rf!(Path.join(Template.root(), template))
+    after_template_delete = Agents.list() |> Map.new(&{&1.id, &1})
+    assert after_template_delete[default_desc_id].description_from_template == true
+
+    # Giving the agent a custom description later clears the boilerplate flag.
+    :ok = AgentMetadata.update(default_desc_id, %{description: "Hand-edited summary"})
+    after_custom_edit = Agents.list() |> Map.new(&{&1.id, &1})
+    assert after_custom_edit[default_desc_id].description_from_template == false
+  end
+
   test "Brood.template/1 is classified read-only safe while Brood.save_template/2 remains gated" do
     assert {:skip, _} = DangerClassifier.review(~s{Brood.template("researcher")})
 

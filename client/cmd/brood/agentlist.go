@@ -24,10 +24,30 @@ type agentRowData struct {
 	label    string // name or id fallback
 	suffix   string // " · working · 2 queued · 1 jobs" style plain text
 	unread   int
-	detail   string // description or preview, "" hides the column
+	template string // template id when launched from a template, "" otherwise
+	model    string // model (and effort) label, "" hides the column
+	detail   string // custom description or preview, "" hides the column
 	worktree string // linked worktree branch, shown next to activity
 	activity string // right-anchored recency stamp, "" hides the column
 	flash    bool   // ctrl+o copy flash: render the row reverse-video
+}
+
+// agentListColumns holds the max visual widths of the right-hand metadata
+// columns across all rows in one list frame so template, model, worktree, and
+// activity align vertically when the terminal has room.
+type agentListColumns struct {
+	labelWidth    int
+	templateWidth int
+	modelWidth    int
+	worktreeWidth int
+	activityWidth int
+}
+
+type agentListLayout struct {
+	aligned         bool
+	includeTemplate bool
+	includeModel    bool
+	includeWorktree bool
 }
 
 // agentListHint joins the roster legend from its entries so both the roomy and
@@ -138,10 +158,7 @@ func (m model) agentListData(now time.Time) agentListData {
 		if agent.ChannelOwner == "telegram" {
 			suffix += " · telegram"
 		}
-		detail := agent.Preview
-		if agent.Description != "" {
-			detail = agent.Description
-		}
+		detail := agentDetailLabel(agent)
 		row := agentRowData{
 			selected: entry.index == m.selectedAgent,
 			status:   agent.Status,
@@ -149,6 +166,8 @@ func (m model) agentListData(now time.Time) agentListData {
 			label:    label,
 			suffix:   suffix,
 			unread:   m.unreadCount(agent),
+			template: strings.TrimSpace(agent.Template),
+			model:    agentModelLabel(agent),
 			detail:   detail,
 			worktree: worktreeLabel(agent),
 			activity: agentActivityLabel(agent, now),
@@ -171,9 +190,175 @@ func (m model) agentListData(now time.Time) agentListData {
 	return d
 }
 
+func agentModelLabel(agent agentSummary) string {
+	model := strings.TrimSpace(agent.Model)
+	if model == "" {
+		return ""
+	}
+	if effort := strings.TrimSpace(agent.Effort); effort != "" {
+		return model + " · " + effort
+	}
+	return model
+}
+
+func agentTemplateTag(template string) string {
+	if template == "" {
+		return ""
+	}
+	return "[" + template + "]"
+}
+
+func agentDetailLabel(agent agentSummary) string {
+	if agent.Description != "" && !agent.DescriptionFromTemplate {
+		return agent.Description
+	}
+	return agent.Preview
+}
+
+func measureAgentListColumns(lines []agentListLine) agentListColumns {
+	var cols agentListColumns
+	for _, line := range lines {
+		if line.kind != agentLineRow {
+			continue
+		}
+		row := line.row
+		// 2 cells for selection marker + 2 cells for status icon + label/suffix width.
+		labelWidth := 4 + xansi.StringWidth(row.label+row.suffix)
+		cols.labelWidth = max(cols.labelWidth, labelWidth)
+		cols.templateWidth = max(cols.templateWidth, xansi.StringWidth(agentTemplateTag(row.template)))
+		cols.modelWidth = max(cols.modelWidth, xansi.StringWidth(row.model))
+		cols.worktreeWidth = max(cols.worktreeWidth, xansi.StringWidth(row.worktree))
+		cols.activityWidth = max(cols.activityWidth, xansi.StringWidth(row.activity))
+	}
+	return cols
+}
+
+func alignedRightMetaWidth(cols agentListColumns, includeTemplate, includeModel, includeWorktree bool) int {
+	total := 0
+	add := func(w int) {
+		if w <= 0 {
+			return
+		}
+		if total > 0 {
+			total += 2
+		}
+		total += w
+	}
+	if includeTemplate {
+		add(cols.templateWidth)
+	}
+	if includeModel {
+		add(cols.modelWidth)
+	}
+	if includeWorktree {
+		add(cols.worktreeWidth)
+	}
+	add(cols.activityWidth)
+	return total
+}
+
+func chooseAgentListLayout(cols agentListColumns, width int) agentListLayout {
+	// Reserve room on the left so labels stay legible, and choose the column
+	// subset once per list frame so neighboring rows never drift out of line.
+	reservedLeft := max(22, width*2/5)
+	if cols.labelWidth > 0 {
+		reservedLeft = min(reservedLeft, max(16, cols.labelWidth))
+	}
+	maxRight := width - reservedLeft - 2
+	hasAlignedCols := cols.templateWidth > 0 || cols.modelWidth > 0 || cols.worktreeWidth > 0
+
+	if hasAlignedCols {
+		candidates := []agentListLayout{
+			{aligned: true, includeTemplate: true, includeModel: true, includeWorktree: true},
+			{aligned: true, includeTemplate: false, includeModel: true, includeWorktree: true},
+			{aligned: true, includeTemplate: false, includeModel: false, includeWorktree: true},
+			{aligned: true, includeTemplate: false, includeModel: true, includeWorktree: false},
+			{aligned: true, includeTemplate: false, includeModel: false, includeWorktree: false},
+		}
+		for _, c := range candidates {
+			rw := alignedRightMetaWidth(cols, c.includeTemplate, c.includeModel, c.includeWorktree)
+			if rw > 0 && rw <= maxRight {
+				return c
+			}
+		}
+	}
+	return agentListLayout{aligned: false, includeWorktree: true}
+}
+
+func padRightWidth(text string, target int) string {
+	w := xansi.StringWidth(text)
+	if w >= target {
+		return text
+	}
+	return text + strings.Repeat(" ", target-w)
+}
+
+func padLeftWidth(text string, target int) string {
+	w := xansi.StringWidth(text)
+	if w >= target {
+		return text
+	}
+	return strings.Repeat(" ", target-w) + text
+}
+
+func renderRightMeta(row agentRowData, cols agentListColumns, aligned bool, includeTemplate, includeModel, includeWorktree bool) (string, int) {
+	type part struct {
+		rendered string
+		width    int
+	}
+	var parts []part
+	addPart := func(raw string, colWidth int, rightAlign bool, st lipgloss.Style) {
+		if aligned && colWidth > 0 {
+			cell := padRightWidth(raw, colWidth)
+			if rightAlign {
+				cell = padLeftWidth(raw, colWidth)
+			}
+			parts = append(parts, part{rendered: st.Render(cell), width: colWidth})
+			return
+		}
+		if raw == "" {
+			return
+		}
+		parts = append(parts, part{rendered: st.Render(raw), width: xansi.StringWidth(raw)})
+	}
+
+	if includeTemplate {
+		addPart(agentTemplateTag(row.template), cols.templateWidth, false, offsetStyle)
+	}
+	if includeModel {
+		addPart(row.model, cols.modelWidth, false, hintStyle)
+	}
+	if includeWorktree {
+		addPart(row.worktree, cols.worktreeWidth, false, offsetStyle)
+	}
+	if row.activity != "" || (aligned && cols.activityWidth > 0) {
+		addPart(row.activity, cols.activityWidth, true, offsetStyle)
+	}
+	if len(parts) == 0 {
+		return "", 0
+	}
+	var b strings.Builder
+	total := 0
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteString("  ")
+			total += 2
+		}
+		b.WriteString(p.rendered)
+		total += p.width
+	}
+	return b.String(), total
+}
+
 // renderAgentRow styles one derived row: marker/label emphasis, status icon,
-// unread badge, dimmed detail, and the right-anchored activity column.
+// unread badge, dimmed detail, and right-anchored metadata (template, model,
+// worktree, activity).
 func renderAgentRow(row agentRowData, width int) string {
+	cols := measureAgentListColumns([]agentListLine{{kind: agentLineRow, row: row}})
+	return renderAgentRowWithLayout(row, width, cols, chooseAgentListLayout(cols, width))
+}
+
+func renderAgentRowWithLayout(row agentRowData, width int, cols agentListColumns, layout agentListLayout) string {
 	marker, style := "  ", hintStyle
 	if row.unread > 0 {
 		style = agentUnreadStyle
@@ -192,32 +377,17 @@ func renderAgentRow(row agentRowData, width int) string {
 	}
 	left := style.Render(marker) + icon + style.Render(row.label+row.suffix)
 	if row.detail != "" {
-		left += hintStyle.Render(" · " + row.detail)
+		left += offsetStyle.Render(" · " + row.detail)
 	}
-	rightText := agentListRightLabel(row.worktree, row.activity)
-	if rightText == "" {
+
+	right, rightWidth := renderRightMeta(row, cols, layout.aligned, layout.includeTemplate, layout.includeModel, layout.includeWorktree)
+	if rightWidth == 0 || rightWidth >= width-1 {
 		return agentRowFlash(row, xansi.Truncate(left, width, "…"))
 	}
-	// Worktree sits just left of the recency stamp so a long list stays
-	// scannable without extra group headers.
-	right := hintStyle.Render(rightText)
-	available := max(1, width-lipgloss.Width(right)-1)
+	available := max(1, width-rightWidth-1)
 	left = xansi.Truncate(left, available, "…")
-	gap := max(1, width-lipgloss.Width(left)-lipgloss.Width(right))
+	gap := max(1, width-lipgloss.Width(left)-rightWidth)
 	return agentRowFlash(row, left+strings.Repeat(" ", gap)+right)
-}
-
-// agentListRightLabel is the roster's right-hand meta: worktree first, then
-// the recency stamp, so both stay on one scannable column.
-func agentListRightLabel(worktree, activity string) string {
-	switch {
-	case worktree != "" && activity != "":
-		return worktree + "  " + activity
-	case worktree != "":
-		return worktree
-	default:
-		return activity
-	}
 }
 
 // agentRowFlash inverts a finished row while its ctrl+o copy flash is live.
@@ -230,13 +400,15 @@ func agentRowFlash(row agentRowData, rendered string) string {
 
 // renderAgentList maps the view-model to styled overlay rows; no derivation.
 func renderAgentList(d agentListData) []string {
+	cols := measureAgentListColumns(d.lines)
+	layout := chooseAgentListLayout(cols, d.width)
 	rows := make([]string, 0, len(d.lines))
 	for _, line := range d.lines {
 		switch line.kind {
 		case agentLineHint:
 			rows = append(rows, hintStyle.Render(line.text))
 		case agentLineRow:
-			rows = append(rows, renderAgentRow(line.row, d.width))
+			rows = append(rows, renderAgentRowWithLayout(line.row, d.width, cols, layout))
 		}
 	}
 	return rows

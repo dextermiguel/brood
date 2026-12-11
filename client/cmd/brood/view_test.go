@@ -1025,3 +1025,137 @@ func TestRenderHintBarStatesAndPriorities(t *testing.T) {
 		t.Fatalf("drawer open hint bar = %q", got)
 	}
 }
+
+func TestPeerMessageLabelsRefreshWhenAgentNamesArriveAndResolveCrossProject(t *testing.T) {
+	m := testModel()
+	m.width, m.height = 100, 30
+	m.resize()
+
+	// Seed a background cached conversation whose memoized peer row has a raw id.
+	m.displayedAgentID = "bg-conv"
+	m.activeAgentID = "bg-conv"
+	m.messages = []message{
+		{role: "Peer", body: "[from: sub-123]\n\nFinished pass 1"},
+	}
+	m.refreshConversation()
+	m.saveConversationView()
+	if !strings.Contains(xansi.Strip(m.transcript), "Received a message from sub-123") {
+		t.Fatalf("precondition: expected raw id before roster arrived, got:\n%s", xansi.Strip(m.transcript))
+	}
+
+	// Switch to the active conversation with both a same-project subagent and a
+	// cross-project sender (e.g. telegram-7), rendered before roster names arrive.
+	m.displayedAgentID = "lead"
+	m.activeAgentID = "lead"
+	m.renderedMessages = nil
+	m.messages = []message{
+		{role: "Sent", body: "[to: sub-123]\n\nPlease adjust CDR"},
+		{role: "Peer", body: "[from: sub-123]\n\nAdjusted CDR"},
+		{role: "Peer", body: "[from: cross-tg]\n\nOwner approved"},
+	}
+	m.refreshConversation()
+	if !strings.Contains(xansi.Strip(m.transcript), "Received a message from sub-123") {
+		t.Fatalf("precondition: expected raw id in active transcript, got:\n%s", xansi.Strip(m.transcript))
+	}
+
+	// agents.updated arrives with the in-scope subagent and daemon-wide agent_names
+	// (cross-tg is out of project scope, so it is only in agent_names).
+	m.onAgentsUpdated(protocolMessage{
+		Event: "agents.updated",
+		Agents: []agentSummary{
+			{ID: "lead", Name: "spellcraft-orchestrator", Status: "idle"},
+			{ID: "sub-123", Name: "sorcerer-cdr-balance-implementer", Status: "idle", Subagent: true, ParentID: "lead"},
+		},
+		AgentNames: map[string]string{
+			"lead":     "spellcraft-orchestrator",
+			"sub-123":  "sorcerer-cdr-balance-implementer",
+			"cross-tg": "telegram-7",
+		},
+	})
+
+	view := xansi.Strip(m.transcript)
+	for _, want := range []string{
+		"Sent a message to sorcerer-cdr-balance-implementer",
+		"Received a message from sorcerer-cdr-balance-implementer",
+		"Received a message from telegram-7",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("active transcript did not re-resolve %q:\n%s", want, view)
+		}
+	}
+
+	// Restoring the background cached conversation must also rebuild with fresh names.
+	if !m.restoreConversationView("bg-conv") {
+		t.Fatal("expected cached background conversation to restore")
+	}
+	m.refreshConversation()
+	if bg := xansi.Strip(m.transcript); !strings.Contains(bg, "Received a message from sorcerer-cdr-balance-implementer") {
+		t.Fatalf("cached conversation kept stale raw id:\n%s", bg)
+	}
+
+	// Single-agent rename via agent.updated also refreshes memoized transcript rows.
+	m.onAgentUpdated(protocolMessage{
+		Event: "agent.updated",
+		Agent: &agentSummary{ID: "sub-123", Name: "sorcerer-cdr-v2", Status: "idle"},
+	})
+	if renamed := xansi.Strip(m.transcript); !strings.Contains(renamed, "Received a message from sorcerer-cdr-v2") {
+		t.Fatalf("agent.updated rename did not refresh transcript:\n%s", renamed)
+	}
+
+	// Mesh remote sender address (<node>/<id>) resolves to <node>/<name> on mesh.changed.
+	m.messages = []message{{role: "Peer", body: "[from: macbook/remote-9]\n\nBuild green"}}
+	m.renderedMessages = nil
+	m.refreshConversation()
+	next, _ := m.handleProtocolEnvelope(protocolEnvelopeMsg{message: protocolMessage{
+		Type:  "event",
+		Event: "mesh.changed",
+		Mesh: &meshStatus{
+			Enabled: true,
+			RemoteAgents: []meshRemoteAgent{
+				{ID: "remote-9", Name: "release-builder", Node: "macbook", Address: "macbook/remote-9"},
+			},
+		},
+	}})
+	if remote := xansi.Strip(next.transcript); !strings.Contains(remote, "Received a message from macbook/release-builder") {
+		t.Fatalf("mesh.changed did not resolve remote sender name:\n%s", remote)
+	}
+
+	// Deleting a peer from the roster must not regress its transcript label to raw ID,
+	// and updating peer names must keep non-peer rendered memos intact.
+	next.displayedAgentID = "lead"
+	next.activeAgentID = "lead"
+	next.messages = []message{
+		{role: "Assistant", body: "Settled markdown body"},
+		{role: "Peer", body: "[from: sub-123]\n\nDone"},
+	}
+	next.renderedMessages = nil
+	next.refreshConversation()
+	// Sentinel value proves the Assistant memo entry is preserved, not wiped.
+	next.renderedMessages[0].rendered = "CACHED_ASSISTANT_SENTINEL"
+
+	next.onAgentsUpdated(protocolMessage{
+		Event: "agents.updated",
+		Agents: []agentSummary{
+			{ID: "lead", Name: "spellcraft-orchestrator", Status: "idle"},
+		},
+		AgentNames: map[string]string{
+			"lead": "spellcraft-orchestrator",
+		},
+	})
+	if kept := xansi.Strip(next.transcript); !strings.Contains(kept, "Received a message from sorcerer-cdr-v2") {
+		t.Fatalf("deleted peer regressed to raw id:\n%s", kept)
+	}
+
+	// Renaming another peer triggers selective invalidation: Peer row updates,
+	// while the settled Assistant memo sentinel remains untouched.
+	next.onAgentUpdated(protocolMessage{
+		Event: "agent.updated",
+		Agent: &agentSummary{ID: "sub-123", Name: "sorcerer-cdr-v3", Status: "idle"},
+	})
+	if next.renderedMessages[0].rendered != "CACHED_ASSISTANT_SENTINEL" {
+		t.Fatalf("non-peer memo entry was unnecessarily wiped on name update: %q", next.renderedMessages[0].rendered)
+	}
+	if renamed := xansi.Strip(next.transcript); !strings.Contains(renamed, "Received a message from sorcerer-cdr-v3") {
+		t.Fatalf("peer row did not re-render after rename:\n%s", renamed)
+	}
+}

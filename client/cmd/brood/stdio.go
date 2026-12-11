@@ -30,18 +30,21 @@ type defaultsPayload struct {
 }
 
 type agentSummary struct {
-	Provider           string `json:"provider"`
-	Model              string `json:"model"`
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	Description        string `json:"description"`
-	PID                string `json:"pid"`
-	Status             string `json:"status"`
-	MessageCount       int    `json:"message_count"`
-	QueueCount         int    `json:"queue_count"`
-	BackgroundJobCount int    `json:"background_job_count"`
-	Unread             int    `json:"unread"`
-	ChannelOwner       string `json:"channel_owner"`
+	Provider                string `json:"provider"`
+	Model                   string `json:"model"`
+	Effort                  string `json:"effort"`
+	ID                      string `json:"id"`
+	Name                    string `json:"name"`
+	Description             string `json:"description"`
+	Template                string `json:"template"`
+	DescriptionFromTemplate bool   `json:"description_from_template"`
+	PID                     string `json:"pid"`
+	Status                  string `json:"status"`
+	MessageCount            int    `json:"message_count"`
+	QueueCount              int    `json:"queue_count"`
+	BackgroundJobCount      int    `json:"background_job_count"`
+	Unread                  int    `json:"unread"`
+	ChannelOwner            string `json:"channel_owner"`
 
 	Preview             string `json:"preview"`
 	Pinned              bool   `json:"pinned"`
@@ -139,7 +142,7 @@ type conversationPayload struct {
 	// a dead-looking transcript. The server clears them when the run settles.
 	Draft     string            `json:"draft"`
 	Reasoning string            `json:"reasoning"`
-	LiveTools    []liveToolPayload `json:"live_tools"`
+	LiveTools []liveToolPayload `json:"live_tools"`
 	// Where the draft and reasoning buffers sit among the live tool calls,
 	// on the same counter as liveToolPayload.Seq. The unsettled turn is
 	// rendered in this order, so prose the model streamed before a call stays
@@ -212,41 +215,42 @@ type protocolEnvelopeMsg struct{ message protocolMessage }
 
 type protocolMessage struct {
 	sourceID       uint64
-	Type           string          `json:"type"`
-	ID             string          `json:"id"`
-	Event          string          `json:"event"`
-	AgentID        string          `json:"agent_id"`
-	Result         json.RawMessage `json:"result"`
-	Message        *apiMessage     `json:"message"`
-	Agent          *agentSummary   `json:"agent"`
-	Agents         []agentSummary  `json:"agents"`
-	AgentLimit     int             `json:"agent_limit"`
-	LiveAgentCount int             `json:"live_agent_count"`
-	Text           string          `json:"text"`
-	Error          string          `json:"error"`
-	Tool           string          `json:"tool"`
-	CallID         string          `json:"call_id"`
-	Code           string          `json:"code"`
-	Output         string          `json:"output"`
-	Status         string          `json:"status"`
-	RunMode        string          `json:"run_mode"`
-	Outcome        string          `json:"outcome"`
-	Description    string          `json:"description"`
-	QueueCount     int             `json:"queue_count"`
-	SteerCount     int             `json:"steer_count"`
-	Index          int             `json:"index"`
-	QueuedInbox    []apiMessage    `json:"queued_messages"`
-	SteeredInbox   []apiMessage    `json:"steered_messages"`
-	Path           string          `json:"path"`
-	Name           string          `json:"name"`
-	Action         string          `json:"action"`
-	Added          int             `json:"added"`
-	Removed        int             `json:"removed"`
-	FilesChanged   int             `json:"files_changed"`
-	LinesChanged   int             `json:"lines_changed"`
-	Diff           []diffFileEntry `json:"diff"`
-	Todos          []todoItem      `json:"todos"`
-	Schedules      []scheduleItem  `json:"schedules"`
+	Type           string            `json:"type"`
+	ID             string            `json:"id"`
+	Event          string            `json:"event"`
+	AgentID        string            `json:"agent_id"`
+	Result         json.RawMessage   `json:"result"`
+	Message        *apiMessage       `json:"message"`
+	Agent          *agentSummary     `json:"agent"`
+	Agents         []agentSummary    `json:"agents"`
+	AgentNames     map[string]string `json:"agent_names"`
+	AgentLimit     int               `json:"agent_limit"`
+	LiveAgentCount int               `json:"live_agent_count"`
+	Text           string            `json:"text"`
+	Error          string            `json:"error"`
+	Tool           string            `json:"tool"`
+	CallID         string            `json:"call_id"`
+	Code           string            `json:"code"`
+	Output         string            `json:"output"`
+	Status         string            `json:"status"`
+	RunMode        string            `json:"run_mode"`
+	Outcome        string            `json:"outcome"`
+	Description    string            `json:"description"`
+	QueueCount     int               `json:"queue_count"`
+	SteerCount     int               `json:"steer_count"`
+	Index          int               `json:"index"`
+	QueuedInbox    []apiMessage      `json:"queued_messages"`
+	SteeredInbox   []apiMessage      `json:"steered_messages"`
+	Path           string            `json:"path"`
+	Name           string            `json:"name"`
+	Action         string            `json:"action"`
+	Added          int               `json:"added"`
+	Removed        int               `json:"removed"`
+	FilesChanged   int               `json:"files_changed"`
+	LinesChanged   int               `json:"lines_changed"`
+	Diff           []diffFileEntry   `json:"diff"`
+	Todos          []todoItem        `json:"todos"`
+	Schedules      []scheduleItem    `json:"schedules"`
 	// Mesh rides the mesh.changed event with the mesh.status result shape.
 	Mesh         *meshStatus          `json:"mesh"`
 	Conversation *conversationPayload `json:"conversation"`

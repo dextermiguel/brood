@@ -1114,15 +1114,159 @@ func (m model) unreadMessageCount() int {
 	return count
 }
 
-// agentDisplayName resolves an agent id to its registry name, falling back
-// to the id itself when the agent is unnamed or no longer listed.
+// agentDisplayName resolves an agent id to its registry name, checking the
+// current roster, the daemon-wide id->name map (for cross-project senders),
+// and connected mesh peers before falling back to the raw id.
 func (m model) agentDisplayName(id string) string {
 	for _, agent := range m.agents {
 		if agent.ID == id && agent.Name != "" {
 			return agent.Name
 		}
 	}
+	if name := m.agentNames[id]; name != "" {
+		return name
+	}
+	for _, remote := range m.mesh.RemoteAgents {
+		if remote.Address == id && remote.Name != "" && remote.Name != remote.ID {
+			if remote.Node != "" {
+				return remote.Node + "/" + remote.Name
+			}
+			return remote.Name
+		}
+	}
 	return id
+}
+
+func effectiveAgentNames(roster []agentSummary, daemonNames map[string]string) map[string]string {
+	out := make(map[string]string, len(daemonNames)+len(roster))
+	for id, name := range daemonNames {
+		if id != "" && name != "" && name != id {
+			out[id] = name
+		}
+	}
+	for _, agent := range roster {
+		if agent.ID != "" && agent.Name != "" && agent.Name != agent.ID {
+			out[agent.ID] = agent.Name
+		}
+	}
+	return out
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+// syncAgentNames refreshes the daemon-wide id->name map from a roster update
+// and invalidates memoized transcripts whenever any visible id->name mapping
+// changed (e.g. a subagent spawned/renamed or roster arrived after snapshot).
+func (m *model) syncAgentNames(prevAgents, roster []agentSummary, daemonNames map[string]string) {
+	prev := effectiveAgentNames(prevAgents, m.agentNames)
+	base := make(map[string]string, len(m.agentNames)+len(daemonNames))
+	// Keep previously learned names sticky so deleted/retired peers never
+	// regress back to raw IDs if a partial roster snapshot arrives.
+	for id, name := range m.agentNames {
+		if id != "" && name != "" && name != id {
+			base[id] = name
+		}
+	}
+	for id, name := range daemonNames {
+		if id != "" && name != "" && name != id {
+			base[id] = name
+		}
+	}
+	next := effectiveAgentNames(roster, base)
+	m.agentNames = next
+	if !stringMapsEqual(prev, next) {
+		m.invalidateTranscriptNames()
+	}
+}
+
+func (m *model) recordAgentName(prevDisplayName string, agent agentSummary) {
+	if agent.ID == "" {
+		return
+	}
+	prev := prevDisplayName
+	if prev == agent.ID {
+		prev = ""
+	}
+	next := agent.Name
+	if next == agent.ID {
+		next = ""
+	}
+	if prev == next && m.agentNames[agent.ID] == next {
+		return
+	}
+	if m.agentNames == nil {
+		m.agentNames = make(map[string]string)
+	}
+	if next == "" {
+		delete(m.agentNames, agent.ID)
+	} else {
+		m.agentNames[agent.ID] = next
+	}
+	m.invalidateTranscriptNames()
+}
+
+func meshRemoteNames(status meshStatus) map[string]string {
+	out := make(map[string]string, len(status.RemoteAgents))
+	for _, remote := range status.RemoteAgents {
+		if remote.Address != "" && remote.Name != "" && remote.Name != remote.ID {
+			out[remote.Address] = remote.Node + "/" + remote.Name
+		}
+	}
+	return out
+}
+
+func meshRemoteNamesChanged(prev, next meshStatus) bool {
+	return !stringMapsEqual(meshRemoteNames(prev), meshRemoteNames(next))
+}
+
+func isPeerNameMessage(entry message) bool {
+	return entry.role == "Peer" || entry.role == "PeerSteering" || entry.role == "Sent"
+}
+
+func invalidatePeerMemo(memo []renderedMessage) bool {
+	changed := false
+	for i := range memo {
+		if isPeerNameMessage(memo[i].message) {
+			memo[i] = renderedMessage{}
+			changed = true
+		}
+	}
+	return changed
+}
+
+func hasPeerNameMessage(messages []message) bool {
+	for _, msg := range messages {
+		if isPeerNameMessage(msg) {
+			return true
+		}
+	}
+	return false
+}
+
+// invalidateTranscriptNames clears only peer/sent rendered-row memos for the
+// live view and cached conversations so envelope headers re-resolve against
+// fresh names without re-rendering settled markdown or tool rows.
+func (m *model) invalidateTranscriptNames() {
+	liveInvalidated := invalidatePeerMemo(m.renderedMessages)
+	for id, view := range m.conversationViews {
+		if invalidatePeerMemo(view.memo) {
+			m.conversationViews[id] = view
+		}
+	}
+	if m.displayedAgentID != "" && (liveInvalidated || hasPeerNameMessage(m.messages) || hasPeerNameMessage(m.steerInbox)) {
+		m.refreshConversation()
+		m.syncPinnedScroll()
+	}
 }
 
 // runningAgentCount totals agents responding right now, across the whole

@@ -10,6 +10,8 @@ defmodule Brood.Server.AgentMetadata do
     permission_mode: "manual",
     allow_outside_workdir: false,
     description: "",
+    template: nil,
+    description_from_template: false,
     pinned: false,
     archived: false,
     protected: false,
@@ -112,6 +114,14 @@ defmodule Brood.Server.AgentMetadata do
   end
 
   def update(id, changes) do
+    changes =
+      if Map.has_key?(changes, :description) and
+           not Map.has_key?(changes, :description_from_template) do
+        Map.put(changes, :description_from_template, false)
+      else
+        changes
+      end
+
     {context_limit, changes} = Map.pop(changes, :context_limit, :absent)
     {compact_ratio, changes} = pop_compact_ratio(changes)
     model_changed? = Map.has_key?(changes, :provider) or Map.has_key?(changes, :model)
@@ -727,6 +737,8 @@ defmodule Brood.Server.AgentMetadata do
       "id" => :id,
       "name" => :name,
       "description" => :description,
+      "template" => :template,
+      "description_from_template" => :description_from_template,
       "pinned" => :pinned,
       "archived" => :archived,
       "protected" => :protected,

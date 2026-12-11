@@ -60,16 +60,17 @@ defmodule Brood.Server.Dispatch do
     %{limit: limit, live: live} = Agents.capacity()
     show_all? = get_in(request, ["params", "show_all"]) == true
 
-    agents =
+    {agents, agent_names} =
       if show_all?,
-        do: Agents.list(),
-        else: Agents.list(request["scope"])
+        do: Agents.list_with_names(),
+        else: Agents.list_with_names(request["scope"])
 
     send(
       server,
       {:response, id,
        %{
          agents: agents,
+         agent_names: agent_names,
          agent_limit: limit,
          live_agent_count: live,
          project_root: request["scope"],
