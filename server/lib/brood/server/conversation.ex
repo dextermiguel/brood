@@ -464,6 +464,8 @@ defmodule Brood.Server.Conversation do
        # work-heavy turn left an unfinished plan untouched.
        turn_start_todos: Todo.read(agent_id),
        turn_tool_calls: 0,
+       turn_question_raised?: false,
+       turn_secret_raised?: false,
        turn_start_message_count: length(restored.messages),
        context_measurement_message_count: length(restored.messages),
        store?: store?,
@@ -820,6 +822,8 @@ defmodule Brood.Server.Conversation do
         # clocks intentionally cover every provider and tool round until settle.
         turn_start_todos: state.todos,
         turn_tool_calls: 0,
+        turn_question_raised?: false,
+        turn_secret_raised?: false,
         turn_start_message_count: length(state.messages),
         context_measurement_message_count: length(state.messages),
         turn_started_at: System.monotonic_time(),
@@ -939,6 +943,11 @@ defmodule Brood.Server.Conversation do
   # loop before another provider request can overrun the context window.
   defp question_pending_state?(state) do
     is_map(state.metadata[:pending_question]) or is_map(state.metadata[:pending_secret])
+  end
+
+  defp turn_prompt_pending?(state) do
+    (state.turn_question_raised? and is_map(state.metadata[:pending_question])) or
+      (state.turn_secret_raised? and is_map(state.metadata[:pending_secret]))
   end
 
   defp safe_end_of_round_halt?(owner) do
@@ -1654,7 +1663,9 @@ defmodule Brood.Server.Conversation do
             context_provider: nil,
             context_model: nil,
             reasoning: "",
-            overflow_compacted: true
+            overflow_compacted: true,
+            turn_question_raised?: false,
+            turn_secret_raised?: false
         }
 
         mid_turn? =
@@ -1687,7 +1698,9 @@ defmodule Brood.Server.Conversation do
             provider_session: nil,
             context_provider: nil,
             context_model: nil,
-            reasoning: ""
+            reasoning: "",
+            turn_question_raised?: false,
+            turn_secret_raised?: false
         }
 
         start_inference(state, recovery: true)
@@ -1710,7 +1723,9 @@ defmodule Brood.Server.Conversation do
           provider_session: nil,
           context_provider: nil,
           context_model: nil,
-          reasoning: ""
+          reasoning: "",
+          turn_question_raised?: false,
+          turn_secret_raised?: false
       }
 
       start_inference(state, recovery: true)
@@ -1732,7 +1747,9 @@ defmodule Brood.Server.Conversation do
         task: nil,
         submit_started_at: nil,
         draft: "",
-        live_tools: []
+        live_tools: [],
+        turn_question_raised?: false,
+        turn_secret_raised?: false
     }
 
     broadcast(state, %{event: "message.created", message: message})
@@ -1799,7 +1816,7 @@ defmodule Brood.Server.Conversation do
   defp clear_pending_question(%{metadata: %{pending_question: _pending}} = state, _answer) do
     metadata = Map.delete(state.metadata, :pending_question)
     if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
-    state = %{state | metadata: metadata}
+    state = %{state | metadata: metadata, turn_question_raised?: false}
     broadcast(state, %{event: "question.cleared"})
     state
   end
@@ -1850,7 +1867,7 @@ defmodule Brood.Server.Conversation do
       _payload ->
         metadata = Map.delete(state.metadata, :pending_secret)
         if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
-        state = %{state | metadata: metadata}
+        state = %{state | metadata: metadata, turn_secret_raised?: false}
         broadcast(state, %{event: "secret.cleared"})
         state
     end

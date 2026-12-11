@@ -159,7 +159,14 @@ defmodule Brood.Server.Conversation.Handlers do
             user = fold_steer_into_inbox(state, user)
 
             state
-            |> Map.merge(%{task: nil, inbox: user, steer_queue: [], run_id: state.run_id + 1})
+            |> Map.merge(%{
+              task: nil,
+              inbox: user,
+              steer_queue: [],
+              turn_question_raised?: false,
+              turn_secret_raised?: false,
+              run_id: state.run_id + 1
+            })
             |> put_daemon_inbox(daemon_inbox(state) ++ daemon)
             |> persist_cancelled_tools()
             |> flush_reasoning()
@@ -295,6 +302,8 @@ defmodule Brood.Server.Conversation.Handlers do
             steer_queue: steer,
             committed_draft: "",
             boundary_text: nil,
+            turn_question_raised?: false,
+            turn_secret_raised?: false,
             run_id: state.run_id + 1
           })
           |> put_daemon_inbox(daemon_inbox(state) ++ daemon)
@@ -433,7 +442,13 @@ defmodule Brood.Server.Conversation.Handlers do
         metadata = Map.put(state.metadata, :pending_question, payload)
         if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
 
-        state = %{state | messages: state.messages ++ [message], metadata: metadata}
+        state = %{
+          state
+          | messages: state.messages ++ [message],
+            metadata: metadata,
+            turn_question_raised?: not is_nil(state.task)
+        }
+
         # An idle ask is itself a finalized, question-halted turn. During an active
         # run, the normal assistant.completed path marks the agent unread instead.
         if state.store? and is_nil(state.task),
@@ -455,7 +470,12 @@ defmodule Brood.Server.Conversation.Handlers do
         metadata = Map.put(state.metadata, :pending_secret, payload)
         if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
 
-        state = %{state | messages: state.messages ++ [message], metadata: metadata}
+        state = %{
+          state
+          | messages: state.messages ++ [message],
+            metadata: metadata,
+            turn_secret_raised?: not is_nil(state.task)
+        }
 
         if state.store? and is_nil(state.task),
           do: :ok = AgentMetadata.update(state.agent_id, %{unread: true})
@@ -512,7 +532,7 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_call(:halt_after_tool_round?, _from, state),
         do:
           {:reply,
-           question_pending_state?(state) or not is_nil(state.metadata[:pending_compact_focus]) or
+           turn_prompt_pending?(state) or not is_nil(state.metadata[:pending_compact_focus]) or
              (state.turn_tool_calls > 0 and auto_compact_after_tool_needed?(state)), state}
 
       def handle_call({:enqueue, sender, text, hops}, _from, state),
@@ -1070,7 +1090,9 @@ defmodule Brood.Server.Conversation.Handlers do
         committed_messages =
           if commit_message?, do: state.messages ++ [message], else: state.messages
 
+        prompt_halted? = turn_prompt_pending?(state)
         interrupted_mid_turn? = state.turn_tool_calls > 0 and not commit_message?
+        resume_after_compact? = interrupted_mid_turn? and not prompt_halted?
         pending_after_turn? = pending_work?(state)
 
         goal_continuing? =
@@ -1083,7 +1105,7 @@ defmodule Brood.Server.Conversation.Handlers do
         # goal is continuing). When a turn finishes normally with nothing
         # queued, stay idle and let the next submit compact before running.
         automatic_compact? =
-          not question_pending_state?(state) and
+          not prompt_halted? and
             (interrupted_mid_turn? or pending_after_turn? or goal_continuing?) and
             Compaction.needed?(committed_messages) and
             auto_compact_after_tool_needed?(%{
@@ -1112,6 +1134,8 @@ defmodule Brood.Server.Conversation.Handlers do
             turn_first_token_ms: nil,
             turn_output_tokens: 0,
             turn_usage_accounted?: false,
+            turn_question_raised?: false,
+            turn_secret_raised?: false,
             provider_session: provider_session,
             draft: "",
             committed_draft: "",
@@ -1167,8 +1191,8 @@ defmodule Brood.Server.Conversation.Handlers do
             compact_requested? and Compaction.needed?(state.messages) ->
               start_compaction(state,
                 focus: compact_focus,
-                resume: interrupted_mid_turn?,
-                mid_turn?: interrupted_mid_turn?,
+                resume: resume_after_compact?,
+                mid_turn?: resume_after_compact?,
                 automatic?: false,
                 goal_decision: if(goal_continuing?, do: goal_decision, else: nil)
               )
@@ -1207,7 +1231,16 @@ defmodule Brood.Server.Conversation.Handlers do
 
       def handle_info({:DOWN, ref, :process, _pid, reason}, %{task: %{ref: ref}} = state) do
         if reason == :normal do
-          {:noreply, %{state | task: nil, submit_started_at: nil, draft: "", live_tools: []}}
+          {:noreply,
+           %{
+             state
+             | task: nil,
+               submit_started_at: nil,
+               draft: "",
+               live_tools: [],
+               turn_question_raised?: false,
+               turn_secret_raised?: false
+           }}
         else
           {:noreply, state |> invalidate_provider_session() |> fail_run(inspect(reason))}
         end
