@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -340,14 +342,103 @@ func supervisorExecutableWithPreference(pending updatePending, hasPending bool, 
 // exercise either path deterministically.
 var rebuildOnRestart = !packagedBuild
 
+var mixVersionPattern = regexp.MustCompile(`(?m)^\s*version:\s*"([^"\s]+)"`)
+
+func normalizeCheckoutDir(dir string) string {
+	cleaned := filepath.Clean(dir)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		return abs
+	}
+	return cleaned
+}
+
+func sanitizedGitEnv() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES":
+			continue
+		default:
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
+// resolveDevBuildVersion returns the version string to stamp into a rebuilt
+// dev terminal binary, preferring the checkout's current `git describe` tag
+// (matching `Makefile`'s BROOD_VERSION) over the running binary's own stale
+// version. Falls back to server/mix.exs, then to the running binary's version.
+func resolveDevBuildVersion(clientDir string) string {
+	clientDir = normalizeCheckoutDir(clientDir)
+	repoRoot := filepath.Dir(clientDir)
+	if v := gitCheckoutDevVersion(repoRoot); v != "" {
+		return v
+	}
+	if v := mixCheckoutDevVersion(filepath.Join(repoRoot, "server", "mix.exs")); v != "" {
+		return v
+	}
+	if version != "" && version != "dev" {
+		return version
+	}
+	return ""
+}
+
+func gitCheckoutDevVersion(repoRoot string) string {
+	if _, err := os.Stat(filepath.Join(repoRoot, ".git")); err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "describe", "--tags", "--always")
+	cmd.Env = sanitizedGitEnv()
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	desc := strings.TrimSpace(string(out))
+	if desc == "" || strings.ContainsAny(desc, " \t\r\n\"'") {
+		return ""
+	}
+	if !strings.HasSuffix(desc, "-dev") {
+		desc += "-dev"
+	}
+	return desc
+}
+
+func mixCheckoutDevVersion(mixPath string) string {
+	contents, err := os.ReadFile(mixPath)
+	if err != nil {
+		return ""
+	}
+	match := mixVersionPattern.FindSubmatch(contents)
+	if len(match) < 2 {
+		return ""
+	}
+	v := strings.TrimSpace(string(match[1]))
+	if v == "" || strings.ContainsAny(v, " \t\r\n\"'") {
+		return ""
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if !strings.HasSuffix(v, "-dev") {
+		v += "-dev"
+	}
+	return v
+}
+
 // buildTerminalArgs constructs the `go build` arguments for dev terminal
-// rebuilds, stamping defaultServerDir (and non-dev version) so a rebuilt
-// binary still locates its Mix backend when launched from another directory.
+// rebuilds, stamping defaultServerDir and the checkout's current dev version
+// so a rebuilt binary locates its Mix backend and reports the right version.
 func buildTerminalArgs(clientDir, target string) []string {
+	clientDir = normalizeCheckoutDir(clientDir)
 	args := []string{"build"}
 	var ldflags []string
-	if version != "" && version != "dev" {
-		ldflags = append(ldflags, "-X", "main.version="+version)
+	if buildVersion := resolveDevBuildVersion(clientDir); buildVersion != "" {
+		ldflags = append(ldflags, "-X", "main.version="+buildVersion)
 	}
 	serverDir := filepath.Join(filepath.Dir(clientDir), "server")
 	if info, err := os.Stat(filepath.Join(serverDir, "mix.exs")); err == nil && !info.IsDir() {
@@ -385,7 +476,7 @@ var buildTerminal = func(clientDir, target string) error {
 // stamped defaultServerDir, and the running executable's directory.
 func findClientDir() (string, error) {
 	if configured := os.Getenv("BROOD_CLIENT_DIR"); configured != "" {
-		return configured, nil
+		return normalizeCheckoutDir(configured), nil
 	}
 	var candidates []string
 	if workingDir, err := os.Getwd(); err == nil && workingDir != "" {
@@ -408,7 +499,7 @@ func findClientDir() (string, error) {
 	}
 	for _, candidate := range candidates {
 		if info, err := os.Stat(filepath.Join(candidate, "cmd", "brood", "main.go")); err == nil && !info.IsDir() {
-			return candidate, nil
+			return normalizeCheckoutDir(candidate), nil
 		}
 	}
 	return "", fmt.Errorf("could not find client/cmd/brood; set BROOD_CLIENT_DIR")
@@ -416,22 +507,174 @@ func findClientDir() (string, error) {
 
 // terminalRebuiltMsg reports the async dev rebuild started by /restart-terminal.
 type terminalRebuiltMsg struct {
-	target string
-	err    error
+	target  string
+	warning string
+	err     error
+}
+
+const staleStagingMaxAge = 5 * time.Minute
+
+var (
+	restartWarningMu sync.Mutex
+	restartWarning   string
+)
+
+func setTerminalRestartWarning(warning string) {
+	restartWarningMu.Lock()
+	restartWarning = warning
+	restartWarningMu.Unlock()
+}
+
+func takeTerminalRestartWarning() string {
+	restartWarningMu.Lock()
+	warning := restartWarning
+	restartWarning = ""
+	restartWarningMu.Unlock()
+	return warning
+}
+
+// pruneStaleStagingEntries removes leftover temporary staging files or
+// directories older than maxAge (for example from an interrupted Ctrl+U
+// rebuild) while leaving active concurrent rebuilds untouched.
+func pruneStaleStagingEntries(dir, prefix string, maxAge time.Duration, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-maxAge)
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+// atomicCopyExecutable writes a copy of src to dst via a same-directory temp
+// file and rename, so concurrent executions of dst never see a truncated file
+// or fail with ETXTBSY.
+func atomicCopyExecutable(src, dst string, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+"-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	in, err := os.Open(src)
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	_, copyErr := io.Copy(tmp, in)
+	closeInErr := in.Close()
+	chmodErr := tmp.Chmod(mode)
+	closeOutErr := tmp.Close()
+	if copyErr != nil || closeInErr != nil || chmodErr != nil || closeOutErr != nil {
+		return fmt.Errorf("copy %s -> %s: %v %v %v %v", src, dst, copyErr, closeInErr, chmodErr, closeOutErr)
+	}
+	return os.Rename(tmpPath, dst)
+}
+
+// syncInstalledDevBinary refreshes client/brood (typically symlinked from
+// ~/.local/bin/brood by `make install-dev`) when it already exists as a
+// regular file, so subsequent shells launch the freshly rebuilt terminal.
+func syncInstalledDevBinary(clientDir, builtTarget string) (bool, error) {
+	installed := filepath.Join(clientDir, "brood")
+	info, err := os.Lstat(installed)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	pruneStaleStagingEntries(clientDir, ".brood-", staleStagingMaxAge, time.Now())
+	mode := info.Mode().Perm()
+	if mode&0o111 == 0 {
+		mode = 0o755
+	}
+	if err := atomicCopyExecutable(builtTarget, installed, mode); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// shouldRefreshDurableDevHelper prevents a feature-branch worktree rebuild
+// from overwriting the shared stateDir/bin/brood-dev daemon helper unless
+// this checkout owns the installed client/brood or matches defaultServerDir.
+func canonicalCheckoutDir(dir string) string {
+	norm := normalizeCheckoutDir(dir)
+	if resolved, err := filepath.EvalSymlinks(norm); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return norm
+}
+
+func shouldRefreshDurableDevHelper(clientDir string, syncedInstalled bool) bool {
+	if syncedInstalled {
+		return true
+	}
+	if defaultServerDir == "" {
+		return false
+	}
+	primaryClient := canonicalCheckoutDir(filepath.Join(filepath.Dir(normalizeCheckoutDir(defaultServerDir)), "client"))
+	return canonicalCheckoutDir(clientDir) == primaryClient
 }
 
 // rebuildTerminalCmd compiles the checkout into a stable state-dir path off
-// the UI loop; the freshly built binary becomes the re-exec target.
+// the UI loop; the freshly built binary becomes the re-exec target. Builds go
+// through a private temp directory and atomic rename to avoid ETXTBSY when
+// rebuilding over a running terminal-dev, clean up stale staging remnants, and
+// refresh installed dev binaries so new shells and daemon helpers stay in sync.
 func rebuildTerminalCmd(clientDir string) tea.Cmd {
 	return func() tea.Msg {
-		target := filepath.Join(stateDir(), "terminal-dev")
-		if err := buildTerminal(clientDir, target); err != nil {
+		clientDir = normalizeCheckoutDir(clientDir)
+		state := stateDir()
+		if err := os.MkdirAll(state, 0o700); err != nil {
+			return terminalRebuiltMsg{err: fmt.Errorf("create state dir: %w", err)}
+		}
+		pruneStaleStagingEntries(state, ".terminal-dev-", staleStagingMaxAge, time.Now())
+		tmpDir, err := os.MkdirTemp(state, ".terminal-dev-*")
+		if err != nil {
+			return terminalRebuiltMsg{err: fmt.Errorf("stage rebuild dir: %w", err)}
+		}
+		defer os.RemoveAll(tmpDir)
+
+		tmpTarget := filepath.Join(tmpDir, "terminal-dev")
+		if err := buildTerminal(clientDir, tmpTarget); err != nil {
 			return terminalRebuiltMsg{err: err}
 		}
-		if !isExecutableFile(target) {
-			return terminalRebuiltMsg{err: fmt.Errorf("built binary %s is not executable", target)}
+		if !isExecutableFile(tmpTarget) {
+			return terminalRebuiltMsg{err: fmt.Errorf("built binary %s is not executable", tmpTarget)}
 		}
-		return terminalRebuiltMsg{target: target}
+		target := filepath.Join(state, "terminal-dev")
+		if err := os.Rename(tmpTarget, target); err != nil {
+			return terminalRebuiltMsg{err: fmt.Errorf("install rebuilt terminal: %w", err)}
+		}
+		var warnings []string
+		synced, err := syncInstalledDevBinary(clientDir, target)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("could not refresh %s: %v", filepath.Join(clientDir, "brood"), err))
+		}
+		if shouldRefreshDurableDevHelper(clientDir, synced) {
+			if _, err := durableClientExecutable(target); err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not refresh dev helper: %v", err))
+			}
+		}
+		return terminalRebuiltMsg{
+			target:  target,
+			warning: strings.Join(warnings, "; "),
+		}
 	}
 }
 
@@ -444,7 +687,12 @@ func (m model) handleTerminalRebuilt(msg terminalRebuiltMsg) (model, tea.Cmd) {
 		return m, nil
 	}
 	setTerminalRestartTarget(msg.target)
-	m.status = "Restarting terminal…"
+	setTerminalRestartWarning(msg.warning)
+	if msg.warning != "" {
+		m.status = "Restarting terminal… (" + msg.warning + ")"
+	} else {
+		m.status = "Restarting terminal…"
+	}
 	return m, tea.Quit
 }
 

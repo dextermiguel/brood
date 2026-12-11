@@ -18,6 +18,7 @@ ui/dist/
 # Packaged binaries and release build artifacts
 /dist/
 /client/brood
+/client/.brood-*
 /client/exopilot
 /client/cmd/brood/internal/brood-server
 /server/burrito_out/

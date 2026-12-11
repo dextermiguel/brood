@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -792,5 +793,395 @@ func TestRestartTerminalStripsDeletedSuffixFromCurrentExecutable(t *testing.T) {
 	}
 	if takeTerminalRestartTarget() != self {
 		t.Fatalf("restart target = %q, want %q", takeTerminalRestartTarget(), self)
+	}
+}
+
+func runUpdateTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestBuildTerminalArgsPrefersGitDescribeOverStaleRunningVersion(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	clientDir := filepath.Join(repo, "client")
+	serverDir := filepath.Join(repo, "server")
+	if err := os.MkdirAll(clientDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(serverDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "mix.exs"), []byte("version: \"0.8.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runUpdateTestGit(t, repo, "init")
+	runUpdateTestGit(t, repo, "add", ".")
+	runUpdateTestGit(t, repo, "commit", "-m", "initial")
+	runUpdateTestGit(t, repo, "tag", "v0.9.1")
+
+	origVersion := version
+	version = "v0.6.14-dev"
+	t.Cleanup(func() { version = origVersion })
+
+	args := buildTerminalArgs(clientDir, "/tmp/terminal-dev")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-X main.version=v0.9.1-dev") {
+		t.Fatalf("buildTerminalArgs did not pick git tag over stale version: %v", args)
+	}
+	if strings.Contains(joined, "v0.6.14-dev") {
+		t.Fatalf("buildTerminalArgs kept stale running version: %v", args)
+	}
+
+	// Also verify worktrees (where .git is a file rather than a directory).
+	wt := filepath.Join(root, "wt")
+	runUpdateTestGit(t, repo, "worktree", "add", "-b", "wt-branch", wt)
+	wtArgs := buildTerminalArgs(filepath.Join(wt, "client"), "/tmp/terminal-dev")
+	if !strings.Contains(strings.Join(wtArgs, " "), "-X main.version=v0.9.1-dev") {
+		t.Fatalf("worktree buildTerminalArgs did not pick git tag: %v", wtArgs)
+	}
+}
+
+func TestBuildTerminalArgsFallsBackToMixExsVersionOverStaleRunningVersion(t *testing.T) {
+	root := t.TempDir()
+	clientDir := filepath.Join(root, "client")
+	serverDir := filepath.Join(root, "server")
+	if err := os.MkdirAll(clientDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(serverDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mixExs := "defmodule Brood.Server.MixProject do\n  def project do\n    [\n      version: \"0.8.3\",\n    ]\n  end\nend\n"
+	if err := os.WriteFile(filepath.Join(serverDir, "mix.exs"), []byte(mixExs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origVersion := version
+	version = "v0.6.14-dev"
+	t.Cleanup(func() { version = origVersion })
+
+	args := buildTerminalArgs(clientDir, "/tmp/terminal-dev")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-X main.version=v0.8.3-dev") {
+		t.Fatalf("buildTerminalArgs did not fall back to mix.exs version: %v", args)
+	}
+}
+
+func TestRestartTerminalSyncsInstalledDevBinaries(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("BROOD_STATE_DIR", state)
+	checkout := writeFakeCheckout(t)
+	t.Setenv("BROOD_CLIENT_DIR", checkout)
+	forceRestartRebuild(t, true)
+
+	// Simulate an existing `make install-dev` client/brood and symlink pointing to it.
+	installed := filepath.Join(checkout, "brood")
+	if err := os.WriteFile(installed, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binLink := filepath.Join(t.TempDir(), "brood")
+	if err := os.Symlink(installed, binLink); err != nil {
+		t.Fatal(err)
+	}
+
+	freshPayload := "#!/bin/sh\necho fresh\n"
+	previous := buildTerminal
+	buildTerminal = func(clientDir, target string) error {
+		return os.WriteFile(target, []byte(freshPayload), 0o755)
+	}
+	t.Cleanup(func() {
+		buildTerminal = previous
+		takeTerminalRestartTarget()
+	})
+
+	m := testModel()
+	_, cmd := m.restartTerminal()
+	if cmd == nil {
+		t.Fatal("no rebuild command returned")
+	}
+	msg, ok := cmd().(terminalRebuiltMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("rebuild msg = %#v", msg)
+	}
+
+	checkPaths := []string{
+		msg.target,
+		installed,
+		binLink,
+	}
+	if !packagedBuild {
+		checkPaths = append(checkPaths, filepath.Join(state, "bin", "brood-dev"))
+	}
+	for _, checkPath := range checkPaths {
+		data, err := os.ReadFile(checkPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", checkPath, err)
+		}
+		if string(data) != freshPayload {
+			t.Fatalf("%s content = %q, want %q", checkPath, string(data), freshPayload)
+		}
+	}
+
+	// Ensure temp staging dirs/files were cleaned up.
+	for _, dir := range []string{state, checkout} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".terminal-dev-") || strings.HasPrefix(entry.Name(), ".brood-") {
+				t.Fatalf("leftover staging entry in %s: %s", dir, entry.Name())
+			}
+		}
+	}
+}
+
+func TestRestartTerminalDoesNotCreateMissingClientBrood(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("BROOD_STATE_DIR", state)
+	checkout := writeFakeCheckout(t)
+	t.Setenv("BROOD_CLIENT_DIR", checkout)
+	forceRestartRebuild(t, true)
+
+	previous := buildTerminal
+	buildTerminal = func(clientDir, target string) error {
+		return os.WriteFile(target, []byte("#!/bin/sh\necho fresh\n"), 0o755)
+	}
+	t.Cleanup(func() {
+		buildTerminal = previous
+		takeTerminalRestartTarget()
+	})
+
+	m := testModel()
+	_, cmd := m.restartTerminal()
+	msg, ok := cmd().(terminalRebuiltMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("rebuild msg = %#v", msg)
+	}
+
+	if _, err := os.Lstat(filepath.Join(checkout, "brood")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected client/brood created (err=%v)", err)
+	}
+}
+
+func TestBuildTerminalArgsHandlesTrailingSlashDotAndInheritedGitEnv(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	clientDir := filepath.Join(repo, "client")
+	serverDir := filepath.Join(repo, "server")
+	if err := os.MkdirAll(filepath.Join(clientDir, "cmd", "brood"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clientDir, "cmd", "brood", "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(serverDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "mix.exs"), []byte("version: \"0.8.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runUpdateTestGit(t, repo, "init")
+	runUpdateTestGit(t, repo, "add", ".")
+	runUpdateTestGit(t, repo, "commit", "-m", "initial")
+	runUpdateTestGit(t, repo, "tag", "v0.9.5")
+
+	origVersion := version
+	version = "v0.6.14-dev"
+	t.Cleanup(func() { version = origVersion })
+
+	// Inherited GIT_DIR / GIT_WORK_TREE must not poison checkout version lookup.
+	t.Setenv("GIT_DIR", filepath.Join(root, "bogus.git"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(root, "bogus-wt"))
+
+	// Trailing slash in clientDir / BROOD_CLIENT_DIR.
+	t.Setenv("BROOD_CLIENT_DIR", clientDir+string(filepath.Separator))
+	found, err := findClientDir()
+	if err != nil {
+		t.Fatalf("findClientDir() error = %v", err)
+	}
+	if found != clientDir {
+		t.Fatalf("findClientDir() = %q, want %q", found, clientDir)
+	}
+	slashArgs := buildTerminalArgs(clientDir+string(filepath.Separator), "/tmp/terminal-dev")
+	if !strings.Contains(strings.Join(slashArgs, " "), "-X main.version=v0.9.5-dev") {
+		t.Fatalf("trailing-slash buildTerminalArgs = %v", slashArgs)
+	}
+
+	// Relative "." with cwd inside clientDir.
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(clientDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	dotArgs := buildTerminalArgs(".", "/tmp/terminal-dev")
+	if !strings.Contains(strings.Join(dotArgs, " "), "-X main.version=v0.9.5-dev") {
+		t.Fatalf("dot buildTerminalArgs = %v", dotArgs)
+	}
+}
+
+func TestRestartTerminalSurfacesSyncWarningWhenClientDirNotWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permissions")
+	}
+	state := t.TempDir()
+	t.Setenv("BROOD_STATE_DIR", state)
+	checkout := writeFakeCheckout(t)
+	t.Setenv("BROOD_CLIENT_DIR", checkout)
+	forceRestartRebuild(t, true)
+
+	installed := filepath.Join(checkout, "brood")
+	if err := os.WriteFile(installed, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(checkout, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(checkout, 0o755) })
+
+	previous := buildTerminal
+	buildTerminal = func(clientDir, target string) error {
+		return os.WriteFile(target, []byte("#!/bin/sh\necho fresh\n"), 0o755)
+	}
+	t.Cleanup(func() {
+		buildTerminal = previous
+		takeTerminalRestartTarget()
+		takeTerminalRestartWarning()
+	})
+
+	m := testModel()
+	got, cmd := m.restartTerminal()
+	msg, ok := cmd().(terminalRebuiltMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("rebuild msg = %#v", msg)
+	}
+	if msg.warning == "" || !strings.Contains(msg.warning, installed) {
+		t.Fatalf("expected sync warning naming %s, got %q", installed, msg.warning)
+	}
+	got, quit := got.handleTerminalRebuilt(msg)
+	if quit == nil {
+		t.Fatal("expected restart to proceed despite sync warning")
+	}
+	if !strings.Contains(got.status, "could not refresh") {
+		t.Fatalf("status = %q, want refresh warning", got.status)
+	}
+	if takeTerminalRestartWarning() != msg.warning {
+		t.Fatal("restart warning not staged for main stderr output")
+	}
+}
+
+func TestRestartTerminalPrunesStaleStagingDirsOnly(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("BROOD_STATE_DIR", state)
+	checkout := writeFakeCheckout(t)
+	t.Setenv("BROOD_CLIENT_DIR", checkout)
+	forceRestartRebuild(t, true)
+
+	staleDir := filepath.Join(state, ".terminal-dev-stale")
+	freshDir := filepath.Join(state, ".terminal-dev-fresh")
+	for _, dir := range []string{staleDir, freshDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(staleDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	previous := buildTerminal
+	buildTerminal = func(clientDir, target string) error {
+		return os.WriteFile(target, []byte("#!/bin/sh\necho fresh\n"), 0o755)
+	}
+	t.Cleanup(func() {
+		buildTerminal = previous
+		takeTerminalRestartTarget()
+	})
+
+	m := testModel()
+	_, cmd := m.restartTerminal()
+	msg, ok := cmd().(terminalRebuiltMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("rebuild msg = %#v", msg)
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("stale staging dir was not pruned (err=%v)", err)
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatalf("fresh staging dir should not be pruned: %v", err)
+	}
+}
+
+func TestRestartTerminalWorktreeDoesNotOverwriteSharedDevHelper(t *testing.T) {
+	if packagedBuild {
+		t.Skip("durableClientExecutable is a no-op in packaged builds")
+	}
+	state := t.TempDir()
+	t.Setenv("BROOD_STATE_DIR", state)
+	worktreeClient := writeFakeCheckout(t)
+	t.Setenv("BROOD_CLIENT_DIR", worktreeClient)
+	forceRestartRebuild(t, true)
+
+	primaryServer := filepath.Join(t.TempDir(), "primary", "server")
+	origDefault := defaultServerDir
+	defaultServerDir = primaryServer
+	t.Cleanup(func() { defaultServerDir = origDefault })
+
+	helperDir := filepath.Join(state, "bin")
+	if err := os.MkdirAll(helperDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	helperPath := filepath.Join(helperDir, "brood-dev")
+	origHelper := "#!/bin/sh\necho primary-helper\n"
+	if err := os.WriteFile(helperPath, []byte(origHelper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	previous := buildTerminal
+	buildTerminal = func(clientDir, target string) error {
+		return os.WriteFile(target, []byte("#!/bin/sh\necho worktree-build\n"), 0o755)
+	}
+	t.Cleanup(func() {
+		buildTerminal = previous
+		takeTerminalRestartTarget()
+	})
+
+	m := testModel()
+	_, cmd := m.restartTerminal()
+	msg, ok := cmd().(terminalRebuiltMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("rebuild msg = %#v", msg)
+	}
+
+	gotHelper, err := os.ReadFile(helperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotHelper) != origHelper {
+		t.Fatalf("worktree rebuild overwrote shared brood-dev helper: got %q, want %q", string(gotHelper), origHelper)
 	}
 }
