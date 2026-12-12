@@ -43,6 +43,24 @@ defmodule Brood.Server.OnboardingTest do
     assert stamp != ""
   end
 
+  test "curation needs affirmative, readable consent for this feature version", %{dir: dir} do
+    alias Brood.Server.Curator
+    original = Application.fetch_env!(:brood_server, :curator)
+    on_exit(fn -> Application.put_env(:brood_server, :curator, original) end)
+    Application.put_env(:brood_server, :curator, true)
+
+    refute Curator.enabled?()
+    :ok = Onboarding.decide(:curator, true, true)
+    assert Curator.enabled?()
+    :ok = Onboarding.decide(:curator, false, false)
+    refute Curator.enabled?()
+
+    for contents <- ["{", ~s({"version":0,"enabled":true}), ~s({"version":1,"enabled":"true"})] do
+      File.write!(Path.join(dir, "onboarding-curator.json"), contents)
+      refute Curator.enabled?()
+    end
+  end
+
   test "complete is idempotent and keeps the original stamp" do
     assert :ok = Onboarding.complete()
     {:ok, first} = File.read(Onboarding.path())

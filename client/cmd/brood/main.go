@@ -116,6 +116,7 @@ func main() {
 		backend.Close()
 		os.Exit(code)
 	}
+	ensureCuratorConsent(backend, os.Stderr, firstRunPrompts)
 	if code := ensureWorkspaceTrust(backend.scope, os.Stdin, os.Stderr); code != 0 {
 		backend.Close()
 		os.Exit(code)

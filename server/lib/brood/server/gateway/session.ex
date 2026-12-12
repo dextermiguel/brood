@@ -24,6 +24,7 @@ defmodule Brood.Server.Gateway.Session do
       if authenticated?, do: nil, else: Process.send_after(self(), :authentication_timeout, 5_000)
 
     state = %{
+      local?: authenticated?,
       authenticated?: authenticated?,
       token_digest: token_digest,
       connection_id: connection_id(),
@@ -149,6 +150,7 @@ defmodule Brood.Server.Gateway.Session do
 
   defp handle_message(%{"type" => "request", "id" => id} = request, state) do
     session = self()
+    request = Map.put(request, :local_transport, state.local?)
     scope = state.root
 
     Task.start(fn ->

@@ -174,6 +174,7 @@ type model struct {
 	modelPickerFromSettings bool
 	showSettings            bool
 	settingsSelected        int
+	curatorPanel            curatorPanel
 	channels                []channelSummary
 	channelEditing          bool
 	channelName             string

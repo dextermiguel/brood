@@ -834,6 +834,29 @@ defmodule Brood.Server.Dispatch do
     end
   end
 
+  defp dispatch(%{"id" => id, "method" => method} = request, server)
+       when method in ["curator.get", "curator.set"] do
+    result =
+      case {request[:local_transport], method, request["params"]} do
+        {true, "curator.get", _} ->
+          %{curator: Brood.Server.Curator.status(agent_id(request))}
+
+        {true, "curator.set", %{"enabled" => enabled} = params} when is_boolean(enabled) ->
+          case Agents.set_curator(enabled, params["onboarding"] == true) do
+            :ok -> %{curator: Brood.Server.Curator.status(agent_id(request))}
+            {:error, reason} -> %{error: reason}
+          end
+
+        {true, _, _} ->
+          %{error: "invalid curator decision"}
+
+        _ ->
+          %{error: "local connection required"}
+      end
+
+    send(server, {:response, id, result})
+  end
+
   defp dispatch(%{"id" => id, "method" => "onboarding.complete"}, server) do
     case Onboarding.complete() do
       :ok -> send(server, {:response, id, %{onboarded: true, onboarding: Onboarding.status()}})

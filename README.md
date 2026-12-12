@@ -124,6 +124,23 @@ Scheduler.watch("ci", "gh run list -L1 --json conclusion -q '.[0].conclusion'",
 Brood.prune(keep_last: 6)
 ```
 
+### Optional automatic memory reviews
+
+Automatic memory reviews are off by default. The local terminal asks once
+during setup or, for existing installations, at the next interactive launch.
+Press Enter to keep reviews off. Headless and remote sessions don't prompt.
+
+Enabling reviews applies to all agents on this daemon, including agents using
+other providers. When an agent is idle, Brood sends its `SOUL.md` and recent
+transcript excerpts (including tool output) to Codex. The review uses your
+Codex allowance and has no tools. Brood validates proposed changes before
+updating the curated section. Only accepted edits produce a **✎ memory updated**
+note; a review can finish without changing anything.
+
+Use **/settings → Memory** to check the current agent's review status or turn
+off reviews and cancel pending work. Status resets when the agent process
+restarts. Turning reviews off does not delete memories or disable manual edits.
+
 ## Architecture
 
 ```mermaid

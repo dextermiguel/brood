@@ -14,6 +14,7 @@ const (
 	settingsPermissionMode = iota
 	settingsAllowOutsideWorkdir
 	settingsCompactRatio
+	settingsCurator
 	settingsShowThinking
 	settingsProviderAccounts
 	settingsGateway
@@ -70,6 +71,9 @@ type settingsData struct {
 }
 
 func (m model) settingsData() settingsData {
+	if m.settingsSelected == settingsCurator && m.remoteGateway() {
+		m.settingsSelected = settingsGateway
+	}
 	title := "Settings"
 	if m.backend != nil && m.backend.firstRun {
 		title = "Welcome"
@@ -102,6 +106,9 @@ func (m model) settingsData() settingsData {
 	}
 	add(settingsLine{kind: settingsLineHeader, text: "memory"})
 	add(settingsLine{kind: settingsLineItem, index: settingsCompactRatio, label: "Auto-compact", detail: compactRatioDetail(m.defaultCompactRatio)})
+	if !m.remoteGateway() {
+		add(settingsLine{kind: settingsLineItem, index: settingsCurator, label: "Automatic curator", detail: "Configure & view status"})
+	}
 
 	add(settingsLine{kind: settingsLineBlank})
 	add(settingsLine{kind: settingsLineHeader, text: "display"})
@@ -175,7 +182,7 @@ func settingsFooterHint(selected int) string {
 		action = "enter cycle"
 	case settingsShowThinking, settingsAllowOutsideWorkdir:
 		action = "enter toggle"
-	case settingsGateway, settingsGatewayChange:
+	case settingsCurator, settingsGateway, settingsGatewayChange:
 		action = "enter configure"
 	case settingsGatewayUseLocal:
 		action = "enter switch"
@@ -268,6 +275,9 @@ func renderSettings(d settingsData) []string {
 }
 
 func (m model) settingsView() string {
+	if m.curatorPanel.open && !m.remoteGateway() {
+		return m.curatorView()
+	}
 	if m.gatewayEditing {
 		return m.gatewayEditView()
 	}
@@ -313,6 +323,15 @@ func settingsRow(selected bool, label, detail string, labelCol, width int) strin
 }
 
 func (m model) handleSettingsKey(msg tea.KeyMsg) (model, tea.Cmd) {
+	if m.curatorPanel.open && !m.remoteGateway() {
+		return m.handleCuratorKey(msg)
+	}
+	if m.remoteGateway() {
+		m.curatorPanel = curatorPanel{}
+		if m.settingsSelected == settingsCurator {
+			m.settingsSelected = settingsGateway
+		}
+	}
 	if m.gatewayEditing {
 		return m.handleGatewayEditKey(msg)
 	}
@@ -364,6 +383,8 @@ func (m model) handleSettingsKey(msg tea.KeyMsg) (model, tea.Cmd) {
 			return m, nil
 		}
 		switch m.settingsSelected {
+		case settingsCurator:
+			return m.requestCurator(nil)
 		case settingsCompactRatio:
 			next := nextCompactRatio(m.defaultCompactRatio)
 			m.defaultCompactRatio = next

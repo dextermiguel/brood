@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -319,6 +320,175 @@ func renderTypeSafeIntro(report *authReport) (string, bool) {
 	return out.String(), false
 }
 
+type curatorState struct {
+	Decided     bool    `json:"decided"`
+	Enabled     bool    `json:"enabled"`
+	LastSuccess *string `json:"last_success"`
+	LastError   *string `json:"last_error"`
+	NextRun     *string `json:"next_run"`
+	Running     bool    `json:"running"`
+}
+
+type curatorRPCResponse struct {
+	Curator *curatorState `json:"curator"`
+	Error   string        `json:"error"`
+}
+
+func fetchCuratorState(b *backend) (*curatorState, error) {
+	if b == nil || b.messages == nil {
+		return nil, fmt.Errorf("backend unavailable")
+	}
+	result, err := b.call("curator.get", nil, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var resp curatorRPCResponse
+	if err := json.Unmarshal(result, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("%s", resp.Error)
+	}
+	return resp.Curator, nil
+}
+
+func persistCuratorPreference(b *backend, enabled bool, onboarding bool) (*curatorState, error) {
+	params := map[string]any{"enabled": enabled}
+	if onboarding {
+		params["onboarding"] = true
+	}
+	result, err := b.call("curator.set", params, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var resp curatorRPCResponse
+	if err := json.Unmarshal(result, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("%s", resp.Error)
+	}
+	return resp.Curator, nil
+}
+
+func codexConfigured(report *authReport) bool {
+	if report == nil {
+		return false
+	}
+	status, ok := report.provider("codex")
+	return ok && status.Configured
+}
+
+func renderCuratorIntro(state *curatorState, auth *authReport) string {
+	var out strings.Builder
+	out.WriteString("\n" + setupTitleStyle.Render("Automatic memory curator") + " " + setupDimStyle.Render("(optional · off by default)") + "\n\n")
+	out.WriteString("  For all agents on this daemon, idle reviews use your Codex quota.\n")
+	out.WriteString("  Brood sends each agent's SOUL.md and recent transcript excerpts\n")
+	out.WriteString("  (including tool output) to Codex to suggest background memory edits.\n")
+	out.WriteString("  This is off by default; you can enable or disable it anytime in /settings.\n\n")
+
+	if auth != nil && !codexConfigured(auth) {
+		out.WriteString("  " + setupDimStyle.Render("Note: Codex is not signed in yet (`codex login` or `brood login codex`).") + "\n")
+	}
+
+	if state != nil && state.Decided {
+		status := "off"
+		if state.Enabled {
+			status = "enabled"
+		}
+		out.WriteString(fmt.Sprintf("  %s Automatic memory curator is currently %s.\n",
+			setupDimStyle.Render("•"),
+			status,
+		))
+	}
+	return out.String()
+}
+
+func warnIfCodexMissing(out io.Writer, auth *authReport) {
+	if auth == nil || codexConfigured(auth) {
+		return
+	}
+	fmt.Fprintln(out, "  "+setupDimStyle.Render("Warning: Codex is not configured yet — background curation will not run until you sign in with `codex login` or `brood login codex`."))
+}
+
+// ensureCuratorConsent asks interactive local users once (both first-run and
+// existing already-onboarded users) whether to opt in to the automatic memory
+// curator. Headless callers, remote daemons, already-decided users, and older
+// daemons that do not implement curator.get skip silently without blocking.
+func ensureCuratorConsent(b *backend, out io.Writer, prompts *promptReader) {
+	if b == nil || b.remote || !interactiveTerminal() {
+		return
+	}
+	state, err := fetchCuratorState(b)
+	if err != nil || state == nil || state.Decided {
+		return
+	}
+	if prompts == nil {
+		prompts = newPromptReader(os.Stdin)
+	}
+	promptCuratorUndecided(b, out, prompts, state)
+}
+
+func promptCuratorUndecided(b *backend, out io.Writer, prompts *promptReader, state *curatorState) {
+	fmt.Fprint(out, renderCuratorIntro(state, b.auth))
+	fmt.Fprint(out, "  Enable automatic memory curator? [y/N] ")
+	// EOF/Ctrl-D explicitly takes the safe default (OFF) and records the
+	// decision with onboarding:true so non-interactive-ish PTYs never repeat.
+	enabled := prompts.confirmDefaultNo()
+	saved, err := persistCuratorPreference(b, enabled, true)
+	if err != nil {
+		fmt.Fprintf(out, "  could not save memory curator preference: %v\n", err)
+		return
+	}
+	effective := enabled
+	if saved != nil {
+		effective = saved.Enabled
+	}
+	if effective {
+		fmt.Fprintln(out, "  "+setupOKStyle.Render("✓")+" Automatic memory curator enabled. Change anytime in /settings.")
+		warnIfCodexMissing(out, b.auth)
+	} else {
+		fmt.Fprintln(out, setupDimStyle.Render("  Skipped — automatic memory curator stays off. Enable anytime in /settings."))
+	}
+}
+
+func offerCuratorInSetup(b *backend, out io.Writer, prompts *promptReader, interactive bool) {
+	if b == nil || b.remote || !interactive {
+		return
+	}
+	state, err := fetchCuratorState(b)
+	if err != nil || state == nil {
+		return
+	}
+	if !state.Decided {
+		promptCuratorUndecided(b, out, prompts, state)
+		return
+	}
+	fmt.Fprint(out, renderCuratorIntro(state, b.auth))
+	if state.Enabled {
+		fmt.Fprint(out, "  Disable automatic memory curator? [y/N] ")
+		if !prompts.confirmDefaultNo() {
+			return
+		}
+		if _, err := persistCuratorPreference(b, false, false); err != nil {
+			fmt.Fprintf(out, "  could not save memory curator preference: %v\n", err)
+			return
+		}
+		fmt.Fprintln(out, setupDimStyle.Render("  Automatic memory curator disabled. Change anytime in /settings."))
+		return
+	}
+	fmt.Fprint(out, "  Enable automatic memory curator? [y/N] ")
+	if !prompts.confirmDefaultNo() {
+		return
+	}
+	if _, err := persistCuratorPreference(b, true, false); err != nil {
+		fmt.Fprintf(out, "  could not save memory curator preference: %v\n", err)
+		return
+	}
+	fmt.Fprintln(out, "  "+setupOKStyle.Render("✓")+" Automatic memory curator enabled. Change anytime in /settings.")
+	warnIfCodexMissing(out, b.auth)
+}
+
 func renderOnboardingSummary(openingTerminal bool) string {
 	var out strings.Builder
 	out.WriteString("\n" + setupRuleStyle.Render(setupRule) + "\n")
@@ -474,6 +644,8 @@ func runSetupDaemonSteps(b *backend, out io.Writer, prompts *promptReader, inter
 			fmt.Fprintln(out, setupDimStyle.Render("  Skipped — Brood will ask before risky actions (manual mode). Enable anytime with `brood login typesafe` or `brood setup`."))
 		}
 	}
+
+	offerCuratorInSetup(b, out, prompts, interactive)
 
 	if !b.onboarded {
 		if err := markOnboarded(b); err != nil {

@@ -238,6 +238,9 @@ defmodule Brood.Server.Agents do
     end
   end
 
+  def set_curator(enabled, onboarding) when is_boolean(enabled) and is_boolean(onboarding),
+    do: GenServer.call(@name, {:set_curator, enabled, onboarding}, :infinity)
+
   # Re-read install-wide context/handoff preferences into every live
   # conversation so a settings-page change updates the open transcript bar.
   def refresh_live_settings, do: GenServer.call(@name, :refresh_live_settings)
@@ -582,6 +585,25 @@ defmodule Brood.Server.Agents do
     end)
 
     {:noreply, state}
+  end
+
+  def handle_call({:set_curator, enabled, onboarding}, _from, state) do
+    result = Brood.Server.Onboarding.decide(:curator, enabled, onboarding)
+
+    if result == :ok do
+      Enum.each(state.agents, fn
+        {id, conversation} when is_pid(conversation) ->
+          case Registry.lookup(Brood.Server.AgentRegistry, {:curator, id}) do
+            [{pid, _}] -> send(pid, {:preference, Curator.enabled?()})
+            [] -> start_curator(id, conversation)
+          end
+
+        _ ->
+          :ok
+      end)
+    end
+
+    {:reply, result, state}
   end
 
   def handle_call(:refresh_live_settings, _from, state) do

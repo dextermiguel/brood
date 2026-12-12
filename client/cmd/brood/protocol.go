@@ -13,6 +13,10 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 	if (envelope.Type == "response" || (envelope.Type == "error" && envelope.ID != "")) && m.backend != nil {
 		request, _ = m.backend.takeRequest(envelope.ID)
 	}
+	if request.method == "curator.get" || request.method == "curator.set" {
+		m.receiveCurator(envelope, request)
+		return
+	}
 	if envelope.Type == "error" {
 		if request.method == "conversation.steer" {
 			m.rollbackOptimisticSteer()
@@ -33,6 +37,7 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 		m.status = envelope.Error
 		if envelope.Event == "backend.exited" || envelope.Event == "backend.restarting" || envelope.Error == "Elixir backend stopped" {
 			m.backendStopped = true
+			m.curatorPanel = curatorPanel{open: m.curatorPanel.open}
 			// Every agent process lived inside this BEAM. Invalidate cached live
 			// states so list/search overlays cannot advertise stale work.
 			for index := range m.agents {
@@ -894,6 +899,9 @@ func dropSettledLiveTools(history, tail []message) []message {
 // cancel response) re-appends history the screen already shows.
 func isPersistent(entry message) bool {
 	switch entry.role {
+	case "Memory":
+		// Legacy memory.updated notifications have no stored counterpart.
+		return entry.kind == "memory"
 	case "You", "Peer", "Sent", "Brood", "System", "ToolSuccess", "ToolFailure", "ToolCancelled":
 		return true
 	case "Reasoning":
