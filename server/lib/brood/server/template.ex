@@ -32,7 +32,9 @@ defmodule Brood.Server.Template do
     :effort => :effort,
     "effort" => :effort,
     :service_tier => :service_tier,
-    "service_tier" => :service_tier
+    "service_tier" => :service_tier,
+    :orchestrator => :orchestrator,
+    "orchestrator" => :orchestrator
   }
 
   @builtins %{
@@ -61,13 +63,14 @@ defmodule Brood.Server.Template do
     "orchestrator" => %{
       metadata: %{
         "name" => "orchestrator",
-        "description" => "Durable lane that receives user work and routes it to workers."
+        "description" => "Durable lane that receives user work and routes it to workers.",
+        "orchestrator" => true
       },
       prompt: """
       You are the durable orchestrator for this project. Receive the user's
-      work, spawn researcher or implementer workers from the template
-      registry, and return their results. Do not open a second owner for a
-      named lane.
+      work, delegate research, implementation, and reviews to workers from the
+      template registry, and synthesize their verified results. Do not
+      implement changes directly or open a second owner for a named lane.
       """
     },
     "curator" => %{
@@ -121,12 +124,8 @@ defmodule Brood.Server.Template do
 
   def load(id, root_dir) when is_binary(id) and is_binary(root_dir) do
     with true <- valid_id?(id),
-         dir <- Path.join(root_dir, id),
-         {:ok, contents} <- File.read(Path.join(dir, "metadata.json")),
-         {:ok, json} <- Jason.decode(contents),
-         metadata when is_map(metadata) <- validate(json),
-         {:ok, prompt} <- read_prompt(dir) do
-      {:ok, Map.merge(metadata, %{id: id, prompt: prompt})}
+         {:ok, template} <- load_from(Path.join(root_dir, id), id) do
+      {:ok, template}
     else
       _ -> {:error, "unknown or invalid template"}
     end
@@ -140,7 +139,9 @@ defmodule Brood.Server.Template do
   When the template already exists, only fields present in `attrs` are updated;
   omitted fields (including unknown user-added metadata keys and `TEMPLATE.md`)
   keep their existing values. Passing `nil` or `""` for optional routing fields
-  (`:provider`, `:model`, `:effort`, `:service_tier`) clears them. `provider`
+  (`:provider`, `:model`, `:effort`, `:service_tier`) clears them; pass a
+  boolean for `:orchestrator` (or `nil` to clear the override, restoring the
+  built-in default on built-in templates such as `"orchestrator"`). `provider`
   and `model` must be set or cleared together.
   """
   def save(id, attrs, root_dir \\ root())
@@ -236,6 +237,12 @@ defmodule Brood.Server.Template do
         {:description, value}, acc ->
           Map.put(acc, "description", value)
 
+        {:orchestrator, nil}, acc ->
+          Map.delete(acc, "orchestrator")
+
+        {:orchestrator, value}, acc when is_boolean(value) ->
+          Map.put(acc, "orchestrator", value)
+
         {key, value}, acc when value in [nil, ""] ->
           Map.delete(acc, Atom.to_string(key))
 
@@ -299,7 +306,7 @@ defmodule Brood.Server.Template do
           AgentMetadata.update(
             agent_id,
             template
-            |> Map.take([:name, :description, :service_tier])
+            |> Map.take([:name, :description, :service_tier, :orchestrator])
             |> Map.put(:template, template.id)
             |> Map.put(:description_from_template, from_template?)
           )
@@ -338,7 +345,16 @@ defmodule Brood.Server.Template do
   defp summary(root_dir, id) do
     case load_from(Path.join(root_dir, id), id) do
       {:ok, t} ->
-        Map.take(t, [:id, :name, :description, :provider, :model, :effort, :service_tier])
+        Map.take(t, [
+          :id,
+          :name,
+          :description,
+          :provider,
+          :model,
+          :effort,
+          :service_tier,
+          :orchestrator
+        ])
 
       _ ->
         nil
@@ -348,7 +364,7 @@ defmodule Brood.Server.Template do
   defp load_from(dir, id) do
     with {:ok, contents} <- File.read(Path.join(dir, "metadata.json")),
          {:ok, json} <- Jason.decode(contents),
-         metadata when is_map(metadata) <- validate(json),
+         metadata when is_map(metadata) <- validate(json, id),
          {:ok, prompt} <- read_prompt(dir) do
       {:ok, Map.merge(metadata, %{id: id, prompt: prompt})}
     end
@@ -364,7 +380,10 @@ defmodule Brood.Server.Template do
 
   # Only fields the template explicitly sets carry into the agent: a template
   # without model settings leaves the user's persisted model defaults intact.
-  defp validate(json) when is_map(json) do
+  # Built-in templates (e.g. "orchestrator") fall back to their built-in
+  # orchestrator default when metadata.json omits the key so existing
+  # installations inherit the default unless explicitly set to false.
+  defp validate(json, id) when is_map(json) do
     metadata =
       for {key, atom} <- @allowed,
           is_binary(json[key]),
@@ -372,12 +391,31 @@ defmodule Brood.Server.Template do
           into: %{},
           do: {atom, json[key]}
 
-    if is_binary(json["name"]) and json["name"] != "",
-      do: Map.put(metadata, :name, json["name"]),
-      else: metadata
+    metadata =
+      if is_binary(json["name"]) and json["name"] != "",
+        do: Map.put(metadata, :name, json["name"]),
+        else: metadata
+
+    case json["orchestrator"] do
+      value when is_boolean(value) ->
+        Map.put(metadata, :orchestrator, value)
+
+      _ ->
+        case builtin_orchestrator_default(id) do
+          value when is_boolean(value) -> Map.put(metadata, :orchestrator, value)
+          nil -> metadata
+        end
+    end
   end
 
-  defp validate(_), do: nil
+  defp validate(_, _), do: nil
+
+  defp builtin_orchestrator_default(id) do
+    case Map.get(@builtins, id) do
+      %{metadata: %{"orchestrator" => value}} when is_boolean(value) -> value
+      _ -> nil
+    end
+  end
 
   defp normalize_save_attrs(attrs) when is_map(attrs),
     do: normalize_save_pairs(Map.to_list(attrs))
@@ -393,8 +431,15 @@ defmodule Brood.Server.Template do
   defp normalize_save_pairs(pairs) do
     Enum.reduce_while(pairs, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
       case Map.fetch(@save_keys, key) do
-        {:ok, atom_key} -> {:cont, {:ok, Map.put(acc, atom_key, value)}}
-        :error -> {:halt, {:error, "unknown template field: #{inspect(key)}"}}
+        {:ok, atom_key} ->
+          if Map.has_key?(acc, atom_key) do
+            {:halt, {:error, "duplicate template field: #{atom_key}"}}
+          else
+            {:cont, {:ok, Map.put(acc, atom_key, value)}}
+          end
+
+        :error ->
+          {:halt, {:error, "unknown template field: #{inspect(key)}"}}
       end
     end)
   end
@@ -409,6 +454,8 @@ defmodule Brood.Server.Template do
   end
 
   defp validate_save_field(:prompt, nil), do: {:error, "invalid value for prompt"}
+  defp validate_save_field(:orchestrator, value) when is_boolean(value) or is_nil(value), do: :ok
+  defp validate_save_field(:orchestrator, _value), do: {:error, "invalid value for orchestrator"}
   defp validate_save_field(_key, nil), do: :ok
   defp validate_save_field(_key, ""), do: :ok
 

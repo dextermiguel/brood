@@ -749,10 +749,41 @@ func (m model) handleAgentSearchKey(msg tea.KeyMsg) (model, tea.Cmd) {
 	return m, cmd
 }
 
+// activeSubagentAncestors returns the ids of every agent with a running or
+// compacting (non-archived) subagent anywhere below it. It reads the whole roster, so the
+// answer is the same whether workers are shown or hidden in the list. The
+// ParentID walk is guarded against self-links and cycles.
+func (m model) activeSubagentAncestors() map[string]bool {
+	parents := make(map[string]string, len(m.agents))
+	for _, agent := range m.agents {
+		// Only subagent links count as delegation; other lineage (forks,
+		// handoffs) must not propagate a worker's activity.
+		if agent.Subagent && agent.ParentID != "" {
+			parents[agent.ID] = agent.ParentID
+		}
+	}
+	ancestors := map[string]bool{}
+	for _, agent := range m.agents {
+		if !agent.Subagent || agent.ParentID == "" || agent.Archived {
+			continue
+		}
+		if agent.Status != "running" && agent.Status != "compacting" {
+			continue
+		}
+		seen := map[string]bool{agent.ID: true}
+		for id := agent.ParentID; id != "" && !seen[id]; id = parents[id] {
+			seen[id] = true
+			ancestors[id] = true
+		}
+	}
+	return ancestors
+}
+
 func (m model) agentSearchView() string {
 	now := time.Now()
 	d := agentListData{width: m.listWidth()}
 	entries := m.agentSearchEntries()
+	delegated := m.activeSubagentAncestors()
 	for _, index := range entries {
 		agent := m.agents[index]
 		label := agent.Name
@@ -770,6 +801,8 @@ func (m model) agentSearchView() string {
 			detail:   agentDetailLabel(agent),
 			worktree: worktreeLabel(agent),
 			activity: agentActivityLabel(agent, now),
+
+			subagentWorking: delegated[agent.ID],
 		}
 		if row.selected {
 			d.selectedRow = len(d.lines)

@@ -355,6 +355,7 @@ defmodule Brood.Server.TelegramTest do
         agent_id: "telegram-agent",
         conversation: %{
           messages: [
+            %{role: "system", kind: "compaction", text: "✂ Context compacted · older"},
             %{role: "user", kind: "summary", text: "## Compacted conversation summary"},
             %{
               role: "system",
@@ -367,7 +368,7 @@ defmodule Brood.Server.TelegramTest do
     })
 
     assert_receive {:telegram_request, "sendMessage", %{chat_id: 456, text: done_text}}
-    assert done_text =~ "✂ Context compacted"
+    assert done_text =~ "92% → 12%"
     assert :sys.get_state(bot).pending_compaction_agent_id == nil
   end
 

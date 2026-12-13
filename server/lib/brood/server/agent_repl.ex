@@ -691,7 +691,24 @@ defmodule Brood.Server.AgentRepl do
   @output_poll_ms 250
 
   @impl true
-  def handle_call({:eval, source, on_output, eval_options}, from, state) do
+  def handle_call({:eval, source, on_output, eval_options}, {caller, _tag} = from, state) do
+    if caller_dead?(caller) do
+      {:noreply, state}
+    else
+      handle_eval_call(source, on_output, eval_options, from, state)
+    end
+  end
+
+  def handle_call({:pre_classify, candidates, eval_options}, _from, state) do
+    options =
+      [agent_id: Process.get(:brood_agent_id)]
+      |> maybe_put(:request, Keyword.get(eval_options, :request, state.request))
+      |> Keyword.merge(Keyword.take(eval_options, [:on_event, :authorization_context]))
+
+    {:reply, authorize_many(candidates, state, options), state}
+  end
+
+  defp handle_eval_call(source, on_output, eval_options, from, state) do
     authorization_started_at = System.monotonic_time()
 
     options =
@@ -740,15 +757,6 @@ defmodule Brood.Server.AgentRepl do
     end
     |> note_lost_bindings()
     |> note_checkpoint_gaps()
-  end
-
-  def handle_call({:pre_classify, candidates, eval_options}, _from, state) do
-    options =
-      [agent_id: Process.get(:brood_agent_id)]
-      |> maybe_put(:request, Keyword.get(eval_options, :request, state.request))
-      |> Keyword.merge(Keyword.take(eval_options, [:on_event, :authorization_context]))
-
-    {:reply, authorize_many(candidates, state, options), state}
   end
 
   defp authorize_many([], _state, _options), do: []
@@ -977,13 +985,11 @@ defmodule Brood.Server.AgentRepl do
         send(parent, {ref, result, Process.get(:brood_eval_attachments, [])})
       end)
 
-    # Conversation cancellation brutally kills the inference task while it is
-    # blocked in AgentRepl.eval/3. A GenServer cannot handle a cancellation
-    # message while this call is active, so an independent watcher observes
-    # that caller and kills the actual eval worker immediately. This also
-    # closes ports owned by the worker (for example System.cmd), rather than
-    # merely abandoning the tool call until its normal timeout.
-    watcher = watch_caller(caller, worker)
+    # Monitor the caller directly inside await_eval so conversation cancellation
+    # or a disconnected ReplBridge client kills the eval worker immediately,
+    # closes any ports it owns (e.g. System.cmd), discards partial bindings, and
+    # unblocks the next queued eval without writing a bogus failed script.
+    caller_monitor = Process.monitor(caller)
 
     # A locked eval has no deadline until it holds the lock: the worker signals
     # acquisition and the budget starts there. Queueing is bounded separately
@@ -991,12 +997,21 @@ defmodule Brood.Server.AgentRepl do
     deadline = :infinity
 
     {outcome, attachments} =
-      case await_eval(ref, monitor, worker, capture, on_output, 0, deadline, state.eval_timeout) do
+      case await_eval(
+             ref,
+             monitor,
+             worker,
+             caller_monitor,
+             caller,
+             capture,
+             on_output,
+             0,
+             deadline,
+             state.eval_timeout
+           ) do
         {:done, result, seen} -> {{:done, result}, seen}
         other -> {other, []}
       end
-
-    send(watcher, :eval_finished)
 
     reply =
       case outcome do
@@ -1049,6 +1064,19 @@ defmodule Brood.Server.AgentRepl do
         {:done, {:error, :source_retained, _kind, reason}} ->
           _output = read_and_close(capture)
           {:reply, {:error, bound_output(reason)}, state}
+
+        {:caller_down, _reason} ->
+          Process.exit(worker, :kill)
+
+          receive do
+            {:DOWN, ^monitor, :process, ^worker, _down_reason} -> :ok
+          after
+            1_000 -> Process.demonitor(monitor, [:flush])
+          end
+
+          flush_eval_messages(ref)
+          _output = read_and_close(capture)
+          {:noreply, state}
 
         {:down, reason} ->
           _output = read_and_close(capture)
@@ -1103,6 +1131,8 @@ defmodule Brood.Server.AgentRepl do
   defp put_eval_attachments({:reply, payload, state}, attachments),
     do: {:reply, payload, Map.put(state, :eval_attachments, List.wrap(attachments))}
 
+  defp put_eval_attachments({:noreply, state}, _attachments), do: {:noreply, state}
+
   defp emit_denied_eval_stop(started_at, kind, message) do
     :telemetry.execute(
       [:brood, :eval, :stop],
@@ -1155,6 +1185,7 @@ defmodule Brood.Server.AgentRepl do
   defp eval_status({:done, {:error, :source_retained, :runtime_error, _reason}}, _reply),
     do: :runtime_error
 
+  defp eval_status({:caller_down, _reason}, _reply), do: :cancelled
   defp eval_status({:down, _reason}, _reply), do: :crashed
   defp eval_status(:timeout, {:reply, {:ok, _output}, _state}), do: :detached
   defp eval_status(:timeout, _reply), do: :timeout
@@ -1255,18 +1286,17 @@ defmodule Brood.Server.AgentRepl do
     output
   end
 
-  defp watch_caller(caller, worker) do
-    spawn(fn ->
-      monitor = Process.monitor(caller)
+  defp caller_dead?(pid) when is_pid(pid) and node(pid) == node(), do: not Process.alive?(pid)
+  defp caller_dead?(_pid), do: false
 
-      receive do
-        :eval_finished ->
-          Process.demonitor(monitor, [:flush])
-
-        {:DOWN, ^monitor, :process, ^caller, _reason} ->
-          Process.exit(worker, :kill)
-      end
-    end)
+  defp flush_eval_messages(ref) do
+    receive do
+      {^ref, _result} -> flush_eval_messages(ref)
+      {^ref, _result, _attachments} -> flush_eval_messages(ref)
+      {:lock_acquired, ^ref} -> flush_eval_messages(ref)
+    after
+      0 -> :ok
+    end
   end
 
   # The deadline measures how long the eval *runs*, not how long it waited for
@@ -1281,7 +1311,18 @@ defmodule Brood.Server.AgentRepl do
     System.monotonic_time(:millisecond) + timeout
   end
 
-  defp await_eval(ref, monitor, worker, capture, on_output, emitted, deadline, timeout) do
+  defp await_eval(
+         ref,
+         monitor,
+         worker,
+         caller_monitor,
+         caller,
+         capture,
+         on_output,
+         emitted,
+         deadline,
+         timeout
+       ) do
     remaining =
       case deadline do
         :infinity -> :infinity
@@ -1289,22 +1330,23 @@ defmodule Brood.Server.AgentRepl do
       end
 
     if remaining != :infinity and remaining <= 0 do
+      Process.demonitor(caller_monitor, [:flush])
       :timeout
     else
       receive do
         {^ref, result, attachments} when is_list(attachments) ->
-          Process.demonitor(monitor, [:flush])
-          {:done, result, attachments}
+          finalize_eval_result(monitor, caller_monitor, caller, result, attachments)
 
         {^ref, result} ->
-          Process.demonitor(monitor, [:flush])
-          {:done, result, []}
+          finalize_eval_result(monitor, caller_monitor, caller, result, [])
 
         {:lock_acquired, ^ref} ->
           await_eval(
             ref,
             monitor,
             worker,
+            caller_monitor,
+            caller,
             capture,
             on_output,
             emitted,
@@ -1312,13 +1354,49 @@ defmodule Brood.Server.AgentRepl do
             timeout
           )
 
+        {:DOWN, ^caller_monitor, :process, ^caller, reason} ->
+          {:caller_down, reason}
+
         {:DOWN, ^monitor, :process, ^worker, reason} ->
+          Process.demonitor(caller_monitor, [:flush])
           {:down, reason}
       after
         min(@output_poll_ms, remaining) ->
           emitted = emit_new_output(capture, on_output, emitted)
-          await_eval(ref, monitor, worker, capture, on_output, emitted, deadline, timeout)
+
+          await_eval(
+            ref,
+            monitor,
+            worker,
+            caller_monitor,
+            caller,
+            capture,
+            on_output,
+            emitted,
+            deadline,
+            timeout
+          )
       end
+    end
+  end
+
+  # Check whether the caller already died before committing bindings/state from
+  # a worker result that raced with caller exit. Keep the worker monitor active
+  # on :caller_down so evaluate/5 reaps it cleanly without waiting for timeout.
+  defp finalize_eval_result(monitor, caller_monitor, caller, result, attachments) do
+    receive do
+      {:DOWN, ^caller_monitor, :process, ^caller, reason} ->
+        {:caller_down, reason}
+    after
+      0 ->
+        Process.demonitor(caller_monitor, [:flush])
+
+        if caller_dead?(caller) do
+          {:caller_down, :noproc}
+        else
+          Process.demonitor(monitor, [:flush])
+          {:done, result, attachments}
+        end
     end
   end
 
@@ -1371,6 +1449,8 @@ defmodule Brood.Server.AgentRepl do
   # One session-level notice, plus best-effort attribution on any later eval
   # that trips over a specific lost name. Applied to the reply rather than
   # inside the error formatter so it composes with other diagnostics.
+  defp note_lost_bindings({:noreply, state}), do: {:noreply, state}
+
   defp note_lost_bindings({:reply, reply, %{lost_bindings: []} = state}),
     do: {:reply, reply, state}
 
@@ -1429,6 +1509,8 @@ defmodule Brood.Server.AgentRepl do
   # gone on the next session, after the value was unrecoverable. This reports it
   # at checkpoint time instead, while the session still holds the term and can
   # still convert it to something the codec accepts.
+  defp note_checkpoint_gaps({:noreply, state}), do: {:noreply, state}
+
   defp note_checkpoint_gaps({:reply, reply, state}) do
     case Process.delete(:brood_checkpoint_gap) do
       {:error, reason} ->

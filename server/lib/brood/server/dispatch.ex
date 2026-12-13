@@ -32,7 +32,18 @@ defmodule Brood.Server.Dispatch do
     dispatch(request, self())
 
     receive do
-      {:response, ^id, result} -> result
+      # Action replies (send, cancel, model change, etc.) are snapshots too.
+      # Never replace an open client timeline with only the inference segment.
+      {:response, ^id, %{conversation: %{messages: [_ | _]} = conversation} = result}
+      when not is_map_key(conversation, :history_total) ->
+        %{
+          result
+          | conversation:
+              conversation |> ConversationRead.for_display() |> ConversationRead.transport()
+        }
+
+      {:response, ^id, result} ->
+        result
     end
   end
 
@@ -554,7 +565,8 @@ defmodule Brood.Server.Dispatch do
             %{agent_id: agent, woke?: false}
           )
 
-          {:ok, window_conversation(conversation, request["params"])}
+          {:ok,
+           window_conversation(ConversationRead.for_display(conversation), request["params"])}
 
         other ->
           other
@@ -1209,7 +1221,8 @@ defmodule Brood.Server.Dispatch do
   end
 
   defp search_agent_messages(agent, query) do
-    {:ok, messages} = ConversationStore.load(agent.id)
+    {:ok, active} = ConversationStore.load(agent.id)
+    %{messages: messages} = ConversationRead.for_display(%{agent_id: agent.id, messages: active})
     needle = String.downcase(query)
 
     messages
@@ -1252,8 +1265,7 @@ defmodule Brood.Server.Dispatch do
     do: send(server, {:response, id, %{error: reason}})
 
   # conversation.get may ask for a newest-N window so the terminal can paint
-  # immediately. Omitting limit keeps the full transcript (internal callers,
-  # older clients). `before` skips that many newest messages so a later page
+  # immediately. Omitting limit keeps as many rows as fit in a single frame. `before` skips that many newest messages so a later page
   # can walk older history.
   def window_conversation(conversation, params) when is_map(conversation) do
     messages = Map.get(conversation, :messages) || []
@@ -1274,22 +1286,8 @@ defmodule Brood.Server.Dispatch do
           {Enum.slice(messages, start, take), start}
       end
 
-    bounded_page = Enum.map(page, &bound_message_diff/1)
-
-    conversation
-    |> Map.put(:messages, bounded_page)
-    |> Map.put(:history_total, total)
-    |> Map.put(:history_omitted, omitted)
-    |> Map.put(:has_more, omitted > 0)
+    ConversationRead.bound_page(conversation, page, omitted, total)
   end
-
-  defp bound_message_diff(%{diff: [_ | _] = diff} = message),
-    do: %{message | diff: Brood.Server.WorktreeDiff.cap_diff(diff)}
-
-  defp bound_message_diff(%{"diff" => [_ | _] = diff} = message),
-    do: %{message | "diff" => Brood.Server.WorktreeDiff.cap_diff(diff)}
-
-  defp bound_message_diff(message), do: message
 
   defp window_int(params, "limit" = key) when is_map(params) do
     parse_window_int(Map.get(params, key) || Map.get(params, :limit))

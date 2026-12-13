@@ -52,6 +52,133 @@ defmodule Brood.Server.ConversationStore do
   def append_compact(agent_id \\ @default_agent),
     do: append(agent_id, %{event: "conversation.compact", at: now()})
 
+  @doc """
+  Prepends archived rows for display only. The caller supplies the authoritative
+  active segment, including any changes not reflected in the journal.
+  """
+  def with_history(agent_id, messages) do
+    {latest, older} =
+      path(agent_id)
+      |> File.stream!(:line)
+      |> Enum.reduce({[], []}, fn line, {rows, older} = acc ->
+        case Jason.decode(line) do
+          {:ok, %{"event" => "conversation.reset"}} ->
+            {[], []}
+
+          {:ok, %{"event" => "conversation.compact"} = event} ->
+            {[], [{rows, event["retained_count"]} | older]}
+
+          {:ok, %{"event" => "message"} = event} ->
+            {replay_message(event, rows), older}
+
+          _ ->
+            acc
+        end
+      end)
+
+    latest = Enum.reverse(latest)
+    {history, current} = find_segment(older, latest, boundary_key(messages)) || {older, latest}
+    prepend_history(history, current, tag_summary(messages, history))
+  rescue
+    File.Error -> messages
+  end
+
+  # The journal can advance after the snapshot was taken. Start at the
+  # newest matching boundary, even if the next compact is only partly written.
+  defp find_segment(_, _, nil), do: nil
+
+  defp find_segment(older, current, key) do
+    case {boundary_key(current), older} do
+      {^key, _} -> {older, current}
+      {_, [{rows, _} | rest]} -> find_segment(rest, Enum.reverse(rows), key)
+      _ -> nil
+    end
+  end
+
+  defp boundary_key([summary, %{kind: "compaction"} = marker | _]) do
+    if Brood.Server.Compaction.summary_row?(summary),
+      do: {summary.text, marker.text}
+  end
+
+  defp boundary_key(_), do: nil
+
+  # Work backwards: the retained tail belongs after the next boundary, not
+  # before it as well. Compare adjacent *journal* segments, not live rows
+  # which may have been pruned or enriched since they were written.
+  # Only synthesize a legacy kind immediately after a recorded compact.
+  # A user quoting the summary header elsewhere is still an ordinary user.
+  defp tag_summary([head | tail] = rows, [_ | _]) do
+    if Brood.Server.Compaction.summary_row?(head),
+      do: [Map.put(head, :kind, "summary") | tail],
+      else: rows
+  end
+
+  defp tag_summary(rows, _), do: rows
+
+  defp prepend_history([], _next, messages), do: messages
+
+  defp prepend_history([{rows, retained} | older], next, messages) do
+    previous = Enum.reverse(rows)
+    boundary = next |> Enum.take(2) |> Enum.take_while(&boundary?/1)
+    copies = Enum.drop(next, length(boundary))
+
+    count =
+      if is_integer(retained) and retained >= 0 do
+        if retained <= length(copies) and retained <= length(previous), do: retained, else: 0
+      else
+        legacy_overlap(previous, boundary, copies)
+      end
+
+    archive = rows |> Enum.drop(count) |> Enum.reverse() |> tag_summary(older)
+    prepend_history(older, previous, archive ++ messages)
+  end
+
+  defp boundary?(%{kind: "compaction"}), do: true
+  defp boundary?(row), do: Brood.Server.Compaction.summary_row?(row)
+
+  # Old markers record how many rows were summarized. This disambiguates
+  # repeated turns and rows whose timestamp was generated afresh on append.
+  defp legacy_overlap(previous, boundary, copies) do
+    with %{text: text} when is_binary(text) <-
+           Enum.find(boundary, &match?(%{kind: "compaction"}, &1)),
+         [_, dropped] <- Regex.run(~r/summarized (\d+) messages/, text) do
+      tail = Enum.drop(previous, String.to_integer(dropped))
+
+      if length(tail) <= length(copies) and
+           Enum.zip_reduce(tail, copies, true, fn a, b, matches ->
+             matches and Map.delete(a, :at) == Map.delete(b, :at)
+           end) do
+        length(tail)
+      else
+        matching_tail(previous, copies)
+      end
+    else
+      _ -> matching_tail(previous, copies)
+    end
+  end
+
+  # For older journals lacking a dropped count, require a contiguous match
+  # (including timestamps), never global deduplication by message text.
+  defp matching_tail([], _copies), do: 0
+  defp matching_tail(_previous, []), do: 0
+
+  defp matching_tail([row | rest] = previous, [row | _] = copies) do
+    if List.starts_with?(copies, previous),
+      do: length(previous),
+      else: matching_tail(rest, copies)
+  end
+
+  defp matching_tail([_ | rest], copies), do: matching_tail(rest, copies)
+
+  def append_compact(agent_id, retained_count)
+      when is_integer(retained_count) and retained_count >= 0,
+      do:
+        append(agent_id, %{
+          event: "conversation.compact",
+          retained_count: retained_count,
+          at: now()
+        })
+
   def append_metadata(metadata, agent_id) when is_map(metadata),
     do: append(agent_id, %{event: "conversation.metadata", metadata: metadata, at: now()})
 
@@ -466,26 +593,7 @@ defmodule Brood.Server.ConversationStore do
           acc
       end
 
-    case event do
-      %{"role" => "tool"} ->
-        %{acc | messages: [tool_message(event) | acc.messages]}
-
-      %{"role" => role, "text" => text} ->
-        msg =
-          restore_message(
-            role,
-            text,
-            event["attachments"],
-            event["kind"],
-            event["mention_context"],
-            event["at"]
-          )
-
-        %{acc | messages: [msg | acc.messages]}
-
-      _ ->
-        acc
-    end
+    %{acc | messages: replay_message(event, acc.messages)}
   end
 
   defp fold_replay_event(_event, acc), do: acc
@@ -508,7 +616,6 @@ defmodule Brood.Server.ConversationStore do
     "orchestrator" => :orchestrator,
     "pending_question" => :pending_question,
     "pending_secret" => :pending_secret,
-    "pending_compact_focus" => :pending_compact_focus,
     "projection" => :projection
   }
 
@@ -683,27 +790,17 @@ defmodule Brood.Server.ConversationStore do
 
   defp replay(contents) do
     contents
-    |> String.split("\n", trim: true)
+    |> String.split("
+",
+      trim: true
+    )
     |> Enum.reduce([], fn line, messages ->
       case Jason.decode(line) do
         {:ok, %{"event" => event}} when event in ["conversation.reset", "conversation.compact"] ->
           []
 
-        {:ok, %{"event" => "message", "role" => "tool"} = event} ->
-          [tool_message(event) | messages]
-
-        {:ok, %{"event" => "message", "role" => role, "text" => text} = event} ->
-          [
-            restore_message(
-              role,
-              text,
-              event["attachments"],
-              event["kind"],
-              event["mention_context"],
-              event["at"]
-            )
-            | messages
-          ]
+        {:ok, %{"event" => "message"} = event} ->
+          replay_message(event, messages)
 
         _ ->
           messages
@@ -711,6 +808,25 @@ defmodule Brood.Server.ConversationStore do
     end)
     |> Enum.reverse()
   end
+
+  defp replay_message(%{"role" => "tool"} = event, messages),
+    do: [tool_message(event) | messages]
+
+  defp replay_message(%{"role" => role, "text" => text} = event, messages) do
+    [
+      restore_message(
+        role,
+        text,
+        event["attachments"],
+        event["kind"],
+        event["mention_context"],
+        event["at"]
+      )
+      | messages
+    ]
+  end
+
+  defp replay_message(_, messages), do: messages
 
   # Attachment metadata survives replay; absent attachments mean none. The
   # bytes themselves are hydrated lazily at provider-request time, so replay

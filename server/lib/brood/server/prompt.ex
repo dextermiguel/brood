@@ -405,12 +405,43 @@ defmodule Brood.Server.Prompt do
         id: id,
         name: meta.name,
         description: meta.description,
-        status: if(is_pid(pid), do: "idle", else: "inactive"),
+        status: live_status(id, pid),
         archived: meta.archived == true,
         pinned: meta.pinned == true,
         protected: meta[:protected] == true,
         project_root: meta[:project_root]
       }
+    end
+  end
+
+  # Read the lock-free LiveStatus registry, never the peer's GenServer: this
+  # runs inside a conversation turn and a call into another (or this)
+  # conversation can deadlock. LiveStatus only trusts an entry stamped with
+  # this exact live pid, so a crashed process's leftover row cannot lie.
+  defp live_status(id, pid) do
+    case current_pid(id, pid) do
+      live when is_pid(live) -> trusted_status(id, live)
+      _ -> "inactive"
+    end
+  end
+
+  # The Agents inventory caches pids, but AgentWorker restarts a crashed
+  # conversation independently. Prefer the registry's current pid (an ETS
+  # read, never a call) so a replacement is not reported inactive.
+  defp current_pid(id, cached) do
+    case Registry.lookup(Brood.Server.AgentRegistry, id) do
+      [{pid, _} | _] when is_pid(pid) -> pid
+      _ -> cached
+    end
+  catch
+    _, _ -> cached
+  end
+
+  defp trusted_status(id, pid) do
+    cond do
+      not Process.alive?(pid) -> "inactive"
+      status = Brood.Server.LiveStatus.status(id, pid) -> status
+      true -> "idle"
     end
   end
 
@@ -423,7 +454,7 @@ defmodule Brood.Server.Prompt do
   # only lists lanes that are live, pinned, protected, or this agent.
   defp roster_keep?(agent, self_id) do
     agent[:id] == self_id or agent[:protected] == true or agent[:pinned] == true or
-      agent[:status] in ["running", "idle"]
+      agent[:status] in ["running", "compacting", "idle"]
   end
 
   defp roster_sort_key(agent), do: String.downcase(agent[:name] || "")
@@ -558,6 +589,7 @@ defmodule Brood.Server.Prompt do
     provider = template_field(template, :provider)
     model = template_field(template, :model)
     effort = template_field(template, :effort)
+    orchestrator? = template_bool(template, :orchestrator)
 
     model_spec =
       cond do
@@ -575,6 +607,8 @@ defmodule Brood.Server.Prompt do
         {spec, eff} -> [spec, eff]
       end
 
+    parts = if orchestrator?, do: ["orchestrator" | parts], else: parts
+
     case parts do
       [] -> ""
       _ -> " [" <> Enum.join(parts, " · ") <> "]"
@@ -582,6 +616,13 @@ defmodule Brood.Server.Prompt do
   end
 
   defp template_routing_tag(_), do: ""
+
+  defp template_bool(template, key) do
+    case Map.get(template, key) do
+      val when is_boolean(val) -> val
+      _ -> Map.get(template, Atom.to_string(key)) == true
+    end
+  end
 
   defp template_field(template, key) do
     case Map.get(template, key) || Map.get(template, Atom.to_string(key)) do

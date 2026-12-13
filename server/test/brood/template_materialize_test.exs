@@ -280,6 +280,116 @@ defmodule Brood.Server.TemplateMaterializeTest do
     assert after_custom_edit[default_desc_id].description_from_template == false
   end
 
+  @tag :tmp_dir
+  test "Template.save manages boolean orchestrator flag, exposes it in index, and rejects invalid values",
+       %{tmp_dir: root} do
+    id = "lead-orch"
+
+    assert {:ok, created} =
+             Template.save(id, [description: "Lead orchestrator", orchestrator: true], root)
+
+    assert created.orchestrator == true
+    assert {:ok, loaded} = Template.load(id, root)
+    assert loaded.orchestrator == true
+
+    entry = Enum.find(Template.index(root), &(&1.id == id))
+    assert entry.orchestrator == true
+
+    # Subsequent partial update omitting :orchestrator preserves the existing flag.
+    assert {:ok, preserved} = Template.save(id, %{description: "Updated lead"}, root)
+    assert preserved.orchestrator == true
+
+    # Toggling to false persists explicit false in metadata.json and summary.
+    assert {:ok, disabled} = Template.save(id, %{"orchestrator" => false}, root)
+    assert disabled.orchestrator == false
+    assert Enum.find(Template.index(root), &(&1.id == id)).orchestrator == false
+
+    raw_disabled = Path.join([root, id, "metadata.json"]) |> File.read!() |> Jason.decode!()
+    assert raw_disabled["orchestrator"] == false
+
+    # Invalid values (including empty string) and duplicate mixed atom/string keys
+    # are rejected without mutating the file.
+    for invalid <- ["", "true", 123, %{}] do
+      assert {:error, _} = Template.save(id, %{orchestrator: invalid}, root)
+    end
+
+    for duplicate <- [
+          %{"orchestrator" => false, :orchestrator => ""},
+          %{"orchestrator" => true, :orchestrator => false},
+          %{"description" => "a", :description => "b"},
+          [orchestrator: true, orchestrator: false]
+        ] do
+      assert {:error, _} = Template.save(id, duplicate, root)
+    end
+
+    assert {:ok, still_false} = Template.load(id, root)
+    assert still_false.orchestrator == false
+
+    # Passing nil clears the field from metadata.json and loaded/indexed views.
+    assert {:ok, cleared} = Template.save(id, %{orchestrator: nil}, root)
+    refute Map.has_key?(cleared, :orchestrator)
+    refute Map.has_key?(Enum.find(Template.index(root), &(&1.id == id)), :orchestrator)
+
+    raw_cleared = Path.join([root, id, "metadata.json"]) |> File.read!() |> Jason.decode!()
+    refute Map.has_key?(raw_cleared, "orchestrator")
+
+    # Hand-edited non-boolean values in metadata.json are ignored on load.
+    meta_path = Path.join([root, id, "metadata.json"])
+    :ok = File.write(meta_path, Jason.encode!(Map.put(raw_cleared, "orchestrator", "yes")))
+    assert {:ok, sanitized} = Template.load(id, root)
+    refute Map.has_key?(sanitized, :orchestrator)
+  end
+
+  @tag :tmp_dir
+  test "built-in orchestrator template seeds with orchestrator: true while worker templates omit it",
+       %{tmp_dir: root} do
+    :ok = Template.ensure_builtins(root)
+
+    assert {:ok, orch} = Template.load("orchestrator", root)
+    assert orch.orchestrator == true
+
+    index = Map.new(Template.index(root), &{&1.id, &1})
+    assert index["orchestrator"].orchestrator == true
+    refute Map.has_key?(index["researcher"], :orchestrator)
+    refute Map.has_key?(index["implementer"], :orchestrator)
+  end
+
+  @tag :tmp_dir
+  test "legacy built-in orchestrator metadata defaults to orchestrator: true unless explicitly disabled",
+       %{tmp_dir: root} do
+    dir = Path.join(root, "orchestrator")
+    :ok = File.mkdir_p(dir)
+
+    :ok =
+      File.write(
+        Path.join(dir, "metadata.json"),
+        Jason.encode!(%{
+          "name" => "orchestrator",
+          "description" => "Legacy orchestrator metadata"
+        }) <> "\n"
+      )
+
+    :ok = File.write(Path.join(dir, "TEMPLATE.md"), "Legacy prompt.\n")
+
+    # ensure_builtins preserves existing directory, and load/index still default orchestrator: true.
+    :ok = Template.ensure_builtins(root)
+    assert {:ok, legacy} = Template.load("orchestrator", root)
+    assert legacy.orchestrator == true
+    assert Enum.find(Template.index(root), &(&1.id == "orchestrator")).orchestrator == true
+
+    # Explicitly saving orchestrator: false disables it.
+    assert {:ok, disabled} = Template.save("orchestrator", [orchestrator: false], root)
+    assert disabled.orchestrator == false
+    assert Enum.find(Template.index(root), &(&1.id == "orchestrator")).orchestrator == false
+
+    # Clearing the override with nil removes the JSON key and restores the built-in default (true).
+    assert {:ok, restored} = Template.save("orchestrator", [orchestrator: nil], root)
+    assert restored.orchestrator == true
+
+    raw = Path.join(dir, "metadata.json") |> File.read!() |> Jason.decode!()
+    refute Map.has_key?(raw, "orchestrator")
+  end
+
   test "Brood.template/1 is classified read-only safe while Brood.save_template/2 remains gated" do
     assert {:skip, _} = DangerClassifier.review(~s{Brood.template("researcher")})
 

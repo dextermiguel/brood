@@ -116,6 +116,7 @@ func (m *model) onToolStarted(envelope protocolMessage) {
 		}
 	}
 
+	m.incomingChars += utf8.RuneCountInString(envelope.Code) + utf8.RuneCountInString(envelope.Description)
 	m.messages = append(m.messages, message{role: "ToolRunning", toolID: envelope.CallID, toolName: envelope.Tool, code: envelope.Code, toolDescription: envelope.Description, startedAt: time.Now()})
 	m.refreshFollowingBottom()
 }
@@ -138,6 +139,7 @@ func (m *model) onToolCompleted(envelope protocolMessage) {
 		return
 	}
 	m.toolActivity = ""
+	matched := false
 	for index := range m.messages {
 		if (m.messages[index].role == "ToolRunning" || m.messages[index].role == "ToolStreaming") && m.messages[index].toolID == envelope.CallID {
 			started := m.messages[index].startedAt
@@ -155,8 +157,15 @@ func (m *model) onToolCompleted(envelope protocolMessage) {
 				description = envelope.Description
 			}
 			m.messages[index] = message{role: role, toolID: envelope.CallID, toolName: envelope.Tool, code: envelope.Code, body: envelope.Output, toolDescription: description, safetyState: safetyState, startedAt: started, duration: duration, filesChanged: envelope.FilesChanged, linesChanged: envelope.LinesChanged, diff: encodeDiffFiles(envelope.Diff)}
+			matched = true
 			break
 		}
+	}
+	if !matched {
+		m.incomingChars += utf8.RuneCountInString(envelope.Code) + utf8.RuneCountInString(envelope.Description)
+	}
+	if envelope.Context != nil {
+		m.applyContextAccounting(envelope.Context)
 	}
 	m.refreshFollowingBottom()
 }

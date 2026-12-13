@@ -21,15 +21,18 @@ type agentRowData struct {
 	selected bool
 	status   string // raw status: "running", "idle", "inactive", ...
 	spinner  string // current spinner frame for running rows
-	label    string // name or id fallback
-	suffix   string // " · working · 2 queued · 1 jobs" style plain text
-	unread   int
-	template string // template id when launched from a template, "" otherwise
-	model    string // model (and effort) label, "" hides the column
-	detail   string // custom description or preview, "" hides the column
-	worktree string // linked worktree branch, shown next to activity
-	activity string // right-anchored recency stamp, "" hides the column
-	flash    bool   // ctrl+o copy flash: render the row reverse-video
+	// subagentWorking is true when a descendant worker is running or compacting;
+	// an otherwise idle row then shows the amber delegated spinner.
+	subagentWorking bool
+	label           string // name or id fallback
+	suffix          string // " · working · 2 queued · 1 jobs" style plain text
+	unread          int
+	template        string // template id when launched from a template, "" otherwise
+	model           string // model (and effort) label, "" hides the column
+	detail          string // custom description or preview, "" hides the column
+	worktree        string // linked worktree branch, shown next to activity
+	activity        string // right-anchored recency stamp, "" hides the column
+	flash           bool   // ctrl+o copy flash: render the row reverse-video
 }
 
 // agentListColumns holds the max visual widths of the right-hand metadata
@@ -129,6 +132,7 @@ func (m model) agentListData(now time.Time) agentListData {
 		}
 	}
 
+	delegated := m.activeSubagentAncestors()
 	for _, entry := range m.agentListEntriesAt(now) {
 		agent := m.agents[entry.index]
 		// Status is conveyed by the leading icon only. Idle and inactive are
@@ -171,6 +175,8 @@ func (m model) agentListData(now time.Time) agentListData {
 			detail:   detail,
 			worktree: worktreeLabel(agent),
 			activity: agentActivityLabel(agent, now),
+
+			subagentWorking: delegated[agent.ID],
 		}
 		if row.selected {
 			d.selectedRow = len(d.lines)
@@ -370,10 +376,14 @@ func renderAgentRowWithLayout(row agentRowData, width int, cols agentListColumns
 	switch {
 	case row.unread > 0:
 		icon = agentUnreadStyle.Render("●") + " "
-	case row.status == "running":
+	case row.status == "running" || row.status == "compacting":
 		icon = agentWorkingStyle.Render(row.spinner) + " "
 	case row.status == "error" || row.status == "failed" || row.status == "blocked":
 		icon = toolFailureStyle.Render("!") + " "
+	case row.subagentWorking:
+		// Lowest-priority signal: an idle row whose workers are busy. It never
+		// masks the row's own run, failure, or unread state.
+		icon = agentDelegatedStyle.Render(row.spinner) + " "
 	}
 	left := style.Render(marker) + icon + style.Render(row.label+row.suffix)
 	if row.detail != "" {

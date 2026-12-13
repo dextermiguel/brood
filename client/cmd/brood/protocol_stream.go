@@ -140,7 +140,7 @@ func (m *model) onAssistantCompleted(envelope protocolMessage) {
 		if envelope.Context != nil {
 			envelope.Metadata.Context = envelope.Context
 		}
-		m.applyMetadata(*envelope.Metadata)
+		m.applyLiveMetadata(*envelope.Metadata)
 	}
 	stats := turnStatsLine(envelope.Metadata)
 	if !m.acceptsLiveTurn() {
@@ -229,6 +229,17 @@ func (m *model) setAgentRuntimeStatus(agentID, status string) {
 	for index := range m.agents {
 		if m.agents[index].ID == agentID {
 			m.agents[index].Status = status
+			return
+		}
+	}
+}
+
+// clearAgentCompactingStatus settles a roster row after compaction ends. It
+// only touches "compacting" so a run that already started stays "running".
+func (m *model) clearAgentCompactingStatus(agentID string) {
+	for index := range m.agents {
+		if m.agents[index].ID == agentID && m.agents[index].Status == "compacting" {
+			m.agents[index].Status = "idle"
 			return
 		}
 	}

@@ -142,6 +142,172 @@ defmodule Brood.Server.ProjectFilesTest do
     assert File.read!(Path.join(root, "lib/app.ex")) == "updated\n"
   end
 
+  test "git repo maintains list/read parity for tracked junk dirs, gitignore, and literal pathspecs",
+       %{root: root} do
+    File.mkdir_p!(Path.join(root, "ignored"))
+    File.mkdir_p!(Path.join(root, "dist"))
+    File.mkdir_p!(Path.join(root, "tmp"))
+    File.write!(Path.join(root, "ignored/tracked.txt"), "tracked-ignored\n")
+    File.write!(Path.join(root, "ignored/untracked.txt"), "untracked-ignored\n")
+    File.write!(Path.join(root, "dist/app.js"), "console.log(1)\n")
+    File.write!(Path.join(root, "tmp/keep.txt"), "kept\n")
+    File.write!(Path.join(root, "lib/literal[1].ex"), "literal\n")
+
+    {_, 0} = System.cmd("git", ["-C", root, "add", "-f", "ignored/tracked.txt"])
+    {_, 0} = System.cmd("git", ["-C", root, "add", "dist/app.js", "tmp/keep.txt"])
+
+    listed_paths =
+      ProjectFiles.list(root)
+      |> Enum.filter(&(&1.kind == "file"))
+      |> Enum.map(& &1.path)
+
+    # Tracked files under dist/ and tmp/ appear in list/1 and must be readable/writable.
+    for rel <- ["dist/app.js", "tmp/keep.txt", "ignored/tracked.txt"] do
+      assert rel in listed_paths
+      assert {:ok, %{path: ^rel}} = ProjectFiles.read(root, rel)
+    end
+
+    assert {:ok, %{content: "updated-tracked\n"}, "tracked-ignored\n"} =
+             ProjectFiles.write(root, "ignored/tracked.txt", "updated-tracked\n")
+
+    # Untracked gitignored files and .git metadata are refused.
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "ignored/untracked.txt")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, ".git/HEAD")
+
+    # Pathspec wildcards are matched literally, never expanded, and unnormalized paths fail.
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "lib/app*.ex")
+    assert {:ok, %{content: "literal\n"}} = ProjectFiles.read(root, "lib/literal[1].ex")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "./lib/app.ex")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "lib//app.ex")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "lib/app.ex/")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "lib")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "does/not/exist.ex")
+  end
+
+  test "GIT_GLOB_PATHSPECS=1 cannot bypass gitignore or expand wildcards", %{root: root} do
+    previous = System.get_env("GIT_GLOB_PATHSPECS")
+    System.put_env("GIT_GLOB_PATHSPECS", "1")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("GIT_GLOB_PATHSPECS", previous),
+        else: System.delete_env("GIT_GLOB_PATHSPECS")
+    end)
+
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, ".env")
+    assert {:error, :file_not_listed} = ProjectFiles.read(root, "lib/app*.ex")
+    assert {:ok, %{path: "lib/app.ex"}} = ProjectFiles.read(root, "lib/app.ex")
+  end
+
+  test "subdirectory of a git repo has parity between list/1 and read/2", %{root: root} do
+    sub = Path.join(root, "packages/web")
+    File.mkdir_p!(Path.join(sub, "src"))
+    File.write!(Path.join(sub, "src/index.ts"), "export const x = 1\n")
+    File.write!(Path.join(sub, ".env"), "SECRET=sub\n")
+
+    listed_files =
+      ProjectFiles.list(sub)
+      |> Enum.filter(&(&1.kind == "file"))
+      |> Enum.map(& &1.path)
+
+    assert "src/index.ts" in listed_files
+    refute ".env" in listed_files
+
+    assert {:ok, %{path: "src/index.ts", content: "export const x = 1\n"}} =
+             ProjectFiles.read(sub, "src/index.ts")
+
+    assert {:error, :file_not_listed} = ProjectFiles.read(sub, ".env")
+
+    # A symlinked root pointing at a git repo subdir must still discover `.git`
+    # and refuse ignored files.
+    symlink_root =
+      Path.join(System.tmp_dir!(), "brood-symroot-#{System.unique_integer([:positive])}")
+
+    File.ln_s!(sub, symlink_root)
+    on_exit(fn -> File.rm_rf!(symlink_root) end)
+
+    assert {:error, :file_not_listed} = ProjectFiles.read(symlink_root, ".env")
+
+    assert {:ok, %{path: "src/index.ts", content: "export const x = 1\n"}} =
+             ProjectFiles.read(symlink_root, "src/index.ts")
+
+    # Literal filenames starting with ".." (e.g. "...") maintain list/read parity.
+    File.write!(Path.join(root, "..."), "ellipsis\n")
+
+    root_listed =
+      ProjectFiles.list(root)
+      |> Enum.filter(&(&1.kind == "file"))
+      |> Enum.map(& &1.path)
+
+    assert "..." in root_listed
+    assert {:ok, %{path: "...", content: "ellipsis\n"}} = ProjectFiles.read(root, "...")
+  end
+
+  test "non-git project preserves allowed, junk, missing, and symlink rules" do
+    non_git =
+      Path.join(System.tmp_dir!(), "brood-project-nongit-#{System.unique_integer([:positive])}")
+
+    outside = non_git <> "-outside"
+    File.mkdir_p!(Path.join(non_git, "lib"))
+    File.mkdir_p!(Path.join(non_git, "node_modules/pkg"))
+    File.mkdir_p!(Path.join(non_git, "_build/dev"))
+    File.mkdir_p!(outside)
+    File.write!(Path.join(non_git, "lib/mod.ex"), "defmodule Mod, do: :ok\n")
+    File.write!(Path.join(non_git, "node_modules/pkg/index.js"), "module.exports = 1\n")
+    File.write!(Path.join(non_git, "_build/dev/out.txt"), "compiled\n")
+    File.write!(Path.join(outside, "secret.txt"), "outside\n")
+    File.ln_s!(Path.join(outside, "secret.txt"), Path.join(non_git, "escape.txt"))
+    File.ln_s!(outside, Path.join(non_git, "escape-dir"))
+
+    on_exit(fn ->
+      File.rm_rf!(non_git)
+      File.rm_rf!(outside)
+    end)
+
+    assert {:ok, %{content: "defmodule Mod, do: :ok\n"}} =
+             ProjectFiles.read(non_git, "lib/mod.ex")
+
+    assert {:ok, %{content: "defmodule Mod, do: :v2\n"}, "defmodule Mod, do: :ok\n"} =
+             ProjectFiles.write(non_git, "lib/mod.ex", "defmodule Mod, do: :v2\n")
+
+    assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "node_modules/pkg/index.js")
+    assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "_build/dev/out.txt")
+    assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "missing.ex")
+    assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "lib")
+    assert {:error, :symlink_not_allowed} = ProjectFiles.read(non_git, "escape.txt")
+    assert {:error, :symlink_not_allowed} = ProjectFiles.read(non_git, "escape-dir/secret.txt")
+  end
+
+  test "read and write stay O(1) without walking unrelated directories in large repos", %{
+    root: root
+  } do
+    for dir_idx <- 1..25 do
+      dir = Path.join(root, "bulk/dir_#{dir_idx}")
+      File.mkdir_p!(dir)
+
+      for file_idx <- 1..40 do
+        File.write!(Path.join(dir, "f_#{file_idx}.txt"), "x")
+      end
+    end
+
+    # Verify ProjectFiles.list/1 still enumerates the full tree.
+    listed = ProjectFiles.list(root)
+    assert length(listed) > 1_000
+
+    # Repeated single-file reads and writes should not pay full-repo walk cost.
+    {elapsed_us, _} =
+      :timer.tc(fn ->
+        for _ <- 1..20 do
+          assert {:ok, %{path: "lib/app.ex"}} = ProjectFiles.read(root, "lib/app.ex")
+        end
+      end)
+
+    assert elapsed_us < 2_000_000
+
+    assert {:ok, %{content: "fast write\n"}, _prev} =
+             ProjectFiles.write(root, "lib/app.ex", "fast write\n")
+  end
+
   defp connection_id do
     :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
   end

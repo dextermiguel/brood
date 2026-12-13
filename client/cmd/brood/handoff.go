@@ -12,13 +12,20 @@ func (m model) startManualCompact(focus string) (model, tea.Cmd, bool) {
 		m.status = "No conversation to compact"
 		return m, nil, true
 	}
-	if m.isGenerating() {
-		m.status = "Stop the active run before compacting"
-		return m, nil, true
-	}
 	if m.activeCompacting() {
 		m.status = "Compaction already in progress"
 		return m, nil, true
+	}
+	params := map[string]string{"agent_id": m.activeAgentID}
+	if focus != "" {
+		params["focus"] = focus
+	}
+	request := requestCmd(m.backend, "conversation.compact", params)
+	// Running turns defer compaction to a safe boundary. A cancelled turn
+	// may never reach it, so only conversation.compacting arms the spinner.
+	if m.isGenerating() {
+		m.status = "Compaction requested for next tool boundary"
+		return m, request, true
 	}
 	newlyArmed := m.startCompacting(m.activeAgentID)
 	m.compactBeforeTokens = m.effectiveContextUsed()
@@ -26,11 +33,7 @@ func (m model) startManualCompact(focus string) (model, tea.Cmd, bool) {
 	if newlyArmed {
 		m.layoutConversation()
 	}
-	params := map[string]string{"agent_id": m.activeAgentID}
-	if focus != "" {
-		params["focus"] = focus
-	}
-	return m, tea.Batch(requestCmd(m.backend, "conversation.compact", params), m.startSpinner()), true
+	return m, tea.Batch(request, m.startSpinner()), true
 }
 
 func (m model) activeCompacting() bool {

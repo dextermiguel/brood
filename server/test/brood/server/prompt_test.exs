@@ -463,6 +463,29 @@ defmodule Brood.Server.PromptTest do
     assert prompt =~ "- deep [effort: high]: High effort only"
   end
 
+  test "template registry tags orchestrator templates alongside any pinned routing" do
+    prompt =
+      Prompt.compose(
+        templates: [
+          %{id: "orchestrator", description: "Routes user work", orchestrator: true},
+          %{
+            id: "lead",
+            description: "Pinned lead",
+            orchestrator: true,
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            effort: "high"
+          },
+          %{id: "worker", description: "Explicit non-orchestrator", orchestrator: false}
+        ],
+        agents: []
+      )
+
+    assert prompt =~ "- orchestrator [orchestrator]: Routes user work"
+    assert prompt =~ "- lead [orchestrator · antigravity/gemini-4-neon · high]: Pinned lead"
+    assert prompt =~ "- worker: Explicit non-orchestrator"
+  end
+
   test "template registry collapses newlines so descriptions cannot inject extra lines" do
     prompt =
       Prompt.compose(

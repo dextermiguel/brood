@@ -144,17 +144,13 @@ defmodule Brood.Server.CodexTest do
 
     assert deltas == ["hello from codex"]
 
-    assert Enum.any?(tools, fn
-             %{event: "metadata.updated", metadata: %{output_tokens: 45} = meta} ->
-               not Map.has_key?(meta, :input_tokens)
-
-             _ ->
-               false
-           end)
+    refute Enum.any?(tools, &(&1[:event] == "metadata.updated"))
 
     assert_receive {:invocation, inv}
     assert_receive {:stdin_content, stdin}
-    assert_receive {:prompt_content, "System prompt body"}
+    assert_receive {:prompt_content, prompt_content}
+    assert String.starts_with?(prompt_content, "System prompt body")
+    assert byte_size(prompt_content) > byte_size("System prompt body")
     assert_receive {:hook_mode, hook_mode}
     assert_receive {:root_mode, root_mode}
 
@@ -633,6 +629,144 @@ defmodule Brood.Server.CodexTest do
 
     assert {:error, reason} = failed
     assert reason =~ "quota exceeded"
+  end
+
+  test "halts only after delivering parallel MCP results and drops all remaining stream data" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-halt")
+    owner = self()
+
+    tool = fn phase, id ->
+      %{
+        type: phase,
+        item: %{type: "mcp_tool_call", id: id, tool: "elixir_repl", result: %{content: id}}
+      }
+    end
+
+    prose = fn text -> %{type: "item.completed", item: %{type: "agent_message", text: text}} end
+
+    chunk =
+      [
+        %{type: "thread.started", thread_id: "halt-thread"},
+        prose.("working"),
+        tool.("item.started", "a"),
+        tool.("item.started", "b"),
+        tool.("item.completed", "b"),
+        tool.("item.completed", "a"),
+        tool.("item.started", "late"),
+        prose.("late"),
+        %{type: "turn.failed", message: "late"},
+        prose.("unterminated")
+      ]
+      |> Enum.map_join("\n", &Jason.encode!/1)
+
+    assert {:ok, %{text: "", provider_session: nil}} =
+             Codex.complete(
+               [%{role: "user", text: "compute"}],
+               repl,
+               fn text -> send(owner, {:seen, text}) end,
+               fn event -> send(owner, {:seen, {event.event, event.call_id}}) end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               halt?: fn ->
+                 send(owner, {:seen, :halt})
+                 true
+               end,
+               run: fn _, consume ->
+                 assert {:halt, _} = consume.(chunk)
+                 assert {:halt, _} = consume.(Jason.encode!(prose.("another chunk")) <> "\n")
+                 {:ok, 0}
+               end
+             )
+
+    for expected <- [
+          "working",
+          {"tool.started", "a"},
+          {"tool.started", "b"},
+          {"tool.completed", "b"},
+          {"tool.completed", "a"},
+          :halt
+        ] do
+      assert_received {:seen, actual}
+      assert actual == expected
+    end
+
+    refute_received {:seen, _}
+  end
+
+  test "a declined halt preserves the final reply, session and usage; failures cannot request a halt" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-continue")
+
+    tool = %{
+      type: "item.completed",
+      item: %{type: "mcp_tool_call", id: "a", result: %{content: "ok"}}
+    }
+
+    messages = [%{role: "user", text: "compute"}]
+
+    events = [
+      %{type: "thread.started", thread_id: "continue-thread"},
+      tool,
+      %{type: "item.completed", item: %{type: "agent_message", text: "done"}},
+      %{type: "turn.completed", usage: %{output_tokens: 17}}
+    ]
+
+    owner = self()
+
+    assert {{:ok,
+             %{
+               text: "done",
+               provider_session: %{session_id: "continue-thread"},
+               output_tokens: 17
+             }}, _, _} =
+             complete_with_events(messages, repl, events,
+               halt?: fn ->
+                 send(owner, :checked)
+                 false
+               end
+             )
+
+    assert_received :checked
+    refute_received :checked
+
+    for failure <- ["{bad\n", %{type: "turn.failed", message: "failed"}] do
+      assert {{:error, _}, _, _} =
+               complete_with_events(messages, repl, [failure, tool],
+                 halt?: fn -> flunk("already failed") end
+               )
+    end
+  end
+
+  test "a completed MCP item stops and reaps a CLI that never replies", %{state_dir: dir} do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-halt-port")
+    exe = Path.join(dir, "fake-codex")
+    pid_file = Path.join(dir, "codex.pid")
+
+    File.write!(exe, """
+    #!/bin/sh
+    echo $$ > "#{pid_file}"
+    echo '{"type":"item.completed","item":{"id":"a","type":"mcp_tool_call","result":{"content":"done"}}}'
+    exec sleep 30
+    """)
+
+    File.chmod!(exe, 0o700)
+
+    assert {:ok, %{text: "", provider_session: nil}} =
+             Codex.complete(
+               [%{role: "user", text: "compute"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: exe,
+               brood_executable: "/fake/brood",
+               idle_timeout: 2000,
+               halt?: fn -> true end
+             )
+
+    pid = File.read!(pid_file) |> String.trim()
+    assert {_, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+    assert status != 0
   end
 
   test "ReplBridge round-trip evaluates Elixir inside AgentRepl and injects inbox steering" do
@@ -1142,5 +1276,946 @@ defmodule Brood.Server.CodexTest do
     assert pid != ""
     assert {_, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
     assert status != 0
+  end
+
+  test "list_models prefers context_window over max_context_window when both are present" do
+    catalog_json =
+      Jason.encode!(%{
+        "models" => [
+          %{
+            "slug" => "gpt-6.3-astra",
+            "display_name" => "GPT-6.3-Astra",
+            "context_window" => 272_000,
+            "max_context_window" => 872_000,
+            "visibility" => "list"
+          },
+          %{
+            "slug" => "gpt-fallback-max",
+            "display_name" => "Fallback Max",
+            "max_context_window" => 400_000,
+            "visibility" => "list"
+          }
+        ]
+      })
+
+    assert {:ok, %{models: models}} =
+             Codex.list_models(
+               codex_executable: "/fake/codex",
+               models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+               remember_discovered: false
+             )
+
+    limits = Map.new(models, &{&1.model, &1.context_limit})
+    assert limits["gpt-6.3-astra"] == 272_000
+    assert limits["gpt-fallback-max"] == 400_000
+  end
+
+  test "tools: [] leaves custom instructions verbatim while tool-enabled turns append the Codex REPL addendum" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-prompt-addendum")
+
+    events = [
+      %{"type" => "thread.started", "thread_id" => "thread-prompt-1"},
+      %{
+        "type" => "item.completed",
+        "item" => %{"id" => "m1", "type" => "agent_message", "text" => "ok"}
+      },
+      %{"type" => "turn.completed", "usage" => %{"input_tokens" => 50, "output_tokens" => 5}}
+    ]
+
+    {res_disabled, _d, _t} =
+      complete_with_events(
+        [%{role: "user", text: "review"}],
+        nil,
+        events,
+        tools: [],
+        instructions: "Review-only prompt"
+      )
+
+    assert {:ok, _} = res_disabled
+    assert_receive {:invocation, _}
+    assert_receive {:stdin_content, _}
+    assert_receive {:prompt_content, "Review-only prompt"}
+    assert_receive {:hook_mode, _}
+    assert_receive {:root_mode, _}
+
+    {res_enabled, _d, _t} =
+      complete_with_events(
+        [%{role: "user", text: "edit"}],
+        repl,
+        events,
+        instructions: "Normal prompt"
+      )
+
+    assert {:ok, _} = res_enabled
+    assert_receive {:invocation, _}
+    assert_receive {:stdin_content, _}
+    assert_receive {:prompt_content, enabled_prompt}
+    assert String.starts_with?(enabled_prompt, "Normal prompt\n\n")
+    assert byte_size(enabled_prompt) > byte_size("Normal prompt\n\n")
+  end
+
+  test "first and resumed turns read single-request context occupancy and per-turn output deltas from the rollout" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-rollout-usage")
+    codex_home = Path.join(System.tmp_dir!(), "codex-home-#{System.unique_integer([:positive])}")
+    rollout_dir = Path.join([codex_home, "sessions", "2026", "12", "11"])
+    File.mkdir_p!(rollout_dir)
+    on_exit(fn -> File.rm_rf(codex_home) end)
+
+    session_id = "01a2680a-c358-7381-885b-testrollout1"
+    rollout_path = Path.join(rollout_dir, "rollout-2026-12-11T21-00-00-#{session_id}.jsonl")
+
+    parent = self()
+    handler_id = "codex-rollout-telemetry-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler_id,
+      [:brood, :provider, :turn],
+      fn _event, measurements, metadata, _cfg ->
+        send(parent, {:turn_telemetry, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    # First turn writes rollout with cumulative multi-step totals (900k input, 22_212 output)
+    # and single-request last_token_usage (149_955 input, 149_504 cached) plus a trailing nil-info event.
+    first_rollout_lines =
+      [
+        Jason.encode!(%{
+          "type" => "event_msg",
+          "payload" => %{
+            "type" => "token_count",
+            "info" => %{
+              "last_token_usage" => %{
+                "input_tokens" => 149_955,
+                "cached_input_tokens" => 149_504,
+                "output_tokens" => 93
+              },
+              "total_token_usage" => %{
+                "input_tokens" => 9_373_769,
+                "cached_input_tokens" => 9_240_704,
+                "output_tokens" => 22_212
+              }
+            }
+          }
+        }),
+        Jason.encode!(%{
+          "type" => "event_msg",
+          "payload" => %{"type" => "token_count", "info" => nil}
+        })
+      ]
+      |> Enum.join("\n")
+      |> Kernel.<>("\n")
+
+    first_runner = fn _inv, consume ->
+      File.write!(rollout_path, first_rollout_lines)
+
+      [
+        %{"type" => "thread.started", "thread_id" => session_id},
+        %{
+          "type" => "item.completed",
+          "item" => %{"id" => "m1", "type" => "agent_message", "text" => "turn 1"}
+        },
+        %{
+          "type" => "turn.completed",
+          "usage" => %{
+            "input_tokens" => 9_373_769,
+            "cached_input_tokens" => 9_240_704,
+            "output_tokens" => 22_212
+          }
+        }
+      ]
+      |> Enum.each(&consume.(Jason.encode!(&1) <> "\n"))
+
+      {:ok, 0}
+    end
+
+    assert {:ok, first_resp} =
+             Codex.complete(
+               [%{role: "user", text: "first"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               codex_home: codex_home,
+               run: first_runner
+             )
+
+    assert first_resp.input_tokens == 149_955
+    assert first_resp.cached_input_tokens == 149_504
+    assert first_resp.output_tokens == 22_212
+    assert_receive {:turn_telemetry, m1, %{provider: "codex"}}
+    assert m1.output_tokens == 22_212
+
+    # Second (resumed) turn appends >260 KB of padding plus one new 60-output-token request,
+    # while Codex CLI reports cumulative totals (9_524_077 input, 22_272 output) in turn.completed.
+    # Brood must compute the exact delta (output: 60, cached: 150_016, uncached: 292) and
+    # surface single-request context occupancy (150_308) even across tail-read boundaries.
+    resumed_runner = fn _inv, consume ->
+      padding =
+        Jason.encode!(%{
+          "type" => "response_item",
+          "payload" => %{"blob" => String.duplicate("x", 270_000)}
+        })
+
+      next_token_event =
+        Jason.encode!(%{
+          "type" => "event_msg",
+          "payload" => %{
+            "type" => "token_count",
+            "info" => %{
+              "last_token_usage" => %{
+                "input_tokens" => 150_308,
+                "cached_input_tokens" => 150_016,
+                "output_tokens" => 60
+              },
+              "total_token_usage" => %{
+                "input_tokens" => 9_524_077,
+                "cached_input_tokens" => 9_390_720,
+                "output_tokens" => 22_272
+              }
+            }
+          }
+        })
+
+      File.write!(rollout_path, padding <> "\n" <> next_token_event <> "\n", [:append])
+
+      [
+        %{"type" => "thread.started", "thread_id" => session_id},
+        %{
+          "type" => "item.completed",
+          "item" => %{"id" => "m2", "type" => "agent_message", "text" => "turn 2"}
+        },
+        %{
+          "type" => "turn.completed",
+          "usage" => %{
+            "input_tokens" => 9_524_077,
+            "cached_input_tokens" => 9_390_720,
+            "output_tokens" => 22_272
+          }
+        }
+      ]
+      |> Enum.each(&consume.(Jason.encode!(&1) <> "\n"))
+
+      {:ok, 0}
+    end
+
+    assert {:ok, second_resp} =
+             Codex.complete(
+               [%{role: "user", text: "second"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               codex_home: codex_home,
+               provider_session: first_resp.provider_session,
+               run: resumed_runner
+             )
+
+    assert second_resp.input_tokens == 150_308
+    assert second_resp.cached_input_tokens == 150_016
+    assert second_resp.output_tokens == 60
+
+    assert_receive {:turn_telemetry, m2, %{provider: "codex"}}
+    assert m2.output_tokens == 60
+    assert m2.cache_read_tokens == 150_016
+    assert m2.input_tokens == 292
+
+    # If a resumed turn's rollout does not advance (stale/unflushed file),
+    # fall back to stream output_tokens and omit stale input_tokens.
+    stale_runner = fn _inv, consume ->
+      [
+        %{"type" => "thread.started", "thread_id" => session_id},
+        %{
+          "type" => "item.completed",
+          "item" => %{"id" => "m3", "type" => "agent_message", "text" => "turn 3"}
+        },
+        %{
+          "type" => "turn.completed",
+          "usage" => %{
+            "input_tokens" => 1000,
+            "cached_input_tokens" => 800,
+            "output_tokens" => 35
+          }
+        }
+      ]
+      |> Enum.each(&consume.(Jason.encode!(&1) <> "\n"))
+
+      {:ok, 0}
+    end
+
+    assert {:ok, third_resp} =
+             Codex.complete(
+               [%{role: "user", text: "third"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               codex_home: codex_home,
+               provider_session: second_resp.provider_session,
+               run: stale_runner
+             )
+
+    refute Map.has_key?(third_resp, :input_tokens)
+    assert third_resp.output_tokens == 35
+  end
+
+  test "fallback context limits stay consistent across Codex, Router, and Curated catalogs and yield to discovered context_window" do
+    Codex.clear_discovered_models()
+
+    for %{model: model, context_limit: fallback_limit} <- Codex.models() do
+      assert Codex.context_limit(model) == fallback_limit
+      assert Router.context_limit("codex", model) == fallback_limit
+
+      curated =
+        Enum.find(
+          Brood.Server.Provider.Curated.entries(),
+          &(&1.provider == "codex" and &1.model == model)
+        )
+
+      assert curated.context_limit == fallback_limit
+    end
+
+    catalog_json =
+      Jason.encode!(%{
+        "models" => [
+          %{
+            "slug" => "gpt-6-astra",
+            "display_name" => "GPT-6-Astra",
+            "context_window" => 310_000,
+            "max_context_window" => 872_000,
+            "visibility" => "list"
+          }
+        ]
+      })
+
+    assert {:ok, _} =
+             Codex.list_models(
+               codex_executable: "/fake/codex",
+               models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+               remember_discovered: true
+             )
+
+    assert Codex.context_limit("gpt-6-astra") == 310_000
+    assert Router.context_limit("codex", "gpt-6-astra") == 310_000
+  end
+
+  test "resumed turn never leaks cumulative thread totals when baseline rollout is missing or post rollout is stale" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-resumed-fallbacks")
+
+    codex_home =
+      Path.join(System.tmp_dir!(), "codex-home-fb-#{System.unique_integer([:positive])}")
+
+    rollout_dir = Path.join([codex_home, "sessions", "2026", "12", "11"])
+    File.mkdir_p!(rollout_dir)
+    on_exit(fn -> File.rm_rf(codex_home) end)
+
+    session_id = "01a2680a-c358-7381-885b-testfallback1"
+    rollout_path = Path.join(rollout_dir, "rollout-2026-12-11T21-00-00-#{session_id}.jsonl")
+
+    prev_session = %{
+      provider: "codex",
+      model: "gpt-5.6-luna",
+      session_id: session_id,
+      version: Codex.session_version(),
+      cwd: Codex.sandbox_dir()
+    }
+
+    # Case A: rollout missing before turn, present after turn with >260 KB of trailing
+    # non-token lines (exercising multi-window tail scan past 256 KB) plus info: null.
+    # Resumed turn must use last_token_usage (output: 42), NOT cumulative stream (22_272).
+    case_a_runner = fn _inv, consume ->
+      token_line =
+        Jason.encode!(%{
+          "type" => "event_msg",
+          "payload" => %{
+            "type" => "token_count",
+            "info" => %{
+              "last_token_usage" => %{
+                "input_tokens" => 95_000,
+                "cached_input_tokens" => 90_000,
+                "output_tokens" => 42
+              },
+              "total_token_usage" => %{
+                "input_tokens" => 5_000_000,
+                "cached_input_tokens" => 4_900_000,
+                "output_tokens" => 22_272
+              }
+            }
+          }
+        })
+
+      trailing_padding =
+        Jason.encode!(%{
+          "type" => "response_item",
+          "payload" => %{"blob" => String.duplicate("y", 270_000)}
+        })
+
+      null_info =
+        Jason.encode!(%{
+          "type" => "event_msg",
+          "payload" => %{"type" => "token_count", "info" => nil}
+        })
+
+      File.write!(
+        rollout_path,
+        Enum.join([token_line, trailing_padding, null_info], "\n") <> "\n"
+      )
+
+      [
+        %{"type" => "thread.started", "thread_id" => session_id},
+        %{
+          "type" => "item.completed",
+          "item" => %{"id" => "m1", "type" => "agent_message", "text" => "ok"}
+        },
+        %{
+          "type" => "turn.completed",
+          "usage" => %{
+            "input_tokens" => 5_000_000,
+            "cached_input_tokens" => 4_900_000,
+            "output_tokens" => 22_272
+          }
+        }
+      ]
+      |> Enum.each(&consume.(Jason.encode!(&1) <> "\n"))
+
+      {:ok, 0}
+    end
+
+    assert {:ok, resp_a} =
+             Codex.complete(
+               [%{role: "user", text: "resume missing pre"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               codex_home: codex_home,
+               provider_session: prev_session,
+               run: case_a_runner
+             )
+
+    assert resp_a.input_tokens == 95_000
+    assert resp_a.cached_input_tokens == 90_000
+    assert resp_a.output_tokens == 42
+    assert resp_a.billed_input_tokens == 95_000
+    assert resp_a.billed_cached_input_tokens == 90_000
+
+    # Case B: rollout present before turn, does NOT advance during turn, while stream
+    # carries cumulative totals (22_332 vs baseline 22_272 -> delta 60).
+    case_b_runner = fn _inv, consume ->
+      [
+        %{"type" => "thread.started", "thread_id" => session_id},
+        %{
+          "type" => "item.completed",
+          "item" => %{"id" => "m2", "type" => "agent_message", "text" => "ok"}
+        },
+        %{
+          "type" => "turn.completed",
+          "usage" => %{
+            "input_tokens" => 5_120_000,
+            "cached_input_tokens" => 5_000_000,
+            "output_tokens" => 22_332
+          }
+        }
+      ]
+      |> Enum.each(&consume.(Jason.encode!(&1) <> "\n"))
+
+      {:ok, 0}
+    end
+
+    assert {:ok, resp_b} =
+             Codex.complete(
+               [%{role: "user", text: "resume stale post cumulative"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               codex_home: codex_home,
+               provider_session: prev_session,
+               run: case_b_runner
+             )
+
+    refute Map.has_key?(resp_b, :input_tokens)
+    assert resp_b.output_tokens == 60
+  end
+
+  test "mid-turn tool completion emits live rollout context metadata without output_tokens or billing" do
+    {:ok, repl} = AgentRepl.start_link(agent_id: "codex-midturn-live")
+
+    codex_home =
+      Path.join(System.tmp_dir!(), "codex-home-live-#{System.unique_integer([:positive])}")
+
+    rollout_dir = Path.join([codex_home, "sessions", "2026", "12", "11"])
+    File.mkdir_p!(rollout_dir)
+    on_exit(fn -> File.rm_rf(codex_home) end)
+
+    session_id = "01a2680a-c358-7381-885b-testmidturn1"
+    rollout_path = Path.join(rollout_dir, "rollout-2026-12-11T21-00-00-#{session_id}.jsonl")
+
+    {:ok, events_agent} = Agent.start_link(fn -> [] end)
+    on_exit(fn -> if Process.alive?(events_agent), do: Agent.stop(events_agent) end)
+
+    runner = fn _inv, consume ->
+      consume.(Jason.encode!(%{"type" => "thread.started", "thread_id" => session_id}) <> "\n")
+
+      File.write!(
+        rollout_path,
+        Jason.encode!(%{
+          "type" => "event_msg",
+          "payload" => %{
+            "type" => "token_count",
+            "info" => %{
+              "last_token_usage" => %{
+                "input_tokens" => 42_000,
+                "cached_input_tokens" => 40_000,
+                "output_tokens" => 80
+              },
+              "total_token_usage" => %{
+                "input_tokens" => 42_000,
+                "cached_input_tokens" => 40_000,
+                "output_tokens" => 80
+              }
+            }
+          }
+        }) <> "\n"
+      )
+
+      consume.(
+        Jason.encode!(%{
+          "type" => "item.completed",
+          "item" => %{
+            "id" => "t1",
+            "type" => "mcp_tool_call",
+            "server" => "brood",
+            "tool" => "elixir_repl",
+            "status" => "completed",
+            "arguments" => %{"code" => "1 + 1", "description" => "First eval"},
+            "result" => %{"content" => [%{"type" => "text", "text" => "2"}]}
+          }
+        }) <> "\n"
+      )
+
+      consume.(
+        Jason.encode!(%{
+          "type" => "item.completed",
+          "item" => %{
+            "id" => "t2",
+            "type" => "mcp_tool_call",
+            "server" => "brood",
+            "tool" => "elixir_repl",
+            "status" => "completed",
+            "arguments" => %{"code" => "2 + 2", "description" => "Second eval"},
+            "result" => %{"content" => [%{"type" => "text", "text" => "4"}]}
+          }
+        }) <> "\n"
+      )
+
+      consume.(
+        Jason.encode!(%{
+          "type" => "item.completed",
+          "item" => %{"id" => "m1", "type" => "agent_message", "text" => "done"}
+        }) <> "\n"
+      )
+
+      consume.(
+        Jason.encode!(%{
+          "type" => "turn.completed",
+          "usage" => %{
+            "input_tokens" => 90_000,
+            "cached_input_tokens" => 85_000,
+            "output_tokens" => 140
+          }
+        }) <> "\n"
+      )
+
+      {:ok, 0}
+    end
+
+    assert {:ok, resp} =
+             Codex.complete(
+               [%{role: "user", text: "run tools"}],
+               repl,
+               fn _ -> :ok end,
+               fn ev -> Agent.update(events_agent, &(&1 ++ [ev])) end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               codex_home: codex_home,
+               run: runner
+             )
+
+    recorded_events = Agent.get(events_agent, & &1)
+    meta_idx = Enum.find_index(recorded_events, &(&1[:event] == "metadata.updated"))
+    first_tool_idx = Enum.find_index(recorded_events, &(&1[:event] == "tool.completed"))
+    assert is_integer(meta_idx) and is_integer(first_tool_idx) and meta_idx < first_tool_idx
+
+    live_meta = Enum.filter(recorded_events, &(&1[:event] == "metadata.updated"))
+
+    assert [
+             %{
+               event: "metadata.updated",
+               account_usage?: false,
+               metadata: %{input_tokens: 42_000, cached_input_tokens: 40_000} = meta
+             }
+           ] = live_meta
+
+    refute Map.has_key?(meta, :output_tokens)
+    assert resp.output_tokens == 140
+  end
+
+  test "strips inline base64 image blocks from MCP tool results (both JSON string and map forms)" do
+    {:ok, repl} = AgentRepl.start_link(cwd: System.tmp_dir!())
+    on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+    {:ok, events_agent} = Agent.start_link(fn -> [] end)
+
+    fake_base64 = String.duplicate("A", 120_000)
+
+    json_string_result =
+      Jason.encode!(%{
+        "content" => [
+          %{"type" => "text", "text" => "{:ok, %{bytes: 90000}}"},
+          %{"type" => "image", "data" => fake_base64, "mimeType" => "image/png"}
+        ]
+      })
+
+    runner = fn _invocation, on_data ->
+      on_data.(
+        Jason.encode!(%{
+          "type" => "item.completed",
+          "item" => %{
+            "id" => "img-json",
+            "type" => "mcp_tool_call",
+            "server" => "brood",
+            "tool" => "elixir_repl",
+            "arguments" => %{"code" => "Brood.see(\"a.png\")", "description" => "Inspecting a"},
+            "status" => "completed",
+            "result" => json_string_result
+          }
+        }) <>
+          "\n" <>
+          Jason.encode!(%{
+            "type" => "item.completed",
+            "item" => %{
+              "id" => "img-map",
+              "type" => "mcp_tool_call",
+              "server" => "brood",
+              "tool" => "elixir_repl",
+              "arguments" => %{"code" => "Brood.see(\"b.png\")", "description" => "Inspecting b"},
+              "status" => "completed",
+              "result" => %{
+                "content" => [
+                  %{"type" => "image", "data" => fake_base64, "mimeType" => "image/png"}
+                ]
+              }
+            }
+          }) <>
+          "\n" <>
+          Jason.encode!(%{
+            "type" => "item.completed",
+            "item" => %{"type" => "agent_message", "text" => "Inspected both images."}
+          }) <>
+          "\n" <>
+          Jason.encode!(%{"type" => "turn.completed"}) <> "\n"
+      )
+
+      {:ok, 0}
+    end
+
+    assert {:ok, resp} =
+             Codex.complete(
+               [%{role: "user", text: "inspect"}],
+               repl,
+               fn _ -> :ok end,
+               fn ev -> Agent.update(events_agent, &(&1 ++ [ev])) end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               run: runner
+             )
+
+    assert resp.text == "Inspected both images."
+
+    completed =
+      events_agent
+      |> Agent.get(& &1)
+      |> Enum.filter(&(&1[:event] == "tool.completed"))
+
+    assert [first, second] = completed
+    assert first.output == "{:ok, %{bytes: 90000}}"
+    refute String.contains?(first.output, fake_base64)
+    assert second.output == "[image/png image]"
+    refute String.contains?(second.output, fake_base64)
+  end
+
+  test "bounds rendered prompt written to task.txt under max_prompt_bytes while preserving latest user turn" do
+    {:ok, repl} = AgentRepl.start_link(cwd: System.tmp_dir!())
+    on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+    {:ok, captured} = Agent.start_link(fn -> nil end)
+
+    runner = fn inv, on_chunk ->
+      Agent.update(captured, fn _ -> File.read!(inv.stdin) end)
+
+      on_chunk.(
+        Jason.encode!(%{
+          "type" => "item.completed",
+          "item" => %{"type" => "agent_message", "text" => "ok"}
+        }) <>
+          "\n" <>
+          Jason.encode!(%{"type" => "turn.completed"}) <> "\n"
+      )
+
+      {:ok, 0}
+    end
+
+    messages = [
+      %{role: "user", text: "earliest prompt " <> String.duplicate("a", 500)},
+      %{
+        role: "tool",
+        call_id: "t1",
+        code: "big_read()",
+        output: String.duplicate("b", 40_000)
+      },
+      %{role: "assistant", text: "middle reply " <> String.duplicate("c", 500)},
+      %{role: "user", text: "LATEST USER MANDATE: ship the fix"}
+    ]
+
+    assert {:ok, resp} =
+             Codex.complete(
+               messages,
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               codex_executable: "/fake/codex",
+               brood_executable: "/fake/brood",
+               max_prompt_bytes: 1_200,
+               run: runner
+             )
+
+    assert resp.text == "ok"
+    prompt = Agent.get(captured, & &1)
+    assert is_binary(prompt)
+    assert String.valid?(prompt)
+    assert byte_size(prompt) <= 1_200
+    assert String.contains?(prompt, "LATEST USER MANDATE: ship the fix")
+    assert String.contains?(prompt, "earlier messages omitted to fit Codex input budget")
+  end
+
+  describe "MCP image sanitization in tool results" do
+    defp run_mcp_results(results) do
+      {:ok, repl} = AgentRepl.start_link(cwd: System.tmp_dir!())
+      on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+      {:ok, events_agent} = Agent.start_link(fn -> [] end)
+
+      runner = fn _invocation, on_data ->
+        lines =
+          results
+          |> Enum.with_index()
+          |> Enum.map(fn {result, idx} ->
+            Jason.encode!(%{
+              "type" => "item.completed",
+              "item" => %{
+                "id" => "mcp-#{idx}",
+                "type" => "mcp_tool_call",
+                "server" => "brood",
+                "tool" => "elixir_repl",
+                "arguments" => %{"code" => "step(#{idx})", "description" => "Step"},
+                "status" => "completed",
+                "result" => result
+              }
+            })
+          end)
+
+        tail = [
+          Jason.encode!(%{
+            "type" => "item.completed",
+            "item" => %{"type" => "agent_message", "text" => "done"}
+          }),
+          Jason.encode!(%{"type" => "turn.completed"})
+        ]
+
+        on_data.(Enum.join(lines ++ tail, "\n") <> "\n")
+        {:ok, 0}
+      end
+
+      assert {:ok, _resp} =
+               Codex.complete(
+                 [%{role: "user", text: "go"}],
+                 repl,
+                 fn _ -> :ok end,
+                 fn ev -> Agent.update(events_agent, &(&1 ++ [ev])) end,
+                 fn -> [] end,
+                 codex_executable: "/fake/codex",
+                 brood_executable: "/fake/brood",
+                 run: runner
+               )
+
+      events_agent
+      |> Agent.get(& &1)
+      |> Enum.filter(&(&1[:event] == "tool.completed"))
+      |> Enum.map(& &1.output)
+    end
+
+    test "preserves non-image JSON with a content list verbatim" do
+      plain = ~s({"content":[],"answer":42})
+
+      chat =
+        ~s({"role":"assistant","content":[{"type":"text","text":"hello"}],"model":"claude"})
+
+      url_image = ~s({"id":1,"content":[{"type":"image","data":"https://example.com/hero.png"}]})
+
+      assert run_mcp_results([plain, chat, url_image]) == [plain, chat, url_image]
+    end
+
+    test "strips leading-whitespace, nested, empty-text, and odd-mime image envelopes" do
+      b64 = String.duplicate("QUJD", 30_000)
+      image = %{"type" => "image", "data" => b64, "mimeType" => "image/png"}
+
+      leading_ws =
+        "\n  " <> Jason.encode!(%{"content" => [%{"type" => "text", "text" => "hi"}, image]})
+
+      inner = Jason.encode!(%{"content" => [%{"type" => "text", "text" => "ok"}, image]})
+      nested = Jason.encode!(%{"content" => [%{"type" => "text", "text" => inner}]})
+
+      empty_text = Jason.encode!(%{"content" => [%{"type" => "text", "text" => ""}, image]})
+
+      odd_mime =
+        Jason.encode!(%{"content" => [%{"type" => "image", "data" => b64, "mimeType" => %{}}]})
+
+      map_empty_text = %{"content" => [%{"type" => "text", "text" => ""}, image]}
+
+      outputs = run_mcp_results([leading_ws, nested, empty_text, odd_mime, map_empty_text])
+
+      assert outputs == ["hi", "ok", "[image/png image]", "[image image]", "[image/png image]"]
+      refute Enum.any?(outputs, &String.contains?(&1, "QUJD"))
+    end
+  end
+
+  describe "render_messages budget invariants" do
+    @header_bytes byte_size(
+                    "Continue this Brood Agent conversation. Follow the system prompt and answer the latest user message.\n\n"
+                  )
+
+    defp history do
+      [
+        %{role: "user", text: "earliest " <> String.duplicate("a", 400)},
+        %{role: "tool", call_id: "t1", code: "read()", output: String.duplicate("b", 4_000)},
+        %{role: "assistant", text: "middle " <> String.duplicate("c", 400)},
+        %{role: "user", text: "ok"}
+      ]
+    end
+
+    test "never exceeds any positive budget and always keeps the latest message when it fits" do
+      for budget <- [
+            1,
+            2,
+            7,
+            9,
+            50,
+            80,
+            81,
+            100,
+            111,
+            120,
+            150,
+            180,
+            198,
+            199,
+            260,
+            400,
+            1_200,
+            4_000
+          ] do
+        prompt = Codex.render_messages(history(), max_prompt_bytes: budget)
+
+        assert byte_size(prompt) <= budget, "budget #{budget}: #{byte_size(prompt)}"
+        assert String.valid?(prompt)
+
+        if budget >= byte_size("[user]\nok"),
+          do:
+            assert(
+              String.ends_with?(prompt, "[user]\nok"),
+              "budget #{budget}: #{inspect(prompt)}"
+            )
+      end
+    end
+
+    test "keeps header plus latest when the omitted banner cannot fit (120 / 180)" do
+      for budget <- [120, 180] do
+        prompt = Codex.render_messages(history(), max_prompt_bytes: budget)
+        assert String.starts_with?(prompt, "Continue this Brood Agent conversation.")
+        assert String.ends_with?(prompt, "[user]\nok")
+        assert byte_size(prompt) <= budget
+      end
+    end
+
+    test "a sole message is not dropped for the omitted-banner reserve" do
+      text = String.duplicate("z", 90)
+      budget = @header_bytes + byte_size("[user]\n" <> text)
+      prompt = Codex.render_messages([%{role: "user", text: text}], max_prompt_bytes: budget)
+      assert String.ends_with?(prompt, "[user]\n" <> text)
+      refute String.contains?(prompt, "omitted")
+
+      # An oversized sole message is truncated, never dropped, and never gets a banner.
+      big = String.duplicate("y", 1_000)
+      prompt = Codex.render_messages([%{role: "user", text: big}], max_prompt_bytes: 198)
+      assert byte_size(prompt) <= 198
+      assert String.contains?(prompt, "yyyy")
+      refute String.contains?(prompt, "earlier messages omitted")
+    end
+
+    test "keeps valid UTF-8 under tiny budgets with multibyte latest content" do
+      messages = [
+        %{role: "assistant", text: String.duplicate("é", 300)},
+        %{role: "user", text: String.duplicate("日本語", 200)}
+      ]
+
+      for budget <- 1..260//7 do
+        prompt = Codex.render_messages(messages, max_prompt_bytes: budget)
+        assert byte_size(prompt) <= budget
+        assert String.valid?(prompt)
+      end
+    end
+
+    test "prefers an untruncated latest message over the header when only it fits" do
+      latest_text = String.duplicate("m", 150)
+
+      messages = [
+        %{role: "assistant", text: String.duplicate("old", 200)},
+        %{role: "user", text: latest_text}
+      ]
+
+      latest = "[user]\n" <> latest_text
+      assert Codex.render_messages(messages, max_prompt_bytes: byte_size(latest) + 5) == latest
+
+      with_header =
+        Codex.render_messages(messages, max_prompt_bytes: @header_bytes + byte_size(latest))
+
+      assert String.starts_with?(with_header, "Continue this Brood Agent conversation.")
+      assert String.ends_with?(with_header, latest)
+    end
+
+    test "clamps oversized max_prompt_bytes overrides below the Codex CLI input limit" do
+      messages = [
+        %{role: "assistant", text: String.duplicate("x", 700_000)},
+        %{role: "user", text: String.duplicate("q", 700_000)}
+      ]
+
+      prompt = Codex.render_messages(messages, max_prompt_bytes: 1_100_000)
+      assert String.length(prompt) < 1_048_576
+      assert byte_size(prompt) <= byte_size(Codex.render_messages(messages, []))
+      assert String.ends_with?(prompt, "qqqq")
+    end
   end
 end

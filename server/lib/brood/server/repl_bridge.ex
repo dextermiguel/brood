@@ -11,6 +11,8 @@ defmodule Brood.Server.ReplBridge do
   # can never keep a run alive forever - but a bridge that never accepted a
   # connection, or an eval that never started, stays silent and is killed.
   @heartbeat_ms 30_000
+  @max_pending_lines 64
+  @disconnect_errors [:closed, :econnreset, :enotconn, :epipe, :etimedout]
 
   # Validated rather than read raw: a bad override (a test restoring an unset
   # key as nil, a stray config) used to reach Process.sleep/1 and kill the
@@ -62,14 +64,22 @@ defmodule Brood.Server.ReplBridge do
           opts
       end
 
-    task =
-      Task.async(fn ->
+    owner = self()
+
+    # Start unlinked from the owner so ReplBridge.stop/1 can kill the accept
+    # loop and any active eval worker from any process without killing a live
+    # owner. An independent owner watcher still tears the bridge down if the
+    # owner process exits.
+    {:ok, bridge_pid} =
+      Task.start(fn ->
         accept(listener, repl, token, on_inbox, authorization_context, on_event, activity, opts)
       end)
 
+    watch_owner(owner, listener, bridge_pid)
+
     %{
       listener: listener,
-      task: task,
+      task: %{pid: bridge_pid},
       host: "127.0.0.1",
       port: port,
       token: token,
@@ -81,10 +91,37 @@ defmodule Brood.Server.ReplBridge do
   def activity_message(%{activity: {_pid, ref}}), do: {:brood_bridge_activity, ref}
   def activity_message(_bridge), do: nil
 
-  def stop(%{listener: listener, task: task}) do
+  def stop(%{listener: listener, task: %{pid: pid}}) do
     :gen_tcp.close(listener)
-    Task.shutdown(task, :brutal_kill)
+
+    if is_pid(pid) do
+      mon = Process.monitor(pid)
+      Process.exit(pid, :kill)
+
+      receive do
+        {:DOWN, ^mon, :process, ^pid, _reason} -> :ok
+      after
+        1_000 -> Process.demonitor(mon, [:flush])
+      end
+    end
+
     :ok
+  end
+
+  defp watch_owner(owner, listener, bridge_pid) do
+    spawn(fn ->
+      owner_mon = Process.monitor(owner)
+      bridge_mon = Process.monitor(bridge_pid)
+
+      receive do
+        {:DOWN, ^owner_mon, :process, ^owner, _reason} ->
+          :gen_tcp.close(listener)
+          Process.exit(bridge_pid, :kill)
+
+        {:DOWN, ^bridge_mon, :process, ^bridge_pid, _reason} ->
+          :ok
+      end
+    end)
   end
 
   defp accept(listener, repl, token, on_inbox, authorization_context, on_event, activity, opts) do
@@ -110,24 +147,266 @@ defmodule Brood.Server.ReplBridge do
   end
 
   defp serve(socket, repl, token, on_inbox, authorization_context, on_event, activity, opts) do
-    # Block until the next eval arrives or the CLI closes its socket; a fixed
-    # recv timeout crashed the linked bridge task when the model spent long
-    # stretches thinking or streaming between tool calls.
-    case :gen_tcp.recv(socket, 0, :infinity) do
-      {:ok, line} ->
-        response =
-          with_heartbeat(activity, fn ->
-            handle(line, repl, token, on_inbox, authorization_context, on_event, opts)
-          end)
+    serve(
+      socket,
+      :queue.new(),
+      repl,
+      token,
+      on_inbox,
+      authorization_context,
+      on_event,
+      activity,
+      opts
+    )
+  end
 
-        :ok = :gen_tcp.send(socket, Jason.encode!(response) <> "\n")
-        serve(socket, repl, token, on_inbox, authorization_context, on_event, activity, opts)
+  defp serve(
+         socket,
+         pending,
+         repl,
+         token,
+         on_inbox,
+         authorization_context,
+         on_event,
+         activity,
+         opts
+       ) do
+    case next_line(socket, pending) do
+      {:ok, line, rest_pending} ->
+        case run_request_watching_socket(socket, rest_pending, fn ->
+               with_heartbeat(activity, fn ->
+                 handle(line, repl, token, on_inbox, authorization_context, on_event, opts)
+               end)
+             end) do
+          {:ok, response, next_pending, socket_status} ->
+            send_result = :gen_tcp.send(socket, Jason.encode!(response) <> "\n")
 
-      {:error, :closed} ->
+            case {send_result, socket_status} do
+              {:ok, :ok} ->
+                serve(
+                  socket,
+                  next_pending,
+                  repl,
+                  token,
+                  on_inbox,
+                  authorization_context,
+                  on_event,
+                  activity,
+                  opts
+                )
+
+              {_, :disconnected} ->
+                flush_socket_messages(socket)
+                :ok
+
+              {{:error, reason}, _} when reason in @disconnect_errors ->
+                flush_socket_messages(socket)
+                :ok
+
+              {{:error, reason}, _} ->
+                flush_socket_messages(socket)
+                exit(reason)
+
+              {_, {:error, reason}} ->
+                flush_socket_messages(socket)
+                exit(reason)
+            end
+
+          :disconnected ->
+            flush_socket_messages(socket)
+            :ok
+
+          {:error, reason} ->
+            flush_socket_messages(socket)
+            exit(reason)
+        end
+
+      {:error, reason} when reason in @disconnect_errors ->
+        flush_socket_messages(socket)
         :ok
 
       {:error, reason} ->
         exit(reason)
+    end
+  end
+
+  defp next_line(socket, pending) do
+    case :queue.out(pending) do
+      {{:value, line}, rest} ->
+        {:ok, line, rest}
+
+      {:empty, _} ->
+        # Block until the next eval arrives or the CLI closes its socket; a fixed
+        # recv timeout crashed the linked bridge task when the model spent long
+        # stretches thinking or streaming between tool calls.
+        case :gen_tcp.recv(socket, 0, :infinity) do
+          {:ok, line} -> {:ok, line, pending}
+          error -> error
+        end
+    end
+  end
+
+  # Execute the request in a linked worker while monitoring the TCP socket for
+  # client disconnect (:tcp_closed / :tcp_error). Linking guarantees
+  # ReplBridge.stop/1 (or owner exit) terminates the in-flight eval task
+  # immediately; unlinking before killing on disconnect lets the bridge survive
+  # and re-arm accept/8 for the next client connection while AgentRepl detects
+  # the dead caller PID and kills its eval worker.
+  #
+  # Note: client TCP FIN (including half-close `shutdown(:write)`) delivers
+  # `:tcp_closed` and cancels an in-flight eval intentionally to match MCP
+  # bridge disconnect/timeout semantics; if the eval already finished before
+  # `:tcp_closed` was processed, we still attempt to send the response first.
+  defp run_request_watching_socket(socket, pending, fun) do
+    parent = self()
+    ref = make_ref()
+
+    worker =
+      spawn_link(fn ->
+        response =
+          try do
+            fun.()
+          rescue
+            exception ->
+              %{
+                "id" => nil,
+                "status" => "failure",
+                "output" => "REPL error: " <> Exception.message(exception)
+              }
+          catch
+            kind, reason ->
+              %{
+                "id" => nil,
+                "status" => "failure",
+                "output" => "REPL error: " <> Exception.format(kind, reason, __STACKTRACE__)
+              }
+          end
+
+        send(parent, {ref, response})
+      end)
+
+    monitor = Process.monitor(worker)
+    pending_count = :queue.len(pending)
+
+    # Always keep `{:active, :once}` armed (even at `@max_pending_lines`) so
+    # `:tcp_closed` is still delivered immediately; any line beyond the cap is
+    # treated as a protocol overflow and disconnects the client.
+    case :inet.setopts(socket, active: :once) do
+      :ok ->
+        await_request(socket, worker, monitor, ref, pending, pending_count)
+
+      {:error, reason} when reason in @disconnect_errors ->
+        kill_request_worker(worker, monitor, ref)
+        :disconnected
+
+      {:error, reason} ->
+        kill_request_worker(worker, monitor, ref)
+        {:error, reason}
+    end
+  end
+
+  defp await_request(socket, worker, monitor, ref, pending, pending_count) do
+    receive do
+      {^ref, response} ->
+        Process.unlink(worker)
+        Process.demonitor(monitor, [:flush])
+        _ = :inet.setopts(socket, active: false)
+        {socket_status, next_pending} = drain_socket_messages(socket, pending, pending_count)
+        {:ok, response, next_pending, socket_status}
+
+      {:tcp, ^socket, _next_line} when pending_count >= @max_pending_lines ->
+        kill_request_worker(worker, monitor, ref)
+        :disconnected
+
+      {:tcp, ^socket, next_line} ->
+        next_pending = :queue.in(next_line, pending)
+        next_count = pending_count + 1
+
+        case :inet.setopts(socket, active: :once) do
+          :ok ->
+            await_request(socket, worker, monitor, ref, next_pending, next_count)
+
+          {:error, reason} when reason in @disconnect_errors ->
+            kill_request_worker(worker, monitor, ref)
+            :disconnected
+
+          {:error, reason} ->
+            kill_request_worker(worker, monitor, ref)
+            {:error, reason}
+        end
+
+      {:tcp_closed, ^socket} ->
+        kill_request_worker(worker, monitor, ref)
+        :disconnected
+
+      {:tcp_error, ^socket, reason} when reason in @disconnect_errors ->
+        kill_request_worker(worker, monitor, ref)
+        :disconnected
+
+      {:tcp_error, ^socket, reason} ->
+        kill_request_worker(worker, monitor, ref)
+        {:error, reason}
+
+      {:DOWN, ^monitor, :process, ^worker, reason} ->
+        _ = :inet.setopts(socket, active: false)
+        {socket_status, next_pending} = drain_socket_messages(socket, pending, pending_count)
+
+        {:ok,
+         %{
+           "id" => nil,
+           "status" => "failure",
+           "output" => "REPL error: bridge worker exited: #{inspect(reason)}"
+         }, next_pending, socket_status}
+    end
+  end
+
+  defp kill_request_worker(worker, monitor, ref) do
+    Process.unlink(worker)
+    Process.exit(worker, :kill)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^worker, _reason} -> :ok
+    after
+      1_000 ->
+        Process.demonitor(monitor, [:flush])
+    end
+
+    receive do
+      {^ref, _response} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drain_socket_messages(socket, pending, pending_count) do
+    receive do
+      {:tcp, ^socket, _next_line} when pending_count >= @max_pending_lines ->
+        {:disconnected, pending}
+
+      {:tcp, ^socket, next_line} ->
+        drain_socket_messages(socket, :queue.in(next_line, pending), pending_count + 1)
+
+      {:tcp_closed, ^socket} ->
+        {:disconnected, pending}
+
+      {:tcp_error, ^socket, reason} when reason in @disconnect_errors ->
+        {:disconnected, pending}
+
+      {:tcp_error, ^socket, reason} ->
+        {{:error, reason}, pending}
+    after
+      0 ->
+        {:ok, pending}
+    end
+  end
+
+  defp flush_socket_messages(socket) do
+    receive do
+      {:tcp, ^socket, _data} -> flush_socket_messages(socket)
+      {:tcp_closed, ^socket} -> flush_socket_messages(socket)
+      {:tcp_error, ^socket, _reason} -> flush_socket_messages(socket)
+    after
+      0 -> :ok
     end
   end
 
@@ -436,11 +715,12 @@ defmodule Brood.Server.ReplBridge do
 
   defp with_heartbeat(activity, fun) do
     beat(activity)
-    beater = spawn(fn -> beat_loop(activity) end)
+    beater = spawn_link(fn -> beat_loop(activity) end)
 
     try do
       fun.()
     after
+      Process.unlink(beater)
       Process.exit(beater, :kill)
     end
   end

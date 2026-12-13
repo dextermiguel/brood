@@ -320,6 +320,21 @@ defmodule Brood.Server.DispatchTest do
     refute oldest.has_more
   end
 
+  test "large snapshots page by encoded size even with no explicit row limit" do
+    row = %{role: "user", text: String.duplicate("x", 4_500_000)}
+    snapshot = %{messages: [row, row, row]}
+    page = Dispatch.window_conversation(snapshot, %{})
+    assert page.history_total == 3
+    assert page.history_omitted > 0
+    assert page.messages != []
+
+    older =
+      Dispatch.window_conversation(snapshot, %{"before" => length(page.messages), "limit" => 10})
+
+    assert older.messages ++ page.messages == snapshot.messages
+    assert older.history_omitted == 0
+  end
+
   test "window_conversation without a limit keeps the full transcript" do
     conversation = %{messages: [%{role: "user", text: "only"}]}
     full = Dispatch.window_conversation(conversation, %{})

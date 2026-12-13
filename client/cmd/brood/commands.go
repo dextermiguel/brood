@@ -944,12 +944,17 @@ func (m model) sendMessage(text string) (model, tea.Cmd) {
 	}
 	text, activeAttachments := m.prepareOutboundAttachmentsAndText(text)
 	text = appendTextAttachments(text, activeAttachments)
+	text = strings.TrimSpace(text)
 	attachments := imageAttachmentPayload(activeAttachments)
 	encodedAttachments := encodeAttachments(apiAttachmentsFromPending(activeAttachments))
 	m.pendingAttachments = nil
 	m.nextImageToken = 0
 	m.pastedBlocks = nil
 	m.nextPasteToken = 0
+	if text == "" && len(attachments) == 0 {
+		m.resetComposer()
+		return m, nil
+	}
 	sendParams := map[string]any{"agent_id": m.activeAgentID, "text": text}
 	if len(attachments) > 0 {
 		sendParams["attachments"] = attachments

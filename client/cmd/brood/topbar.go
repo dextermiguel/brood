@@ -25,16 +25,19 @@ const gitBranchGlyph = "⎇"
 // overlay (toast.go), not chrome. Runtime model/token details live on the
 // footer; they stay on this struct so the status line can reuse details().
 type topBarData struct {
-	brand          string
-	workingDir     string
-	gitBranch      string
-	agentName      string
-	agentStatus    string
-	runningAgents  int
-	spinner        string
-	model          string
-	context        string // "25k / 200k" or "context unknown"
-	contextPercent string // "12.5%" or ""
+	brand         string
+	workingDir    string
+	gitBranch     string
+	agentName     string
+	agentStatus   string
+	runningAgents int
+	spinner       string
+	// subagentWorking: the open agent has a running or compacting descendant,
+	// so an idle status shows the amber delegated spinner.
+	subagentWorking bool
+	model           string
+	context         string // "25k / 200k" or "context unknown"
+	contextPercent  string // "12.5%" or ""
 	// compactImminent mirrors the server's compact_imminent flag.
 	compactImminent bool
 	effort          string
@@ -64,6 +67,9 @@ func (m model) topBarData() topBarData {
 	if m.beamStatus() == "" {
 		d.runningAgents = m.runningAgentCount()
 		d.agentStatus = m.activeAgentStatusLabel()
+		if m.activeAgentID != "" {
+			d.subagentWorking = m.activeSubagentAncestors()[m.activeAgentID]
+		}
 	}
 	if m.displayedAgentID == "" || m.beamStatus() != "" {
 		return d
@@ -114,6 +120,13 @@ func (m model) activeAgentStatusLabel() string {
 	}
 	if m.activeAgentID == "" {
 		return ""
+	}
+	// Live local state outranks a roster snapshot that may still say idle.
+	if m.activeCompacting() {
+		return "compacting"
+	}
+	if m.isGenerating() {
+		return "working"
 	}
 	for _, agent := range m.agents {
 		if agent.ID == m.activeAgentID {
@@ -232,10 +245,32 @@ func formatContextPercent(used, limit int) string {
 	return fmt.Sprintf("%.1f%%", float64(used)*100/float64(limit))
 }
 
+// showsDelegatedSpinner: the open agent is settled (idle or inactive) while
+// one of its subagents is still busy. Any other status — working,
+// compacting, connecting, failed, or unknown/empty — owns the slot instead.
+func (d topBarData) showsDelegatedSpinner() bool {
+	if !d.subagentWorking {
+		return false
+	}
+	switch d.agentStatus {
+	case "idle", "inactive":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d topBarData) statusIcon() string {
 	switch d.agentStatus {
-	case "working", connectingStatusLabel:
+	case "working", "compacting", connectingStatusLabel:
 		return agentWorkingStyle.Render(d.spinner)
+	case "error", "failed", "blocked":
+		return toolFailureStyle.Render("!")
+	}
+	if d.showsDelegatedSpinner() {
+		return agentDelegatedStyle.Render(d.spinner)
+	}
+	switch d.agentStatus {
 	case "inactive":
 		return hintStyle.Render("◇")
 	case "idle":
@@ -248,7 +283,13 @@ func (d topBarData) statusIcon() string {
 func (d topBarData) rightCluster() string {
 	parts := make([]string, 0, 2)
 	if d.agentName != "" {
-		parts = append(parts, hintStyle.Render(d.agentName))
+		name := hintStyle.Render(d.agentName)
+		// The open agent is idle but its workers are not: an amber spinner
+		// beside the name says work is still happening on its behalf.
+		if d.showsDelegatedSpinner() {
+			name = agentDelegatedStyle.Render(d.spinner) + " " + name
+		}
+		parts = append(parts, name)
 	}
 	// Connecting… is the only lifecycle label allowed on the top bar during
 	// initial boot/agent creation; live working status lives on the footer.
@@ -324,8 +365,9 @@ func renderTopBar(d topBarData) string {
 		right = working.rightCluster()
 		left, ok = fit(includeCwd, includeBranch, right)
 	}
-	if !ok && working.agentStatus != "" {
+	if !ok && (working.agentStatus != "" || working.subagentWorking) {
 		working.agentStatus = ""
+		working.subagentWorking = false
 		right = working.rightCluster()
 		left, ok = fit(includeCwd, includeBranch, right)
 	}
@@ -344,8 +386,11 @@ func renderTopBar(d topBarData) string {
 	if right == "" || available < 2 {
 		return left + strings.Repeat(" ", available)
 	}
+	// Reserve the one-column gap before truncating, or the row overflows by
+	// one. xansi.Truncate is escape-aware, so the right cluster keeps its
+	// styling.
 	if lipgloss.Width(right) > available-1 {
-		right = xansi.Truncate(xansi.Strip(right), max(1, available), "…")
+		right = xansi.Truncate(right, max(1, available-1), "…")
 	}
 	gap := max(1, available-lipgloss.Width(right))
 	return left + strings.Repeat(" ", gap) + right

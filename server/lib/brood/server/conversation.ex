@@ -11,9 +11,11 @@ defmodule Brood.Server.Conversation do
     AgentRepl,
     Compaction,
     ContextTokens,
+    ConversationRead,
     ConversationStore,
     Goal,
     Identity,
+    LiveStatus,
     Mentions,
     Question,
     PermissionContext,
@@ -93,11 +95,22 @@ defmodule Brood.Server.Conversation do
                    elem(text, 0) == :background_completions and is_list(elem(text, 1)))) and
              is_integer(hops) do
     attachments = List.wrap(Keyword.get(opts, :attachments, []))
+    # Runs once a deferred (retried) delivery has landed or given up, so the
+    # caller can release anything it held back behind this message.
+    after_retry = Keyword.get(opts, :after_retry)
 
     case deliver_destination(server) do
-      {:ok, _pid, backlog} when backlog >= @deliver_mailbox_limit ->
-        start_delivery_retry(server, sender, text, hops, attachments)
-        {:ok, :retrying}
+      {:ok, pid, backlog} when backlog >= @deliver_mailbox_limit ->
+        key = Keyword.get_lazy(opts, :delivery_ref, &make_ref/0)
+
+        retry =
+          start_delivery_retry(server, pid, key, sender, text, hops, attachments, after_retry)
+
+        # Callers that must track the retry (Agents) get its pid directly, so
+        # a slow registration is never mistaken for a finished retry.
+        if Keyword.get(opts, :return_retry_pid, false),
+          do: {:ok, :retrying, retry},
+          else: {:ok, :retrying}
 
       {:ok, pid, _backlog} ->
         GenServer.cast(pid, {:deliver, sender, text, hops, attachments})
@@ -108,17 +121,92 @@ defmodule Brood.Server.Conversation do
     end
   end
 
-  defp start_delivery_retry(server, sender, text, hops, attachments) do
-    retry = fn -> retry_delivery(server, sender, text, hops, attachments, 1) end
+  # A retried delivery registers itself under the target's pid for its whole
+  # life (see inflight_deliveries/1), so the recipient can tell an undelivered
+  # message is still on its way regardless of what happened to the sender or
+  # to Agents. The entry dies with the task, so a killed retry never lingers.
+  # Registration is acknowledged before this returns, so it is visible to
+  # anyone acting on the {:ok, :retrying} result.
+  defp start_delivery_retry(server, target, key, sender, text, hops, attachments, after_retry) do
+    # A revocable alias: an acknowledgment arriving after the caller stopped
+    # waiting is dropped instead of landing in Agents' mailbox.
+    ack = Process.alias()
 
-    case Task.Supervisor.start_child(Brood.Server.TaskSupervisor, retry) do
-      {:ok, _pid} ->
-        :ok
+    retry = fn ->
+      _ =
+        registry_safe(
+          fn ->
+            Registry.register(
+              Brood.Server.AgentRegistry,
+              {:inflight_delivery, target, key},
+              sender
+            )
+          end,
+          :ok
+        )
 
-      {:error, _reason} ->
-        {:ok, _pid} = Task.start(retry)
-        :ok
+      send(ack, {ack, :registered})
+      result = retry_delivery(server, sender, text, hops, attachments, 1)
+      # Unregister before the callback, so a re-check it triggers sees the
+      # delivery resolved.
+      _ =
+        registry_safe(
+          fn ->
+            Registry.unregister(Brood.Server.AgentRegistry, {:inflight_delivery, target, key})
+          end,
+          :ok
+        )
+
+      if is_function(after_retry, 0), do: after_retry.()
+      result
     end
+
+    pid =
+      case Task.Supervisor.start_child(Brood.Server.TaskSupervisor, retry) do
+        {:ok, pid} -> pid
+        {:error, _reason} -> elem(Task.start(retry), 1)
+      end
+
+    # Monitor while waiting so a retry that dies before acknowledging never
+    # stalls the caller (Agents) for the full timeout.
+    mon = Process.monitor(pid)
+
+    receive do
+      {^ack, :registered} -> :ok
+      {:DOWN, ^mon, :process, _, _} -> :ok
+    after
+      1_000 -> :ok
+    end
+
+    Process.unalias(ack)
+    Process.demonitor(mon, [:flush])
+
+    receive do
+      {^ack, :registered} -> :ok
+    after
+      0 -> :ok
+    end
+
+    pid
+  end
+
+  # AgentRegistry may be absent (standalone tests) or restarting.
+  defp registry_safe(fun, fallback) do
+    fun.()
+  rescue
+    ArgumentError -> fallback
+  end
+
+  @doc "Pids of retry tasks still trying to deliver a message to `target`."
+  def inflight_deliveries(target) when is_pid(target) do
+    fn ->
+      Registry.select(Brood.Server.AgentRegistry, [
+        {{{:inflight_delivery, target, :_}, :"$1", :_}, [], [:"$1"]}
+      ])
+    end
+    |> registry_safe([])
+    # The registry drops a dead task's entry asynchronously.
+    |> Enum.filter(&Process.alive?/1)
   end
 
   defp retry_delivery(server, sender, text, hops, attachments, attempt)
@@ -378,6 +466,11 @@ defmodule Brood.Server.Conversation do
     if Keyword.get(options, :register?, true),
       do: GenServer.cast(Brood.Server.Agents, {:conversation_started, agent_id, self()})
 
+    # A (re)started conversation is at rest. If a crashed predecessor left a
+    # running/compacting row behind, this transition also wakes a parent whose
+    # standing goal is waiting on this child.
+    publish_live_status(agent_id, settings, "idle")
+
     restored_inbox = Map.get(restored, :inbox, [])
     {restored_daemon, restored_non_daemon} = Enum.split_with(restored_inbox, &daemon_item?/1)
 
@@ -410,6 +503,7 @@ defmodule Brood.Server.Conversation do
        turn_output_tokens: 0,
        turn_usage_accounted?: false,
        compact_task: nil,
+       compact_request: nil,
        overflow_compacted: false,
        inbox: restored_user,
        # Messages promoted out of the inbox by :steer. The provider's next
@@ -470,7 +564,15 @@ defmodule Brood.Server.Conversation do
        context_measurement_message_count: length(restored.messages),
        store?: store?,
        pending_manual_approvals: [],
-       manual_approval_waiters: %{}
+       manual_approval_waiters: %{},
+       # A standing goal that settled with `continue` while child subagents
+       # were still running parks here instead of reprompting. Child settle
+       # notices (and monitors on the children) resume it once none remain.
+       goal_waiting_children?: false,
+       published_status: "idle",
+       settle_token: nil,
+       goal_child_monitors: %{},
+       goal_delivery_monitors: %{}
      }}
   end
 
@@ -737,8 +839,11 @@ defmodule Brood.Server.Conversation do
 
     state =
       state
+      |> count_woken_goal_turn()
+      |> clear_goal_wait()
       |> refresh_settings()
       |> Map.put(:recovery_attempt, recovery?)
+      |> Map.put(:compact_request, if(recovery?, do: state.compact_request))
       |> Map.put(:overflow_compacted, if(recovery?, do: state.overflow_compacted, else: false))
       |> maybe_clear_completed_todos(recovery?)
 
@@ -783,6 +888,10 @@ defmodule Brood.Server.Conversation do
     if state.store? and compatible_provider_session?(state) do
       :ok = ConversationStore.clear_provider_session(state.agent_id)
     end
+
+    # Publish before the task composes its prompt, so this agent's own roster
+    # entry already reads running (after_callback would publish it too late).
+    LiveStatus.put(state.agent_id, "running", state.settings[:parent_id])
 
     task =
       Task.Supervisor.async_nolink(Brood.Server.TaskSupervisor, fn ->
@@ -979,6 +1088,267 @@ defmodule Brood.Server.Conversation do
   end
 
   defp settle_goal(state, :continue) do
+    cond do
+      # Out of budget: pause now instead of parking, so a report-woken turn
+      # can never run past Goal.max_turns() (continue_goal pauses here).
+      (state.settings.goal_turns || 0) + 1 >= Goal.max_turns() ->
+        continue_goal(clear_goal_wait(state))
+
+      true ->
+        # A message still being retried into this agent (e.g. a child report
+        # deferred by backpressure) must land before a synthetic continuation.
+        # This also covers recovery paths (child DOWN, Agents restart
+        # reconciliation) that resolve children without Agents' ordering.
+        inflight = inflight_deliveries(self())
+
+        case LiveStatus.active_children(state.agent_id) do
+          [] when inflight == [] ->
+            continue_goal(clear_goal_wait(state))
+
+          children ->
+            state |> wait_for_goal_children(children) |> watch_goal_deliveries(inflight)
+        end
+    end
+  end
+
+  defp settle_goal(state, :missing) do
+    :ok = AgentMetadata.update(state.agent_id, %{goal_status: "paused"})
+    state = refresh_settings(state)
+    broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
+
+    note = %{
+      role: "system",
+      text:
+        "Standing goal paused: the assistant did not include a <goal-status> trailer. Use /goal resume to continue."
+    }
+
+    persist_system(state, note)
+  end
+
+  defp settle_goal(state, _), do: state
+
+  # Park behind in-flight deliveries. The delivered message wakes this agent
+  # through the inbox; a retry that gives up or is killed resolves via DOWN.
+  defp watch_goal_deliveries(state, pids) do
+    watched = Map.get(state, :goal_delivery_monitors, %{})
+
+    watched =
+      Enum.reduce(pids, watched, fn pid, acc ->
+        if pid in Map.values(acc), do: acc, else: Map.put(acc, Process.monitor(pid), pid)
+      end)
+
+    state |> Map.put(:goal_waiting_children?, true) |> Map.put(:goal_delivery_monitors, watched)
+  end
+
+  # Apply a goal decision that ends or pauses the goal without starting a
+  # turn, so queued work drained right after cannot erase it. A continuation
+  # with budget left is skipped: the drained turn's own settle re-decides.
+  defp settle_terminal_goal(state, decision) do
+    terminal? =
+      decision in [:complete, :missing] or
+        (decision == :continue and (state.settings.goal_turns || 0) + 1 >= Goal.max_turns())
+
+    if terminal? and Goal.active?(state.settings),
+      do: settle_goal(state, decision),
+      else: state
+  end
+
+  # Child subagents are still working: reprompting now would spend a goal turn
+  # (and tokens) re-reading the same state. Stay at rest; the child's relayed
+  # report wakes this agent normally, and a child that stops without one
+  # (failure, cancel, empty reply, crash) is caught by :child_settled or by
+  # the monitor armed here.
+  #
+  # Each awaited child is resolved only by its own :child_settled notice or
+  # its DOWN, never by a registry rescan alone. Agents forwards the notice
+  # after the child's report relay, so a child that already reads idle in the
+  # registry but whose report is still in flight keeps the goal parked until
+  # the report lands (which wakes this agent through the inbox instead).
+  defp wait_for_goal_children(state, children) do
+    already_waiting? = Map.get(state, :goal_waiting_children?, false)
+    monitors = Map.get(state, :goal_child_monitors, %{})
+
+    monitors =
+      Enum.reduce(children, monitors, fn {id, pid}, acc ->
+        if Enum.any?(acc, fn {_ref, {watched_id, _}} -> watched_id == id end),
+          do: acc,
+          else: Map.put(acc, Process.monitor(pid), {id, pid})
+      end)
+
+    state =
+      state |> Map.put(:goal_waiting_children?, true) |> Map.put(:goal_child_monitors, monitors)
+
+    if already_waiting? or children == [] do
+      state
+    else
+      broadcast(state, %{
+        event: "goal.waiting",
+        goal: goal_snapshot(state.settings),
+        children: Enum.map(children, &elem(&1, 0))
+      })
+
+      persist_system(state, %{
+        role: "system",
+        text: "Standing goal waiting on #{length(children)} active subagent(s) before continuing."
+      })
+    end
+  end
+
+  # A parked goal woken by inbound work (a child's report, a user message)
+  # runs a goal turn without passing through continue_goal/1. Count it so a
+  # spawn-and-continue loop still hits Goal.max_turns(); the next continue
+  # then pauses at the budget as usual.
+  defp count_woken_goal_turn(state) do
+    if Map.get(state, :goal_waiting_children?, false) and Goal.active?(state.settings) do
+      turns = (state.settings.goal_turns || 0) + 1
+      :ok = AgentMetadata.update(state.agent_id, %{goal_turns: turns})
+      state = refresh_settings(state)
+      broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
+      state
+    else
+      state
+    end
+  end
+
+  defp clear_goal_wait(state) do
+    state
+    |> Map.get(:goal_child_monitors, %{})
+    |> Enum.each(fn {ref, _child} -> Process.demonitor(ref, [:flush]) end)
+
+    state
+    |> Map.get(:goal_delivery_monitors, %{})
+    |> Enum.each(fn {ref, _pid} -> Process.demonitor(ref, [:flush]) end)
+
+    state
+    |> Map.put(:goal_waiting_children?, false)
+    |> Map.put(:goal_child_monitors, %{})
+    |> Map.put(:goal_delivery_monitors, %{})
+  end
+
+  # Whether a `continue` would reprompt now rather than park: no active child
+  # and no message still being retried into this agent. Shared by the
+  # post-turn compaction predicate so both paths agree.
+  defp goal_ready_to_continue?(state) do
+    LiveStatus.active_children(state.agent_id) == [] and inflight_deliveries(self()) == []
+  end
+
+  # An awaited child died. Its report relay may still sit unprocessed in
+  # Agents' mailbox (cast before it died, so ahead of anything sent now), and
+  # no retry is registered yet. Route the DOWN through Agents as a barrier: it
+  # answers with :child_settled only after that relay is delivered or its
+  # retry resolves. The entry stays awaited until then; an Agents restart
+  # resolves it via :reconcile_goal_wait (the dead child reads inactive).
+  defp goal_child_down(state, child_id) do
+    case Process.whereis(Brood.Server.Agents) do
+      pid when is_pid(pid) ->
+        GenServer.cast(pid, {:child_down, child_id, self()})
+        state
+
+      nil ->
+        state |> resolve_goal_child(child_id) |> maybe_resume_goal_wait()
+    end
+  end
+
+  # Stop awaiting one child (its settle notice or DOWN arrived).
+  defp resolve_goal_child(state, child_id) do
+    {resolved, kept} =
+      state
+      |> Map.get(:goal_child_monitors, %{})
+      |> Enum.split_with(fn {_ref, {id, _pid}} -> id == child_id end)
+
+    Enum.each(resolved, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
+    Map.put(state, :goal_child_monitors, Map.new(kept))
+  end
+
+  defp reconcile_goal_children(state) do
+    state
+    |> Map.get(:goal_child_monitors, %{})
+    |> Enum.reject(fn {_ref, {id, pid}} ->
+      LiveStatus.status(id, pid) in LiveStatus.active_statuses()
+    end)
+    # Same barrier as a DOWN: a report the child relayed before this cast may
+    # still be queued behind it, so let Agents answer after that report.
+    |> Enum.reduce(state, fn {_ref, {id, _pid}}, acc -> goal_child_down(acc, id) end)
+  end
+
+  # Re-evaluate a parked goal. Resume only when this agent is genuinely at
+  # rest, every awaited child has reported settled, and no child is active.
+  defp maybe_resume_goal_wait(state) do
+    cond do
+      not Map.get(state, :goal_waiting_children?, false) ->
+        state
+
+      not is_nil(state.task) or not is_nil(state.compact_task) ->
+        state
+
+      not Goal.active?(state.settings) ->
+        clear_goal_wait(state)
+
+      # Queued work arrived while parked (e.g. during a compaction): run it;
+      # that turn's own settle re-decides the goal.
+      pending_work?(state) ->
+        drain_and_start(state)
+
+      map_size(Map.get(state, :goal_child_monitors, %{})) > 0 ->
+        state
+
+      # A sibling retry may have already cast its message (queued ahead of
+      # its own DOWN) and unregistered; wait for every watched delivery's DOWN.
+      map_size(Map.get(state, :goal_delivery_monitors, %{})) > 0 ->
+        state
+
+      true ->
+        state |> clear_goal_wait() |> settle_goal(:continue)
+    end
+  end
+
+  # Publish this conversation's run status to the lock-free registry. A
+  # subagent leaving running/compacting tells Agents, which forwards the
+  # notice to the parent after any relay this same callback already cast, so
+  # a waiting parent sees the child's report before deciding to continue.
+  defp sync_live_status(state) when is_map(state) do
+    status =
+      cond do
+        state.task -> "running"
+        state.compact_task -> "compacting"
+        true -> "idle"
+      end
+
+    parent_id = state.settings[:parent_id]
+    LiveStatus.put(state.agent_id, status, parent_id)
+
+    # The transition is derived from this process's own memory, not from the
+    # ETS row's history, so a recreated (emptied) table can never swallow a
+    # settle notice. Only subagents notify; a reparent reloads settings and
+    # Agents itself tells the former parent. The token pairs this notice with
+    # a report relay cast in the same callback (see Agents deferred relays).
+    if status == "idle" and Map.get(state, :published_status) in LiveStatus.active_statuses() and
+         is_binary(parent_id) do
+      GenServer.cast(
+        Brood.Server.Agents,
+        {:child_settled, state.agent_id, Map.get(state, :settle_token)}
+      )
+    end
+
+    state |> Map.put(:published_status, status) |> Map.put(:settle_token, nil)
+  end
+
+  defp publish_live_status(agent_id, settings, status) when is_binary(agent_id) do
+    parent_id = if is_map(settings), do: settings[:parent_id]
+    previous = LiveStatus.put(agent_id, status, parent_id)
+
+    # Init only: a crashed predecessor's leftover active row signals the
+    # transition (the parent's monitor on the old pid covers a lost table).
+    if status == "idle" and previous in LiveStatus.active_statuses() and is_binary(parent_id) do
+      GenServer.cast(Brood.Server.Agents, {:child_settled, agent_id})
+    end
+
+    :ok
+  end
+
+  defp publish_live_status(_agent_id, _settings, _status), do: :ok
+
+  defp continue_goal(state) do
     turns = (state.settings.goal_turns || 0) + 1
 
     if turns >= Goal.max_turns() do
@@ -1009,23 +1379,9 @@ defmodule Brood.Server.Conversation do
     end
   end
 
-  defp settle_goal(state, :missing) do
-    :ok = AgentMetadata.update(state.agent_id, %{goal_status: "paused"})
-    state = refresh_settings(state)
-    broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
-
-    note = %{
-      role: "system",
-      text:
-        "Standing goal paused: the assistant did not include a <goal-status> trailer. Use /goal resume to continue."
-    }
-
-    persist_system(state, note)
-  end
-
-  defp settle_goal(state, _), do: state
-
   defp pause_goal(state, reason) do
+    state = clear_goal_wait(state)
+
     if Goal.active?(state.settings) do
       :ok = AgentMetadata.update(state.agent_id, %{goal_status: "paused"})
       state = refresh_settings(state)
@@ -2190,6 +2546,22 @@ defmodule Brood.Server.Conversation do
   defp trailing_user_input_item?(%{"role" => "user"}), do: true
   defp trailing_user_input_item?(_), do: false
 
+  # Deferral is a live tool-loop signal, never work to run on the next
+  # unrelated submit after cancellation or a daemon restart.
+  defp defer_compaction(state, focus) do
+    %{state | task: Map.put(state.task, :pending_compact_focus, focus || true)}
+  end
+
+  # The provider loop checks for a halt *before* draining steering. Consume
+  # those directives before the resumed provider can take another action.
+  # Ordinary queued turns still wait until the current request finishes.
+  defp resume_inference(%{steer_queue: []} = state), do: start_inference_task(state)
+
+  defp resume_inference(state) do
+    {_, state} = commit_inbox(%{state | steer_queue: []}, state.steer_queue)
+    start_inference_task(state)
+  end
+
   defp start_compaction(state, opts) do
     resume? = Keyword.get(opts, :resume, false)
     mid_turn? = Keyword.get(opts, :mid_turn?, false)
@@ -2213,6 +2585,17 @@ defmodule Brood.Server.Conversation do
 
     %{inference: inference, repl: repl, agent_id: agent_id} = state
     fork_input = compaction_fork_input(state, settings, kept, reason)
+    stored? = state.store?
+
+    # Capture the turn anchor before the summarizer can fail. Even a fallback
+    # run on the uncompressed transcript starts a new provider measurement.
+    {request, handoff} =
+      Compaction.handoff(
+        dropped,
+        projection,
+        state.compact_request,
+        if(mid_turn?, do: state.turn_start_message_count)
+      )
 
     prompt_opts = [
       role: AgentMetadata.role(settings),
@@ -2242,6 +2625,17 @@ defmodule Brood.Server.Conversation do
           agent_id,
           repl
         )
+        |> case do
+          {:ok, body} ->
+            # Build only a bounded display prefix off the conversation process.
+            # The retained tail will be appended exactly once after the marker.
+            snapshot = %{agent_id: agent_id, messages: dropped}
+            history = if stored?, do: ConversationRead.for_display(snapshot), else: snapshot
+            {:ok, body, ConversationRead.transport(history)}
+
+          error ->
+            error
+        end
       end)
 
     compact = %{
@@ -2249,6 +2643,7 @@ defmodule Brood.Server.Conversation do
       pid: task.pid,
       baseline: state.messages,
       dropped: dropped,
+      handoff: handoff,
       kept: kept,
       before_tokens: before_tokens,
       context_limit: limit,
@@ -2270,7 +2665,12 @@ defmodule Brood.Server.Conversation do
     event = if is_binary(reason), do: Map.put(event, :reason, reason), else: event
     broadcast(state, event)
 
-    %{state | settings: settings, compact_task: compact}
+    %{
+      state
+      | settings: settings,
+        compact_task: compact,
+        compact_request: if(mid_turn?, do: request)
+    }
   end
 
   defp finish_compaction(%{compact_task: compact} = state, result) do
@@ -2287,8 +2687,8 @@ defmodule Brood.Server.Conversation do
 
       true ->
         case result do
-          {:ok, body} when is_binary(body) ->
-            case apply_compact(state, compact, body) do
+          {:ok, body, history} when is_binary(body) ->
+            case apply_compact(state, compact, body, history) do
               {:ok, state} ->
                 deliver_queued_after_compact(state, compact)
 
@@ -2329,15 +2729,16 @@ defmodule Brood.Server.Conversation do
             "context exceeds model limit (#{compact.before_tokens}/#{limit} tokens) and automatic compaction failed: #{formatted}"
           )
         else
-          start_inference_task(state)
+          resume_inference(state)
         end
 
       true ->
-        enforce_at_rest(state)
+        # A failed idle compact must not strand work queued during it.
+        deliver_queued_after_compact(state, compact)
     end
   end
 
-  defp apply_compact(state, compact, body) do
+  defp apply_compact(state, compact, body, history) do
     suffix = Enum.drop(state.messages, length(compact.baseline))
 
     bindings =
@@ -2348,6 +2749,7 @@ defmodule Brood.Server.Conversation do
       end
 
     case Compaction.build_summary(body,
+           handoff: compact.handoff,
            bindings: bindings,
            todos: state.todos,
            mid_turn?: compact.mid_turn?
@@ -2363,13 +2765,18 @@ defmodule Brood.Server.Conversation do
 
         metadata =
           state.metadata
-          |> Map.drop([:cached_input_tokens, :output_tokens, :projection, :pending_compact_focus])
+          |> Map.drop([:cached_input_tokens, :output_tokens, :projection])
           |> metadata_with_settings(state.settings)
           |> Map.put(:input_tokens, after_tokens)
           |> Map.put(:input_tokens_source, :estimated)
 
         if state.store? do
-          :ok = ConversationStore.append_compact(state.agent_id)
+          :ok =
+            ConversationStore.append_compact(
+              state.agent_id,
+              length(compact.kept) + length(suffix)
+            )
+
           Enum.each(messages, &ConversationStore.append_message(&1, state.agent_id))
           rejournal_pending_inbox(state)
           :ok = ConversationStore.append_metadata(metadata, state.agent_id)
@@ -2397,7 +2804,13 @@ defmodule Brood.Server.Conversation do
           %{agent_id: state.agent_id, automatic: compact.automatic?}
         )
 
-        broadcast(state, %{event: "conversation.replaced", conversation: conversation(state)})
+        display =
+          conversation(state)
+          |> Map.put(:messages, history.messages ++ messages)
+          |> Map.put(:history_omitted, history.history_omitted)
+          |> ConversationRead.transport()
+
+        broadcast(state, %{event: "conversation.replaced", conversation: display})
         {:ok, state}
     end
   end
@@ -2419,16 +2832,23 @@ defmodule Brood.Server.Conversation do
         state
 
       compact.resume? ->
-        start_inference_task(state)
+        resume_inference(state)
 
-      compact.goal_decision == :continue and Goal.active?(state.settings) ->
-        settle_goal(state, :continue)
-
+      # Queued work first (as on a normal settle): a report that landed
+      # during the compaction must run before any synthetic continuation;
+      # that turn's own settle re-decides the goal.
       pending_work?(state) ->
-        drain_and_start(state)
+        state |> settle_terminal_goal(compact.goal_decision) |> drain_and_start()
 
+      # The turn's own decision survives compaction (settle_goal applies the
+      # budget pause, completion, or a missing-trailer pause as usual).
+      not is_nil(compact.goal_decision) and Goal.active?(state.settings) ->
+        state |> settle_goal(compact.goal_decision) |> enforce_at_rest()
+
+      # A child's settle notice that arrived mid-compaction was deferred
+      # (not at rest); re-check now so the parked goal cannot strand.
       true ->
-        enforce_at_rest(state)
+        state |> maybe_resume_goal_wait() |> enforce_at_rest()
     end
   end
 
@@ -2478,7 +2898,8 @@ defmodule Brood.Server.Conversation do
         input: [],
         context_provider: nil,
         context_model: nil,
-        provider_session: nil
+        provider_session: nil,
+        context_measurement_message_count: length(state.messages)
     }
 
     report = context_report(state)
@@ -2559,6 +2980,7 @@ defmodule Brood.Server.Conversation do
       goal: state.settings[:goal] || "",
       goal_status: state.settings[:goal_status] || "none",
       goal_turns: state.settings[:goal_turns] || 0,
+      goal_waiting_children: Map.get(state, :goal_waiting_children?, false),
       permission_mode:
         Map.get(state.settings, :permission_mode, Brood.Server.Permission.default_mode()),
       allow_outside_workdir: Map.get(state.settings, :allow_outside_workdir, false),
@@ -2566,7 +2988,7 @@ defmodule Brood.Server.Conversation do
       pending_manual_approvals: pending_manual_approvals(state),
       claude_session_compatible: stored_provider_session_valid?(state),
       claude_session_model: state.provider_session && state.provider_session.model,
-      context: context_summary(state)
+      context: if(state.task, do: Usage.live_context_summary(state), else: context_summary(state))
     })
   end
 end

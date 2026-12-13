@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // The user-visible bug: the model says what it is about to do, then makes the
 // call. Leaving and re-entering rendered the prose BELOW the tool card, so the
@@ -204,5 +207,106 @@ func TestMissingSequenceNumbersKeepArrivalOrder(t *testing.T) {
 	got := rolesAndBodies(m.messages)
 	if got[1] != "ToolRunning#call-1" || got[2] != "Brood:Let me check the actual state." {
 		t.Fatalf("rows = %q", got)
+	}
+}
+func TestNonDeltaToolStartedAdvancesIncomingTokensWithoutDoubleCountingStreamedTools(t *testing.T) {
+	m := testModel()
+	m.activeAgentID, m.displayedAgentID = "agent-1", "agent-1"
+	m.loading = true
+	m.generationStarted = time.Now()
+
+	// Non-delta tool start (Codex / Antigravity ReplBridge path) must advance incomingChars.
+	code := "Brood.read(\"server/lib/brood/server/codex.ex\")"
+	desc := "Read codex.ex"
+	m.onToolStarted(protocolMessage{CallID: "bridge-1", Tool: "elixir_repl", Code: code, Description: desc})
+	wantNonDelta := len([]rune(code)) + len([]rune(desc))
+	if m.incomingChars != wantNonDelta {
+		t.Fatalf("incomingChars after non-delta tool.started = %d, want %d", m.incomingChars, wantNonDelta)
+	}
+
+	// Streamed tool.call.delta followed by tool.started must not double-count the streamed code.
+	m.incomingChars = 0
+	m.onToolCallDelta(protocolMessage{CallID: "stream-1", Tool: "elixir_repl", Code: "IO.puts("})
+	m.onToolCallDelta(protocolMessage{CallID: "stream-1", Tool: "elixir_repl", Code: ":ok)"})
+	afterDeltas := m.incomingChars
+	m.onToolStarted(protocolMessage{CallID: "stream-1", Tool: "elixir_repl", Code: "IO.puts(:ok)", Description: "Print ok"})
+	if m.incomingChars != afterDeltas {
+		t.Fatalf("streaming tool.started double-counted incomingChars: got %d, want %d", m.incomingChars, afterDeltas)
+	}
+}
+
+func TestToolCompletedUpdatesLiveContextBarMidTurn(t *testing.T) {
+	m := testModel()
+	m.activeAgentID, m.displayedAgentID = "agent-1", "agent-1"
+	m.loading = true
+	m.generationStarted = time.Now()
+	m.contextLimit = 272000
+	m.contextUsed = 12000
+
+	m.onToolStarted(protocolMessage{CallID: "c-live", Tool: "elixir_repl", Code: "1 + 1", Description: "Add"})
+
+	used := 18500
+	limit := 272000
+	pct := 6.8
+	m.onToolCompleted(protocolMessage{
+		CallID:  "c-live",
+		Tool:    "elixir_repl",
+		Status:  "success",
+		Output:  "2",
+		Context: &contextAccountingPayload{Used: &used, Limit: &limit, UsedPct: &pct, Source: "measured"},
+	})
+
+	if m.contextUsed != 18500 || !m.contextUsedKnown || m.contextSource != "measured" {
+		t.Fatalf("tool.completed did not update live context: used=%d known=%v source=%q", m.contextUsed, m.contextUsedKnown, m.contextSource)
+	}
+}
+func TestLiveMetadataUpdatedPreservesOmittedPermissionSettings(t *testing.T) {
+	m := testModel()
+	m.activeAgentID, m.displayedAgentID = "agent-1", "agent-1"
+	m.allowOutsideWorkdir = true
+	m.permissionMode = "allow_all"
+
+	used := 42000
+	limit := 272000
+	pct := 15.4
+	m.onMetadataUpdated(protocolMessage{
+		Type:     "event",
+		Event:    "metadata.updated",
+		AgentID:  "agent-1",
+		Metadata: &conversationPayload{Provider: "codex", Model: "gpt-6.3-astra", InputTokens: 42000},
+		Context:  &contextAccountingPayload{Used: &used, Limit: &limit, UsedPct: &pct, Source: "measured"},
+	})
+
+	if !m.allowOutsideWorkdir {
+		t.Fatalf("metadata.updated without allow_outside_workdir cleared allowOutsideWorkdir")
+	}
+	if m.permissionMode != "allow_all" {
+		t.Fatalf("metadata.updated without permission_mode cleared permissionMode: got %q", m.permissionMode)
+	}
+	if m.contextUsed != 42000 {
+		t.Fatalf("metadata.updated did not apply context: got %d", m.contextUsed)
+	}
+}
+
+func TestCompletionOnlyToolAdvancesIncomingChars(t *testing.T) {
+	m := testModel()
+	m.activeAgentID, m.displayedAgentID = "agent-1", "agent-1"
+	m.loading = true
+	m.generationStarted = time.Now()
+
+	code := "Brood.sh(\"git status\")"
+	desc := "Check git status"
+	m.onToolCompleted(protocolMessage{
+		CallID:      "orphan-1",
+		Tool:        "elixir_repl",
+		Code:        code,
+		Description: desc,
+		Status:      "success",
+		Output:      "clean",
+	})
+
+	want := len([]rune(code)) + len([]rune(desc))
+	if m.incomingChars != want {
+		t.Fatalf("completion-only incomingChars = %d, want %d", m.incomingChars, want)
 	}
 }

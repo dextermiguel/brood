@@ -1034,4 +1034,254 @@ defmodule Brood.Server.ConversationTest do
     refute_received {:conversation_event, %{event: "assistant.failed"}}
     assert %{session_id: "thr-fresh"} = :sys.get_state(conversation).provider_session
   end
+
+  test "unmeasured provider turns refresh estimated input_tokens as the transcript grows without double-counting output_tokens" do
+    reply_body = String.duplicate("analysis ", 400)
+
+    inference = fn _messages ->
+      {:ok, %{text: reply_body, provider: "codex", model: "gpt-5.6-luna", output_tokens: 60}}
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("first prompt", conversation)
+
+    assert_receive {:conversation_event,
+                    %{event: "assistant.completed", metadata: first_meta, context: first_ctx}},
+                   1_000
+
+    assert first_meta.output_tokens == 60
+    assert first_meta.input_tokens_source == :estimated
+    assert first_meta.input_tokens == first_ctx.used
+    assert first_ctx.used > 0
+
+    assert {:ok, _} = Conversation.submit(String.duplicate("more context ", 400), conversation)
+
+    assert_receive {:conversation_event,
+                    %{event: "assistant.completed", metadata: second_meta, context: second_ctx}},
+                   1_000
+
+    assert second_meta.output_tokens == 60
+    assert second_meta.input_tokens_source == :estimated
+    assert second_meta.input_tokens == second_ctx.used
+    assert second_ctx.used > first_ctx.used
+  end
+
+  test "measured final turns bill full-turn billed_input_tokens, keep single-request context meter, and advance measurement message count" do
+    inference = fn _messages ->
+      {:ok,
+       %{
+         text: "measured reply",
+         provider: "codex",
+         model: "gpt-5.6-luna",
+         input_tokens: 1_000,
+         cached_input_tokens: 800,
+         billed_input_tokens: 2_500,
+         billed_cached_input_tokens: 2_000,
+         output_tokens: 25
+       }}
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+
+    assert {:ok, _} = Conversation.submit("turn one", conversation)
+    assert_receive {:conversation_event, %{event: "assistant.completed", context: ctx1}}, 1_000
+    assert ctx1.used == 1_000
+    assert ctx1.source == :measured
+
+    snap1 = Conversation.snapshot(conversation)
+    assert snap1.usage_input_tokens == 2_500
+    assert snap1.usage_cache_tokens == 2_000
+    assert snap1.usage_output_tokens == 25
+    refute Map.has_key?(snap1, :billed_input_tokens)
+    refute Map.has_key?(snap1, :billed_cached_input_tokens)
+
+    state1 = :sys.get_state(conversation)
+    assert state1.context_measurement_message_count == length(state1.messages)
+  end
+
+  test "tool.completed and non-billing metadata.updated broadcast live context mid-turn without double-billing" do
+    parent = self()
+
+    inference = fn _messages ->
+      send(parent, {:infer, self()})
+
+      receive do
+        :finish ->
+          {:ok,
+           %{
+             text: "done",
+             provider: "codex",
+             model: "gpt-5.6-luna",
+             input_tokens: 12_000,
+             cached_input_tokens: 10_000,
+             billed_input_tokens: 25_000,
+             billed_cached_input_tokens: 20_000,
+             output_tokens: 55
+           }}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("check live updates", conversation)
+    assert_receive {:infer, infer_pid}, 1_000
+    %{run_id: run_id} = :sys.get_state(conversation)
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "tool.completed",
+         tool: "elixir_repl",
+         call_id: "c1",
+         code: "Brood.read(\"README.md\")",
+         description: "Read README",
+         status: "success",
+         output: String.duplicate("readme ", 400)
+       }}
+    )
+
+    assert_receive {:conversation_event, %{event: "tool.completed", context: tool_ctx}}, 1_000
+    assert tool_ctx.used > 0
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "metadata.updated",
+         account_usage?: false,
+         metadata: %{
+           provider: "codex",
+           model: "gpt-5.6-luna",
+           input_tokens: 9_500,
+           cached_input_tokens: 8_000
+         }
+       }}
+    )
+
+    assert_receive {:conversation_event,
+                    %{event: "metadata.updated", metadata: live_meta, context: live_ctx}},
+                   1_000
+
+    assert live_meta.input_tokens == 9_500
+    assert live_ctx.used == 9_500
+    assert live_ctx.source == :measured
+    refute Map.get(live_meta, :usage_turns)
+
+    send(infer_pid, :finish)
+
+    assert_receive {:conversation_event, %{event: "assistant.completed", metadata: final_meta}},
+                   1_000
+
+    assert final_meta.output_tokens == 55
+    snap = Conversation.snapshot(conversation)
+    assert snap.usage_turns == 1
+    assert snap.usage_input_tokens == 25_000
+    assert snap.usage_cache_tokens == 20_000
+    assert snap.usage_output_tokens == 55
+  end
+
+  test "rejected live metadata after pruning preserves projected context growth and measured baseline adds large tool output" do
+    parent = self()
+
+    inference = fn _messages ->
+      send(parent, {:infer, self()})
+
+      receive do
+        :finish ->
+          {:ok,
+           %{
+             text: "done",
+             provider: "codex",
+             model: "gpt-5.6-luna",
+             input_tokens: 30_000,
+             cached_input_tokens: 28_000,
+             output_tokens: 40
+           }}
+      end
+    end
+
+    {:ok, conversation} = Conversation.start_link(name: nil, inference: inference, store: false)
+    :ok = Conversation.subscribe(self(), conversation)
+    assert {:ok, _} = Conversation.submit("start", conversation)
+    assert_receive {:infer, infer_pid}, 1_000
+    %{run_id: run_id} = :sys.get_state(conversation)
+
+    # Pre-result rollout measurement anchors at 30_000 before tool c1 lands.
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "metadata.updated",
+         account_usage?: false,
+         metadata: %{provider: "codex", model: "gpt-5.6-luna", input_tokens: 30_000}
+       }}
+    )
+
+    assert_receive {:conversation_event, %{event: "metadata.updated", context: base_ctx}}, 1_000
+    assert base_ctx.used == 30_000
+
+    # Large tool c1 lands after the measurement: live context must rise above 30_000.
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "tool.completed",
+         tool: "elixir_repl",
+         call_id: "c1",
+         code: "read()",
+         description: "Read large file",
+         status: "success",
+         output: String.duplicate("a", 40_000)
+       }}
+    )
+
+    assert_receive {:conversation_event, %{event: "tool.completed", context: after_c1}}, 1_000
+    assert after_c1.used >= 39_000
+    assert Conversation.snapshot(conversation).context.used == after_c1.used
+
+    # Prune c1 (invalidating projection for this run), then receive a large c2 tool result,
+    # followed by a rejected live measurement: post-prune growth from c2 must NOT be erased.
+    assert {:ok, _} = Conversation.prune_tool_calls(["c1"], conversation)
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "tool.completed",
+         tool: "elixir_repl",
+         call_id: "c2",
+         code: "read2()",
+         description: "Read second large file",
+         status: "success",
+         output: String.duplicate("b", 40_000)
+       }}
+    )
+
+    assert_receive {:conversation_event, %{event: "tool.completed", context: after_c2}}, 1_000
+    assert after_c2.used > 30_000
+
+    send(
+      conversation,
+      {:tool_event, run_id,
+       %{
+         event: "metadata.updated",
+         account_usage?: false,
+         metadata: %{provider: "codex", model: "gpt-5.6-luna", input_tokens: 31_000}
+       }}
+    )
+
+    assert_receive {:conversation_event, %{event: "metadata.updated", context: after_rejected}},
+                   1_000
+
+    assert after_rejected.used == after_c2.used
+    # Pruning c1 and adding an equal-sized c2 must stay near after_c1 instead of resurrecting c1.
+    assert abs(after_c2.used - after_c1.used) < 500
+
+    send(infer_pid, :finish)
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+  end
 end

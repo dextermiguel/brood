@@ -651,3 +651,77 @@ func TestAttachmentErrorRendersInlineAboveComposer(t *testing.T) {
 		t.Fatalf("typing should clear attachment error, got %q", updated.attachmentError)
 	}
 }
+func TestLargePasteWithTrailingNewlineReconcilesQueuedEchoWithoutDuplicating(t *testing.T) {
+	m, writer := attachModel(t)
+	m.loading = true
+	m.generationStarted = time.Now()
+	pasted := "  ## 1. The game\r\n\r\nline2\r\nline3\r\nline4\r\nline5\r\n"
+	wantTrimmed := "## 1. The game\n\nline2\nline3\nline4\nline5"
+
+	updated, _ := m.Update(pasteBatch(pasted))
+	sentModel, cmd := updated.(model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	sent := sentModel.(model)
+	runCmd(cmd)
+
+	if len(sent.queuedInbox) != 1 {
+		t.Fatalf("optimistic queuedInbox len = %d, want 1", len(sent.queuedInbox))
+	}
+	if sent.queuedInbox[0].body != wantTrimmed {
+		t.Fatalf("optimistic queued body = %q, want %q", sent.queuedInbox[0].body, wantTrimmed)
+	}
+	if req := writer.requested("conversation.send"); !strings.Contains(req, "## 1. The game\\n\\nline2\\nline3\\nline4\\nline5") || strings.Contains(req, "\\r") {
+		t.Fatalf("unexpected conversation.send payload: %q", req)
+	}
+
+	// Server trims outbound text (dispatch.ex String.trim/1) and echoes inbox.queued.
+	sent.applyProtocol(protocolMessage{
+		Type:       "event",
+		Event:      "inbox.queued",
+		AgentID:    sent.activeAgentID,
+		QueueCount: 1,
+		Message:    &apiMessage{Role: "user", Text: wantTrimmed},
+	})
+	if len(sent.queuedInbox) != 1 {
+		t.Fatalf("queuedInbox duplicated after inbox.queued echo: got %d rows (%#v)", len(sent.queuedInbox), sent.queuedInbox)
+	}
+}
+
+func TestLargePasteWithTrailingNewlineReconcilesIdleMessageWithoutDuplicating(t *testing.T) {
+	m, _ := attachModel(t)
+	pasted := "line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\n"
+	wantTrimmed := "line1\nline2\nline3\nline4\nline5\nline6"
+
+	updated, _ := m.Update(pasteBatch(pasted))
+	sentModel, cmd := updated.(model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	sent := sentModel.(model)
+	runCmd(cmd)
+
+	if len(sent.messages) != 1 || sent.messages[0].body != wantTrimmed {
+		t.Fatalf("optimistic messages = %#v, want single trimmed message", sent.messages)
+	}
+
+	sent.applyProtocol(protocolMessage{
+		Type:    "event",
+		Event:   "message.created",
+		AgentID: sent.activeAgentID,
+		Message: &apiMessage{Role: "user", Text: wantTrimmed},
+	})
+	if len(sent.messages) != 1 {
+		t.Fatalf("messages duplicated after message.created echo: got %d rows", len(sent.messages))
+	}
+}
+
+func TestWhitespaceOnlyLargePasteDoesNotSend(t *testing.T) {
+	m, writer := attachModel(t)
+	updated, _ := m.Update(pasteBatch("\n\n\n\n\n\n"))
+	sentModel, cmd := updated.(model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	sent := sentModel.(model)
+	runCmd(cmd)
+
+	if req := writer.requested("conversation.send"); req != "" {
+		t.Fatalf("whitespace-only paste should not send, got %q", req)
+	}
+	if len(sent.messages) != 0 || len(sent.queuedInbox) != 0 {
+		t.Fatalf("whitespace-only paste should not append optimistic rows: msgs=%d queued=%d", len(sent.messages), len(sent.queuedInbox))
+	}
+}

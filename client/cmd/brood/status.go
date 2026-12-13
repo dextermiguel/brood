@@ -31,7 +31,7 @@ func (m model) agentRuntimeSummary() string {
 		if !m.agentInScope(agent) {
 			continue
 		}
-		if agent.Status == "running" {
+		if agent.Status == "running" || agent.Status == "compacting" {
 			live++
 		} else {
 			idle++
@@ -56,7 +56,7 @@ func (m model) activeAgentIsRunning() bool {
 	if m.beamStatus() != "" {
 		return false
 	}
-	if m.isGenerating() {
+	if m.isGenerating() || m.activeCompacting() {
 		return true
 	}
 	if m.activeAgentID == "" {
@@ -64,7 +64,7 @@ func (m model) activeAgentIsRunning() bool {
 	}
 	for _, agent := range m.agents {
 		if agent.ID == m.activeAgentID {
-			return agent.Status == "running"
+			return agent.Status == "running" || agent.Status == "compacting"
 		}
 	}
 	return false

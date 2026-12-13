@@ -8,7 +8,8 @@ defmodule Brood.Server.OrchestratorModeTest do
     Conversation,
     ConversationRead,
     Dispatch,
-    Prompt
+    Prompt,
+    Template
   }
 
   alias Brood.Server.Provider.Router
@@ -346,6 +347,175 @@ defmodule Brood.Server.OrchestratorModeTest do
     assert Enum.at(on_texts, -2) =~ guidance
     assert List.last(on_texts) == "refactor the parser"
     assert on_joined =~ guidance
+  end
+
+  @tag :tmp_dir
+  test "built-in orchestrator template enables orchestrator mode on materialize, create, and spawn without leaking to worker children" do
+    Application.put_env(:brood_server, :default_inference, fn _messages, _settings ->
+      {:ok, %{text: "done"}}
+    end)
+
+    :ok = Template.ensure_builtins()
+
+    # Direct materialize sets orchestrator: true on AgentMetadata.
+    direct_id = "mat-orch-1174402"
+    assert {:ok, %{orchestrator: true}} = Template.materialize("orchestrator", direct_id)
+    assert AgentMetadata.load(direct_id).orchestrator == true
+
+    # Agents.create/1 with the built-in orchestrator template enables live orchestrator mode.
+    assert {:ok, created} = Agents.create("orchestrator")
+    on_exit(fn -> Agents.delete(created.id) end)
+    assert created.orchestrator == true
+    assert AgentMetadata.load(created.id).orchestrator == true
+    created_pid = :sys.get_state(Agents).agents[created.id]
+    assert Conversation.snapshot(created_pid).orchestrator == true
+
+    # Agents.spawn/5 with the built-in orchestrator template enables live orchestrator mode.
+    {:ok, plain_parent} = Agents.create()
+    on_exit(fn -> Agents.delete(plain_parent.id) end)
+    refute AgentMetadata.load(plain_parent.id).orchestrator
+
+    assert {:ok, spawned_orch_id} =
+             Agents.spawn(plain_parent.id, "orchestrator", "coordinate track", 0,
+               name: "track-orch"
+             )
+
+    on_exit(fn -> Agents.delete(spawned_orch_id) end)
+    assert AgentMetadata.load(spawned_orch_id).orchestrator == true
+    spawned_orch_pid = :sys.get_state(Agents).agents[spawned_orch_id]
+    assert Conversation.snapshot(spawned_orch_pid).orchestrator == true
+
+    # Worker children (researcher & implementer) spawned from an orchestrator still do not inherit orchestrator mode.
+    for {template, child_name} <- [{"researcher", "orch-res"}, {"implementer", "orch-impl"}] do
+      assert {:ok, worker_id} =
+               Agents.spawn(created.id, template, "do scoped work", 0, name: child_name)
+
+      on_exit(fn -> Agents.delete(worker_id) end)
+      assert AgentMetadata.load(worker_id).orchestrator == false
+      worker_pid = :sys.get_state(Agents).agents[worker_id]
+      assert Conversation.snapshot(worker_pid).orchestrator == false
+    end
+  end
+
+  @tag :tmp_dir
+  test "custom template with orchestrator: true enables orchestrator mode and injects runtime guidance on spawn" do
+    Application.put_env(:brood_server, :default_inference, fn _messages, _settings ->
+      {:ok, %{text: "done"}}
+    end)
+
+    guidance = String.trim(Files.read("orchestrator.md"))
+
+    assert {:ok, _} =
+             Template.save("release-coordinator", %{
+               description: "Coordinates release tracks",
+               prompt: "Coordinate release work via subagents.",
+               orchestrator: true
+             })
+
+    assert {:ok, _} =
+             Template.save("scoped-worker", %{
+               description: "Executes scoped tasks",
+               prompt: "Execute the scoped task directly.",
+               orchestrator: false
+             })
+
+    {:ok, parent} = Agents.create()
+    on_exit(fn -> Agents.delete(parent.id) end)
+
+    assert {:ok, coord_id} =
+             Agents.spawn(parent.id, "release-coordinator", "ship release", 0, name: "rel-coord")
+
+    on_exit(fn -> Agents.delete(coord_id) end)
+    assert AgentMetadata.load(coord_id).orchestrator == true
+    coord_pid = :sys.get_state(Agents).agents[coord_id]
+    assert Conversation.snapshot(coord_pid).orchestrator == true
+
+    coord_runtime = Prompt.runtime_context(agent_id: coord_id, agents: [], todos: [])
+    assert coord_runtime =~ "Mode: orchestrator"
+    assert coord_runtime =~ guidance
+
+    assert {:ok, worker_id} =
+             Agents.spawn(coord_id, "scoped-worker", "run check", 0, name: "rel-worker")
+
+    on_exit(fn -> Agents.delete(worker_id) end)
+    assert AgentMetadata.load(worker_id).orchestrator == false
+    worker_pid = :sys.get_state(Agents).agents[worker_id]
+    assert Conversation.snapshot(worker_pid).orchestrator == false
+
+    worker_runtime = Prompt.runtime_context(agent_id: worker_id, agents: [], todos: [])
+    refute worker_runtime =~ "Mode: orchestrator"
+    refute worker_runtime =~ guidance
+  end
+
+  @tag :tmp_dir
+  test "legacy built-in orchestrator metadata enables orchestrator mode on create, while explicit false disables it" do
+    dir = Path.join(Template.root(), "orchestrator")
+    :ok = File.mkdir_p(dir)
+
+    :ok =
+      File.write(
+        Path.join(dir, "metadata.json"),
+        Jason.encode!(%{
+          "name" => "orchestrator",
+          "description" => "Legacy durable orchestrator"
+        }) <> "\n"
+      )
+
+    :ok = File.write(Path.join(dir, "TEMPLATE.md"), "Legacy prompt.\n")
+    :ok = Template.ensure_builtins()
+
+    assert {:ok, legacy_agent} = Agents.create("orchestrator")
+    on_exit(fn -> Agents.delete(legacy_agent.id) end)
+    assert legacy_agent.orchestrator == true
+    assert AgentMetadata.load(legacy_agent.id).orchestrator == true
+    legacy_pid = :sys.get_state(Agents).agents[legacy_agent.id]
+    assert Conversation.snapshot(legacy_pid).orchestrator == true
+
+    assert {:ok, %{orchestrator: false}} =
+             Template.save("orchestrator", %{orchestrator: false})
+
+    assert {:ok, disabled_agent} = Agents.create("orchestrator")
+    on_exit(fn -> Agents.delete(disabled_agent.id) end)
+    assert disabled_agent.orchestrator == false
+    assert AgentMetadata.load(disabled_agent.id).orchestrator == false
+    disabled_pid = :sys.get_state(Agents).agents[disabled_agent.id]
+    assert Conversation.snapshot(disabled_pid).orchestrator == false
+  end
+
+  @tag :tmp_dir
+  test "Agents.spawn explicit :orchestrator option overrides template default and rejects non-booleans" do
+    Application.put_env(:brood_server, :default_inference, fn _messages, _settings ->
+      {:ok, %{text: "done"}}
+    end)
+
+    :ok = Template.ensure_builtins()
+    {:ok, parent} = Agents.create()
+    on_exit(fn -> Agents.delete(parent.id) end)
+
+    assert {:ok, disabled_id} =
+             Agents.spawn(parent.id, "orchestrator", "work directly", 0,
+               name: "orch-opt-off",
+               orchestrator: false
+             )
+
+    on_exit(fn -> Agents.delete(disabled_id) end)
+    assert AgentMetadata.load(disabled_id).orchestrator == false
+    disabled_pid = :sys.get_state(Agents).agents[disabled_id]
+    assert Conversation.snapshot(disabled_pid).orchestrator == false
+
+    assert {:ok, enabled_id} =
+             Agents.spawn(parent.id, "researcher", "coordinate search", 0,
+               name: "res-opt-on",
+               orchestrator: true
+             )
+
+    on_exit(fn -> Agents.delete(enabled_id) end)
+    assert AgentMetadata.load(enabled_id).orchestrator == true
+    enabled_pid = :sys.get_state(Agents).agents[enabled_id]
+    assert Conversation.snapshot(enabled_pid).orchestrator == true
+
+    assert {:error, _} =
+             Agents.spawn(parent.id, "orchestrator", "bad opt", 0, orchestrator: "false")
   end
 
   defp assert_until_idle(conv, attempts \\ 50)

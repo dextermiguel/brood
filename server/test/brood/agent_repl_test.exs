@@ -261,4 +261,78 @@ defmodule Brood.Server.AgentReplTest do
     assert output =~ agent_id
     assert output =~ Brood.Server.Template.root()
   end
+
+  test "dying caller kills the in-flight eval worker and unblocks the next eval with bindings intact" do
+    {:ok, repl} = AgentRepl.start_link([])
+    assert {:ok, "42"} = AgentRepl.eval(repl, "kept = 42")
+
+    test_pid = self()
+    pid_literal = inspect(:erlang.pid_to_list(test_pid))
+
+    code = """
+    send(:erlang.list_to_pid(#{pid_literal}), {:worker_pid, self()})
+    abandoned = 999
+    Process.sleep(:infinity)
+    """
+
+    caller =
+      spawn(fn ->
+        AgentRepl.eval(repl, code)
+      end)
+
+    assert_receive {:worker_pid, worker_pid}, 2_000
+    worker_mon = Process.monitor(worker_pid)
+
+    Process.exit(caller, :kill)
+
+    assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, 1_000
+
+    # Next call succeeds immediately with prior bindings intact and abandoned binding discarded.
+    assert {:ok, "42"} = AgentRepl.eval(repl, "kept")
+    assert {:error, _} = AgentRepl.eval(repl, "abandoned")
+  end
+
+  test "a queued caller that dies before its turn is skipped without running" do
+    {:ok, repl} = AgentRepl.start_link([])
+    test_pid = self()
+    pid_literal = inspect(:erlang.pid_to_list(test_pid))
+
+    first_code = """
+    send(:erlang.list_to_pid(#{pid_literal}), {:first_started, self()})
+    receive do: (:release -> :first_done)
+    """
+
+    first_task = Task.async(fn -> AgentRepl.eval(repl, first_code) end)
+    assert_receive {:first_started, first_worker}, 2_000
+
+    dead_caller =
+      spawn(fn ->
+        AgentRepl.eval(
+          repl,
+          "send(:erlang.list_to_pid(#{pid_literal}), :dead_caller_ran); :oops"
+        )
+      end)
+
+    dead_mon = Process.monitor(dead_caller)
+    wait_until(fn -> elem(Process.info(repl, :message_queue_len), 1) >= 1 end)
+
+    Process.exit(dead_caller, :kill)
+    assert_receive {:DOWN, ^dead_mon, :process, ^dead_caller, :killed}, 1_000
+
+    send(first_worker, :release)
+    assert {:ok, ":first_done"} = Task.await(first_task, 2_000)
+
+    assert {:ok, ":next_ok"} = AgentRepl.eval(repl, ":next_ok")
+    refute_receive :dead_caller_ran, 100
+  end
+
+  defp wait_until(pred, attempts \\ 100) do
+    if pred.() do
+      :ok
+    else
+      assert attempts > 0, "condition was not met in time"
+      Process.sleep(5)
+      wait_until(pred, attempts - 1)
+    end
+  end
 end

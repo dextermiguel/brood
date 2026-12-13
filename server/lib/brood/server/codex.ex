@@ -32,7 +32,7 @@ defmodule Brood.Server.Codex do
   # Bump whenever Codex session persistence invariants change so legacy threads
   # (e.g. v1 sessions created with an ephemeral deleted `-C` cwd) are not resumed
   # and instead recover cleanly via canonical transcript replay.
-  @session_version 2
+  @session_version 3
 
   @doc "Current persisted Codex CLI session schema version."
   def session_version, do: @session_version
@@ -52,22 +52,22 @@ defmodule Brood.Server.Codex do
   @models [
     %{
       model: "gpt-5.6-sol",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "flagship balanced · ChatGPT subscription"
     },
     %{
       model: "gpt-5.6-terra",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "strongest reasoning · ChatGPT subscription"
     },
     %{
       model: "gpt-5.6-luna",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "fast and cheap · ChatGPT subscription"
     },
     %{
       model: "gpt-6-astra",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "newest flagship · ChatGPT subscription"
     }
   ]
@@ -120,6 +120,10 @@ defmodule Brood.Server.Codex do
       _ -> nil
     end
   end
+
+  # A saved Astra 6.3 agent can run before CLI discovery warms the cache.
+  # Use the normal window, never the opt-in extended maximum.
+  defp catalog_context_limit("gpt-6.3-astra"), do: @default_context_limit
 
   defp catalog_context_limit(model) do
     case Enum.find(@models, &(&1.model == model)) do
@@ -251,7 +255,7 @@ defmodule Brood.Server.Codex do
       description = model_field(entry, "description")
 
       context_limit =
-        model_field(entry, "max_context_window") || model_field(entry, "context_window")
+        model_field(entry, "context_window") || model_field(entry, "max_context_window")
 
       base = %{
         provider: "codex",
@@ -383,11 +387,25 @@ defmodule Brood.Server.Codex do
             Timing.measure(Map.get(result, :t_start), Map.get(result, :t_first), Timing.now())
 
           resolved_model = result.model || Keyword.get(opts, :model, @default_model)
-          usage = result.usage || %ProviderUsage{}
-          emit_turn(usage, resolved_model, timings)
+          stream_usage = result.usage || %ProviderUsage{}
+
+          post_rollout =
+            if not ephemeral? and is_binary(result.session_id) and result.session_id != "" do
+              read_rollout_usage(result.session_id, opts)
+            else
+              nil
+            end
+
+          resumed? = is_binary(result.resume_id) and result.resume_id != ""
+
+          {turn_usage, context_usage} =
+            resolve_turn_usage(stream_usage, result.baseline_rollout, post_rollout, resumed?)
+
+          emit_turn(turn_usage, resolved_model, timings)
 
           provider_session =
-            if not ephemeral? and is_binary(result.session_id) and result.session_id != "" do
+            if not result.halted? and not ephemeral? and is_binary(result.session_id) and
+                 result.session_id != "" do
               %{
                 provider: "codex",
                 model: resolved_model,
@@ -401,26 +419,30 @@ defmodule Brood.Server.Codex do
 
           # `codex exec --json` reports cumulative turn/thread billing in
           # `turn.completed.usage`, not single-request context window occupancy.
-          # Omit `input_tokens` and `cached_input_tokens` from conversation
-          # metadata so Brood's context meter and auto-compaction stay on the
-          # canonical transcript estimate instead of falsely triggering after
-          # multi-tool turns; full billing splits still emit via telemetry above.
-          {:ok,
-           %{
-             text: result.text,
-             provider: "codex",
-             model: resolved_model,
-             context_limit: Router.context_limit("codex", resolved_model),
-             output_tokens: usage.output_tokens,
-             effort: result.effort,
-             service_tier: tier,
-             fast_mode: false,
-             context_items: [],
-             next_input: [],
-             ttft_ms: timings.ttft_ms,
-             duration_ms: timings.duration_ms,
-             provider_session: provider_session
-           }}
+          # When the Codex rollout provides a fresh `last_token_usage`, surface
+          # that exact single-request context occupancy as measured `input_tokens`;
+          # otherwise omit `input_tokens` and `cached_input_tokens` so Brood's
+          # context meter stays on the live transcript estimate instead of
+          # cumulative billing sums.
+          response =
+            %{
+              text: result.text,
+              provider: "codex",
+              model: resolved_model,
+              context_limit: Router.context_limit("codex", resolved_model),
+              output_tokens: turn_usage.output_tokens,
+              effort: result.effort,
+              service_tier: tier,
+              fast_mode: false,
+              context_items: [],
+              next_input: [],
+              ttft_ms: timings.ttft_ms,
+              duration_ms: timings.duration_ms,
+              provider_session: provider_session
+            }
+            |> maybe_put_context_usage(context_usage, turn_usage)
+
+          {:ok, response}
 
         {:error, reason} ->
           {:error, Termination.describe(reason)}
@@ -459,10 +481,13 @@ defmodule Brood.Server.Codex do
     File.mkdir_p!(root)
     File.chmod!(root, 0o700)
 
+    live_ref = :ets.new(:codex_live_context, [:set, :public])
+    live_on_tool = wrap_live_tool_events(on_tool, live_ref, opts)
+
     bridge =
       ReplBridge.start(repl, on_inbox, Keyword.get(opts, :authorization_context),
         activity: self(),
-        on_event: on_tool,
+        on_event: live_on_tool,
         conversation: Keyword.get(opts, :conversation),
         max_calls: Keyword.get(opts, :max_rounds)
       )
@@ -471,22 +496,37 @@ defmodule Brood.Server.Codex do
       invocation = invocation(root, messages, codex, brood, bridge, opts)
       key = {__MODULE__, make_ref()}
 
+      :ets.insert(live_ref, [
+        {:session_id, invocation.resume_id},
+        {:baseline, invocation.baseline_rollout},
+        {:ephemeral?, invocation.ephemeral?},
+        {:model, Keyword.get(opts, :model, @default_model)},
+        {:effort, invocation.effort},
+        {:service_tier, Keyword.get(opts, :service_tier, "default")}
+      ])
+
       Process.put(
         key,
         initial_state(opts, invocation)
         |> Map.put(:repl, repl)
+        |> Map.put(:live_ref, live_ref)
         |> Map.put(:t_start, Timing.now())
       )
 
       consume = fn chunk ->
         state = Process.get(key)
-        next = consume_chunk(state, chunk, on_delta, on_tool)
+        next = consume_chunk(state, chunk, on_delta, live_on_tool)
         Process.put(key, next)
 
-        if is_binary(next.stale_session_error) and next.stale_session_error != "" do
-          {:halt, {:stale_session, next.stale_session_error}}
-        else
-          :cont
+        cond do
+          next.halted? ->
+            {:halt, :tool_round}
+
+          is_binary(next.stale_session_error) and next.stale_session_error != "" ->
+            {:halt, {:stale_session, next.stale_session_error}}
+
+          true ->
+            :cont
         end
       end
 
@@ -494,7 +534,10 @@ defmodule Brood.Server.Codex do
       runner = Keyword.get(opts, :run, &run_port(&1, &2, idle_timeout, bridge))
 
       outcome = runner.(invocation, consume)
-      state = Process.delete(key) |> consume_tail(on_delta, on_tool)
+      state = Process.delete(key)
+      # An unterminated final line cannot supersede a failed process exit.
+      state = if outcome == {:ok, 0}, do: state, else: Map.put(state, :halt?, nil)
+      state = consume_tail(state, on_delta, live_on_tool)
 
       case outcome do
         _ when is_binary(state.stale_session_error) and state.stale_session_error != "" ->
@@ -511,6 +554,13 @@ defmodule Brood.Server.Codex do
       end
     after
       ReplBridge.stop(bridge)
+
+      try do
+        :ets.delete(live_ref)
+      rescue
+        ArgumentError -> :ok
+      end
+
       unless Keyword.get(opts, :keep_root, false), do: File.rm_rf(root)
     end
   end
@@ -533,9 +583,18 @@ defmodule Brood.Server.Codex do
         do: nil,
         else: resume_session_id(Keyword.get(opts, :provider_session), model, cwd)
 
-    instructions = Keyword.get_lazy(opts, :instructions, fn -> Prompt.compose(opts) end)
+    instructions =
+      Keyword.get_lazy(opts, :instructions, fn -> Prompt.compose(opts) end)
+      |> append_codex_note(tools_disabled?)
 
-    File.write!(task, render_messages(messages), [:binary])
+    baseline_rollout =
+      if is_binary(resume_id) and resume_id != "" do
+        read_rollout_usage(resume_id, opts)
+      else
+        nil
+      end
+
+    File.write!(task, render_messages(messages, opts), [:binary])
     File.write!(prompt, instructions, [:binary])
     File.write!(stderr, "", [:binary])
     File.write!(hook, deny_hook_script(tools_disabled?), [:binary])
@@ -606,6 +665,7 @@ defmodule Brood.Server.Codex do
       prompt: prompt,
       hook: hook,
       resume_id: resume_id,
+      baseline_rollout: baseline_rollout,
       ephemeral?: ephemeral?,
       effort: effort
     }
@@ -873,6 +933,9 @@ defmodule Brood.Server.Codex do
     receive do
       {^port, {:data, data}} ->
         case consume.(data) do
+          {:halt, :tool_round} ->
+            {:ok, 0}
+
           {:halt, {:stale_session, _reason}} = halted ->
             {:error, halted}
 
@@ -898,11 +961,14 @@ defmodule Brood.Server.Codex do
   defp initial_state(opts, invocation) do
     %{
       tail: "",
+      halt?: Keyword.get(opts, :halt?),
+      halted?: false,
       t_first: nil,
       text: nil,
       model: Keyword.get(opts, :model, @default_model),
       cwd: invocation.cwd,
       resume_id: invocation.resume_id,
+      baseline_rollout: invocation.baseline_rollout,
       session_id: invocation.resume_id,
       stale_session_error: nil,
       ephemeral?: invocation.ephemeral?,
@@ -918,6 +984,8 @@ defmodule Brood.Server.Codex do
     }
   end
 
+  defp consume_chunk(%{halted?: true} = state, _, _, _), do: state
+
   defp consume_chunk(state, chunk, on_delta, on_tool) do
     lines = String.split(state.tail <> chunk, "\n")
     {complete, [tail]} = Enum.split(lines, -1)
@@ -926,7 +994,8 @@ defmodule Brood.Server.Codex do
       Enum.reduce_while(complete, state, fn line, acc ->
         next = consume_line(acc, line, on_delta, on_tool)
 
-        if is_binary(next.stale_session_error) and next.stale_session_error != "" do
+        if next.halted? or
+             (is_binary(next.stale_session_error) and next.stale_session_error != "") do
           {:halt, next}
         else
           {:cont, next}
@@ -934,7 +1003,7 @@ defmodule Brood.Server.Codex do
       end)
 
     cond do
-      is_binary(state.stale_session_error) and state.stale_session_error != "" ->
+      state.halted? or (is_binary(state.stale_session_error) and state.stale_session_error != "") ->
         %{state | tail: ""}
 
       byte_size(tail) > 4 * 1024 * 1024 ->
@@ -951,8 +1020,10 @@ defmodule Brood.Server.Codex do
       t_first: nil,
       text: nil,
       model: @default_model,
+      halted?: false,
       cwd: nil,
       resume_id: nil,
+      baseline_rollout: nil,
       session_id: nil,
       stale_session_error: nil,
       ephemeral?: false,
@@ -1029,6 +1100,14 @@ defmodule Brood.Server.Codex do
          _on_tool
        )
        when is_binary(thread_id) and thread_id != "" do
+    if live_ref = state[:live_ref] do
+      try do
+        :ets.insert(live_ref, {:session_id, thread_id})
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
     %{state | session_id: thread_id}
   end
 
@@ -1047,10 +1126,10 @@ defmodule Brood.Server.Codex do
     handle_item_completed(state, item, on_delta, on_tool)
   end
 
-  defp consume_event(state, %{"type" => "turn.completed"} = event, _on_delta, on_tool) do
+  defp consume_event(state, %{"type" => "turn.completed"} = event, _on_delta, _on_tool) do
     usage = ProviderUsage.from_codex(event["usage"])
 
-    state = %{
+    %{
       state
       | usage: usage,
         turn_completed?: true,
@@ -1058,12 +1137,6 @@ defmodule Brood.Server.Codex do
         # turn that subsequently completed cleanly.
         error: nil
     }
-
-    if ProviderUsage.present?(usage) do
-      on_tool.(%{event: "metadata.updated", metadata: usage_metadata(state)})
-    end
-
-    state
   end
 
   defp consume_event(state, %{"type" => "turn.failed"} = event, _on_delta, _on_tool) do
@@ -1218,8 +1291,8 @@ defmodule Brood.Server.Codex do
     failed? =
       item["status"] in ["failed", "error"] or
         not is_nil(item["error"]) or
-        get_in(item, ["result", "isError"]) == true or
-        get_in(item, ["result", "is_error"]) == true
+        (is_map(item["result"]) and
+           (item["result"]["isError"] == true or item["result"]["is_error"] == true))
 
     status = if failed?, do: "failure", else: "success"
 
@@ -1244,7 +1317,16 @@ defmodule Brood.Server.Codex do
       diff: stats.diff
     })
 
-    update_in(state.tools, &Map.delete(&1, id))
+    # Only CLI items own tool boundaries (the bridge does not emit tool events).
+    # Deliver every parallel result before asking Conversation whether to stop.
+    state = update_in(state.tools, &Map.delete(&1, id))
+
+    if map_size(state.tools) == 0 and not state.turn_failed? and not state.turn_completed? and
+         is_nil(state.parse_error) and is_function(state.halt?, 0) and state.halt?.() do
+      %{state | halted?: true, text: ""}
+    else
+      state
+    end
   end
 
   defp mcp_tool_call_id(%{"id" => id}) when is_binary(id) and id != "", do: id
@@ -1288,7 +1370,9 @@ defmodule Brood.Server.Codex do
     do: error
 
   defp extract_mcp_output(%{"result" => %{"content" => content}}), do: result_content(content)
-  defp extract_mcp_output(%{"result" => result}) when is_binary(result), do: result
+
+  defp extract_mcp_output(%{"result" => result}) when is_binary(result),
+    do: result_content(result)
 
   defp extract_mcp_output(%{"result" => result}) when is_map(result) do
     case Jason.encode(result) do
@@ -1299,13 +1383,12 @@ defmodule Brood.Server.Codex do
 
   defp extract_mcp_output(_item), do: ""
 
-  defp result_content(content) when is_binary(content), do: content
+  defp result_content(content) when is_binary(content),
+    do: Brood.Server.McpImages.unwrap(content, "")
 
   defp result_content(content) when is_list(content) do
-    Enum.map_join(content, "", fn
-      %{"text" => text} when is_binary(text) -> text
-      other -> inspect(other)
-    end)
+    {text, _stats} = Brood.Server.McpImages.render_blocks(content, "")
+    text
   end
 
   defp result_content(content), do: inspect(content)
@@ -1332,17 +1415,432 @@ defmodule Brood.Server.Codex do
 
   defp take_repl_attachments(_repl), do: []
 
-  defp usage_metadata(state) do
-    model = state.model
+  @codex_repl_note """
+  ## Executing tools in Codex (Brood Elixir REPL)
+  Codex's `<permissions instructions>` (`sandbox_mode="read-only"`, `approval_policy="never"`) and `<environment_context>` (`codex-sandbox` cwd) apply **only** to Codex's disabled built-in host tools—**not** to Brood's `mcp__brood__elixir_repl` tool.
 
-    %{
-      model: model,
-      context_limit: Router.context_limit("codex", model),
-      output_tokens: state.usage.output_tokens,
-      effort: state.effort,
-      service_tier: state.service_tier
-    }
+  - `mcp__brood__elixir_repl` executes Elixir directly in Brood's persistent REPL attached to `project_root`, with normal repository read/write access governed by Brood's own permission gate. Never refuse edits, builds, or git operations based on Codex's read-only sandbox banner.
+  - Under Codex `code_mode_only` (the JavaScript `exec` orchestrator), call Brood's REPL directly via `await tools.mcp__brood__elixir_repl({ description: "...", code: "..." })`, passing Elixir source in `code` and a short progress phrase in `description`.
+  """
+
+  defp append_codex_note(instructions, true), do: instructions || ""
+
+  defp append_codex_note(instructions, false) do
+    base = String.trim_trailing(instructions || "")
+
+    if base == "" do
+      String.trim(@codex_repl_note)
+    else
+      base <> "\n\n" <> String.trim(@codex_repl_note)
+    end
   end
+
+  defp maybe_put_context_usage(
+         response,
+         %{input_tokens: input, cached_input_tokens: cached},
+         %ProviderUsage{} = turn_usage
+       )
+       when is_integer(input) and input > 0 do
+    billed_input = turn_usage.uncached_input_tokens + turn_usage.cached_input_tokens
+
+    response
+    |> Map.put(:input_tokens, input)
+    |> Map.put(:cached_input_tokens, cached)
+    |> Map.put(:billed_input_tokens, billed_input)
+    |> Map.put(:billed_cached_input_tokens, turn_usage.cached_input_tokens)
+  end
+
+  defp maybe_put_context_usage(response, _context_usage, _turn_usage), do: response
+
+  # First turn (not resumed) with a fresh rollout: `stream_usage` is already
+  # single-turn billing, while `post.last_input` gives exact single-request
+  # context window occupancy.
+  defp resolve_turn_usage(stream_usage, nil, %{last_input: last_input} = post, false) do
+    context_usage =
+      if last_input > 0,
+        do: %{input_tokens: last_input, cached_input_tokens: post.last_cached},
+        else: nil
+
+    turn_usage =
+      if ProviderUsage.present?(stream_usage) do
+        %{stream_usage | context_tokens: last_input}
+      else
+        uncached = max(post.total_input - post.total_cached, 0)
+
+        %ProviderUsage{
+          context_tokens: last_input,
+          uncached_input_tokens: uncached,
+          cached_input_tokens: post.total_cached,
+          cache_creation_tokens: 0,
+          output_tokens: post.total_output
+        }
+      end
+
+    {turn_usage, context_usage}
+  end
+
+  # Resumed turn where the rollout was unavailable beforehand but exists after:
+  # `stream_usage` is cumulative across the thread, so never return it as
+  # per-turn output; use the rollout's `last_token_usage` instead.
+  defp resolve_turn_usage(_stream_usage, nil, %{last_input: last_input} = post, true) do
+    context_usage =
+      if last_input > 0,
+        do: %{input_tokens: last_input, cached_input_tokens: post.last_cached},
+        else: nil
+
+    uncached = max(last_input - post.last_cached, 0)
+
+    turn_usage = %ProviderUsage{
+      context_tokens: last_input,
+      uncached_input_tokens: uncached,
+      cached_input_tokens: post.last_cached,
+      cache_creation_tokens: 0,
+      output_tokens: post.last_output
+    }
+
+    {turn_usage, context_usage}
+  end
+
+  # Resumed turn where both pre- and post-turn rollouts exist and the cumulative
+  # totals advanced: exact per-turn delta for billing & output_tokens, plus
+  # single-request `last_input` for context occupancy.
+  defp resolve_turn_usage(
+         _stream_usage,
+         %{total_input: pre_in, total_cached: pre_cached, total_output: pre_out},
+         %{total_input: post_in, total_cached: post_cached, total_output: post_out} = post,
+         _resumed?
+       )
+       when post_in >= pre_in and post_out >= pre_out and (post_in > pre_in or post_out > pre_out) do
+    delta_total_in = post_in - pre_in
+    delta_cached = min(max(post_cached - pre_cached, 0), delta_total_in)
+    delta_uncached = delta_total_in - delta_cached
+    delta_out = post_out - pre_out
+
+    turn_usage = %ProviderUsage{
+      context_tokens: post.last_input,
+      uncached_input_tokens: delta_uncached,
+      cached_input_tokens: delta_cached,
+      cache_creation_tokens: 0,
+      output_tokens: delta_out
+    }
+
+    context_usage =
+      if post.last_input > 0,
+        do: %{input_tokens: post.last_input, cached_input_tokens: post.last_cached},
+        else: nil
+
+    {turn_usage, context_usage}
+  end
+
+  # Resumed turn where we had a pre-turn rollout baseline, but the post-turn
+  # rollout did not advance (stale/unflushed file or missing post read).
+  # Never leak cumulative thread totals as per-turn output: subtract the
+  # baseline when `stream_usage` is cumulative (>= baseline), or accept
+  # `stream_usage` directly when a CLI build reports smaller per-turn figures.
+  defp resolve_turn_usage(
+         %ProviderUsage{} = stream_usage,
+         %{total_input: pre_in, total_cached: pre_cached, total_output: pre_out},
+         _post_rollout,
+         true
+       ) do
+    stream_total_in = stream_usage.uncached_input_tokens + stream_usage.cached_input_tokens
+
+    turn_usage =
+      cond do
+        stream_usage.output_tokens >= pre_out and stream_total_in >= pre_in ->
+          delta_total_in = stream_total_in - pre_in
+
+          delta_cached =
+            min(max(stream_usage.cached_input_tokens - pre_cached, 0), delta_total_in)
+
+          %ProviderUsage{
+            context_tokens: 0,
+            uncached_input_tokens: delta_total_in - delta_cached,
+            cached_input_tokens: delta_cached,
+            cache_creation_tokens: 0,
+            output_tokens: stream_usage.output_tokens - pre_out
+          }
+
+        true ->
+          stream_usage
+      end
+
+    {turn_usage, nil}
+  end
+
+  defp resolve_turn_usage(stream_usage, _baseline_rollout, _post_rollout, _resumed?) do
+    {stream_usage, nil}
+  end
+
+  defp wrap_live_tool_events(on_tool, live_ref, opts) do
+    fn event ->
+      if is_map(event) and Map.get(event, :event) == "tool.completed" do
+        # Emit the rollout's pre-result measurement BEFORE forwarding
+        # `tool.completed` so Conversation anchors the measurement before the
+        # newly returned tool output and adds the output estimate on top.
+        maybe_emit_live_rollout_context(on_tool, live_ref, opts)
+      end
+
+      on_tool.(event)
+    end
+  end
+
+  defp maybe_emit_live_rollout_context(on_tool, live_ref, opts) do
+    with {:ok, false} <- ets_lookup(live_ref, :ephemeral?),
+         {:ok, session_id} when is_binary(session_id) and session_id != "" <-
+           ets_lookup(live_ref, :session_id),
+         %{last_input: last_input, last_cached: last_cached} = post when last_input > 0 <-
+           read_rollout_usage(session_id, opts, live_ref) do
+      baseline = ets_get(live_ref, :baseline)
+      last_pushed = ets_get(live_ref, :last_pushed)
+
+      if rollout_fresh?(baseline, post) and {last_input, last_cached} != last_pushed do
+        try do
+          :ets.insert(live_ref, {:last_pushed, {last_input, last_cached}})
+        rescue
+          ArgumentError -> :ok
+        end
+
+        on_tool.(%{
+          event: "metadata.updated",
+          account_usage?: false,
+          metadata: %{
+            provider: "codex",
+            model: ets_get(live_ref, :model) || @default_model,
+            input_tokens: last_input,
+            cached_input_tokens: last_cached,
+            effort: ets_get(live_ref, :effort) || "medium",
+            service_tier: ets_get(live_ref, :service_tier) || "default"
+          }
+        })
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp rollout_fresh?(nil, _post), do: true
+
+  defp rollout_fresh?(
+         %{total_input: pre_in, total_output: pre_out},
+         %{total_input: post_in, total_output: post_out}
+       ) do
+    post_in >= pre_in and post_out >= pre_out and (post_in > pre_in or post_out > pre_out)
+  end
+
+  defp rollout_fresh?(_baseline, _post), do: true
+
+  defp ets_lookup(table, key) do
+    case :ets.lookup(table, key) do
+      [{^key, value}] -> {:ok, value}
+      _ -> :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp ets_get(table, key) do
+    case ets_lookup(table, key) do
+      {:ok, value} -> value
+      :error -> nil
+    end
+  end
+
+  @rollout_tail_windows [262_144, 1_048_576, 4_194_304]
+
+  defp read_rollout_usage(session_id, opts, live_ref \\ nil) when is_binary(session_id) do
+    if valid_rollout_session_id?(session_id) do
+      case resolve_rollout_path(session_id, opts, live_ref) do
+        nil -> nil
+        path -> parse_latest_rollout_usage(path)
+      end
+    else
+      nil
+    end
+  end
+
+  defp resolve_rollout_path(session_id, opts, nil) do
+    find_rollout_path(session_id, codex_home(opts))
+  end
+
+  defp resolve_rollout_path(session_id, opts, live_ref) do
+    case ets_get(live_ref, {:rollout_path, session_id}) do
+      path when is_binary(path) ->
+        if File.regular?(path) do
+          path
+        else
+          lookup_and_cache_rollout_path(session_id, opts, live_ref)
+        end
+
+      _ ->
+        lookup_and_cache_rollout_path(session_id, opts, live_ref)
+    end
+  end
+
+  defp lookup_and_cache_rollout_path(session_id, opts, live_ref) do
+    case find_rollout_path(session_id, codex_home(opts)) do
+      path when is_binary(path) ->
+        try do
+          :ets.insert(live_ref, {{:rollout_path, session_id}, path})
+        rescue
+          ArgumentError -> :ok
+        end
+
+        path
+
+      nil ->
+        nil
+    end
+  end
+
+  defp valid_rollout_session_id?(session_id) do
+    session_id != "" and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, session_id)
+  end
+
+  defp codex_home(opts) do
+    case Keyword.get(opts, :codex_home) do
+      path when is_binary(path) and path != "" ->
+        path
+
+      _ ->
+        case System.get_env("CODEX_HOME") do
+          path when is_binary(path) and path != "" -> path
+          _ -> Path.expand("~/.codex")
+        end
+    end
+  end
+
+  defp find_rollout_path(session_id, home) do
+    sessions_dir = Path.join(home, "sessions")
+
+    if File.dir?(sessions_dir) do
+      sessions_dir
+      |> Path.join("**/*#{session_id}.jsonl")
+      |> Path.wildcard()
+      |> Enum.filter(&rollout_matches_session?(&1, session_id))
+      |> Enum.sort_by(
+        fn path ->
+          case File.stat(path, time: :posix) do
+            {:ok, %{mtime: mtime}} -> {mtime, path}
+            _ -> {0, path}
+          end
+        end,
+        :desc
+      )
+      |> List.first()
+    else
+      nil
+    end
+  end
+
+  defp rollout_matches_session?(path, session_id) do
+    base = Path.basename(path)
+    base == "#{session_id}.jsonl" or String.ends_with?(base, "-#{session_id}.jsonl")
+  end
+
+  defp parse_latest_rollout_usage(path) do
+    case File.stat(path) do
+      {:ok, %{size: size}} when size > 0 ->
+        case :file.open(path, [:read, :binary, :raw]) do
+          {:ok, fd} ->
+            try do
+              scan_rollout_tail(fd, size, @rollout_tail_windows ++ [size])
+            after
+              :file.close(fd)
+            end
+
+          _ ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp scan_rollout_tail(_fd, _size, []), do: nil
+
+  defp scan_rollout_tail(fd, size, [window | rest]) do
+    read_len = min(window, size)
+    offset = size - read_len
+
+    with {:ok, _pos} <- :file.position(fd, offset),
+         {:ok, chunk} <- :file.read(fd, read_len) do
+      # Drop the leading partial line when reading from mid-file so JSON
+      # decoding only sees complete JSONL records.
+      complete_chunk =
+        if offset > 0 do
+          case :binary.split(chunk, "\n") do
+            [_partial, tail] -> tail
+            _ -> ""
+          end
+        else
+          chunk
+        end
+
+      case extract_last_token_count(complete_chunk) do
+        nil when read_len < size -> scan_rollout_tail(fd, size, rest)
+        result -> result
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp extract_last_token_count(chunk) do
+    chunk
+    |> String.split("\n", trim: true)
+    |> Enum.reverse()
+    |> Enum.find_value(&decode_token_count_line/1)
+  end
+
+  defp decode_token_count_line(line) do
+    if String.contains?(line, "\"token_count\"") do
+      case Jason.decode(line) do
+        {:ok,
+         %{
+           "type" => "event_msg",
+           "payload" => %{"type" => "token_count", "info" => %{} = info}
+         }} ->
+          parse_token_count_info(info)
+
+        _ ->
+          nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp parse_token_count_info(info) do
+    last = Map.get(info, "last_token_usage")
+    total = Map.get(info, "total_token_usage")
+
+    if is_map(last) or is_map(total) do
+      last_map = if is_map(last), do: last, else: %{}
+      total_map = if is_map(total), do: total, else: %{}
+
+      parsed = %{
+        last_input: non_neg_int(last_map["input_tokens"]),
+        last_cached: non_neg_int(last_map["cached_input_tokens"]),
+        last_output: non_neg_int(last_map["output_tokens"]),
+        total_input: non_neg_int(total_map["input_tokens"]),
+        total_cached: non_neg_int(total_map["cached_input_tokens"]),
+        total_output: non_neg_int(total_map["output_tokens"])
+      }
+
+      if parsed.last_input > 0 or parsed.total_input > 0 or parsed.total_output > 0 do
+        parsed
+      else
+        nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp non_neg_int(n) when is_integer(n) and n >= 0, do: n
+  defp non_neg_int(_), do: 0
 
   defp emit_turn(usage, model, timings) do
     :telemetry.execute(
@@ -1362,6 +1860,8 @@ defmodule Brood.Server.Codex do
 
   defp finish(%{turn_failed?: true}),
     do: {:error, Termination.normalize("Codex", "turn_failed", nil, :error)}
+
+  defp finish(%{halted?: true} = state), do: {:ok, state}
 
   defp finish(%{text: text} = state) when is_binary(text) and text != "" do
     {:ok, state}
@@ -1414,13 +1914,175 @@ defmodule Brood.Server.Codex do
     end
   end
 
-  defp render_messages(messages) do
-    messages
-    |> Enum.map_join("\n\n", &render_message/1)
-    |> then(
-      &("Continue this Brood Agent conversation. Follow the system prompt and answer the latest user message.\n\n" <>
-          &1)
-    )
+  # Codex CLI enforces a hard 1,048,576-character limit on `turn/start` input
+  # (`input_too_large`). Cap rendered prompts at 900,000 bytes (which also bounds
+  # UTF-8 character count <= 900,000) so replays never crash on oversized input.
+  @max_prompt_bytes 900_000
+  @max_replay_tool_bytes 32_000
+  @omitted_banner_reserve 96
+  @prompt_header "Continue this Brood Agent conversation. Follow the system prompt and answer the latest user message.\n\n"
+  @min_latest_room 64
+
+  @doc false
+  # Renders the replay prompt, guaranteeing `byte_size(result) <= budget` for
+  # every positive budget (clamped to `@max_prompt_bytes`) and always keeping
+  # (a possibly truncated) latest message.
+  def render_messages(messages, opts) do
+    budget =
+      case Keyword.get(opts, :max_prompt_bytes) do
+        b when is_integer(b) and b > 0 -> min(b, @max_prompt_bytes)
+        _ -> @max_prompt_bytes
+      end
+
+    rendered = Enum.map(messages, &render_message/1)
+    body_budget = budget - byte_size(@prompt_header)
+
+    cond do
+      joined_byte_size(rendered) <= body_budget ->
+        @prompt_header <> Enum.join(rendered, "\n\n")
+
+      rendered == [] ->
+        utf8_prefix(@prompt_header, budget)
+
+      true ->
+        compacted = compact_historical_tool_entries(rendered)
+
+        if joined_byte_size(compacted) <= body_budget do
+          @prompt_header <> Enum.join(compacted, "\n\n")
+        else
+          fit_recent(compacted, budget)
+        end
+    end
+  end
+
+  defp fit_recent(entries, budget) do
+    [latest | older] = Enum.reverse(entries)
+    header_size = byte_size(@prompt_header)
+    min_room = min(byte_size(latest), @min_latest_room)
+    banner_room = budget - header_size - @omitted_banner_reserve
+
+    latest_size = byte_size(latest)
+    header_room = budget - header_size
+
+    # Prefer an untruncated latest message: drop the banner, then the header,
+    # before truncating it; truncate only when it cannot fit the budget alone.
+    cond do
+      older != [] and latest_size <= banner_room ->
+        fit_with_banner(latest, older, banner_room)
+
+      latest_size <= header_room ->
+        @prompt_header <> latest
+
+      latest_size <= budget ->
+        latest
+
+      older != [] and banner_room >= min_room ->
+        fit_with_banner(latest, older, banner_room)
+
+      header_room >= min_room ->
+        @prompt_header <> truncate_middle_utf8(latest, header_room)
+
+      true ->
+        truncate_middle_utf8(latest, budget)
+    end
+  end
+
+  defp fit_with_banner(latest, older, banner_room) do
+    {kept, omitted} = take_recent_within_budget(latest, older, banner_room)
+
+    banner =
+      if omitted > 0,
+        do: "[... #{omitted} earlier messages omitted to fit Codex input budget ...]\n\n",
+        else: ""
+
+    @prompt_header <> banner <> Enum.join(kept, "\n\n")
+  end
+
+  defp joined_byte_size([]), do: 0
+
+  defp joined_byte_size(entries) do
+    Enum.reduce(entries, 0, fn entry, acc -> acc + byte_size(entry) end) +
+      2 * (length(entries) - 1)
+  end
+
+  defp compact_historical_tool_entries([single]), do: [single]
+
+  defp compact_historical_tool_entries(entries) do
+    [latest | older_rev] = Enum.reverse(entries)
+
+    compacted_older =
+      Enum.map(older_rev, fn entry ->
+        if (String.starts_with?(entry, "[tool result") or
+              String.starts_with?(entry, "[assistant tool ")) and
+             byte_size(entry) > @max_replay_tool_bytes do
+          truncate_middle_utf8(entry, @max_replay_tool_bytes)
+        else
+          entry
+        end
+      end)
+
+    Enum.reverse([latest | compacted_older])
+  end
+
+  defp take_recent_within_budget(latest, older, budget) do
+    latest = truncate_middle_utf8(latest, budget)
+
+    {kept, _bytes} =
+      Enum.reduce_while(older, {[latest], byte_size(latest)}, fn entry, {acc, used} ->
+        next_used = used + 2 + byte_size(entry)
+
+        if next_used <= budget do
+          {:cont, {[entry | acc], next_used}}
+        else
+          {:halt, {acc, used}}
+        end
+      end)
+
+    {kept, length(older) + 1 - length(kept)}
+  end
+
+  defp truncate_middle_utf8(text, max_bytes) when byte_size(text) <= max_bytes, do: text
+  defp truncate_middle_utf8(_text, max_bytes) when max_bytes <= 0, do: ""
+
+  defp truncate_middle_utf8(text, max_bytes) when max_bytes <= 80 do
+    utf8_suffix(text, max_bytes)
+  end
+
+  defp truncate_middle_utf8(text, max_bytes) do
+    marker_reserve = 48
+    keep = max(max_bytes - marker_reserve, 16)
+    head_bytes = div(keep, 3)
+    tail_bytes = keep - head_bytes
+    head = utf8_prefix(text, head_bytes)
+    tail = utf8_suffix(text, tail_bytes)
+    omitted = max(byte_size(text) - byte_size(head) - byte_size(tail), 0)
+    marker = "\n[... #{omitted} bytes truncated ...]\n"
+    head <> marker <> tail
+  end
+
+  defp utf8_prefix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+  defp utf8_prefix(_bin, max_bytes) when max_bytes <= 0, do: ""
+  defp utf8_prefix(bin, max_bytes), do: valid_prefix(bin, max_bytes, 4)
+
+  defp valid_prefix(bin, n, 0), do: binary_part(bin, 0, max(n, 0))
+  defp valid_prefix(_bin, n, _tries) when n <= 0, do: ""
+
+  defp valid_prefix(bin, n, tries) do
+    slice = binary_part(bin, 0, n)
+    if String.valid?(slice), do: slice, else: valid_prefix(bin, n - 1, tries - 1)
+  end
+
+  defp utf8_suffix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+  defp utf8_suffix(_bin, max_bytes) when max_bytes <= 0, do: ""
+  defp utf8_suffix(bin, max_bytes), do: valid_suffix(bin, max_bytes, 4)
+
+  defp valid_suffix(bin, n, 0), do: binary_part(bin, byte_size(bin) - max(n, 0), max(n, 0))
+  defp valid_suffix(_bin, n, _tries) when n <= 0, do: ""
+
+  defp valid_suffix(bin, n, tries) do
+    start = byte_size(bin) - n
+    slice = binary_part(bin, start, n)
+    if String.valid?(slice), do: slice, else: valid_suffix(bin, n - 1, tries - 1)
   end
 
   defp render_message(%{role: role, text: text} = message),

@@ -88,7 +88,8 @@ defmodule Brood.Server.Conversation.Handlers do
             {:reply, {:error, "compaction already in progress"}, state}
 
           not is_nil(state.task) ->
-            {:reply, {:error, "stop the active run before compacting"}, state}
+            state = defer_compaction(state, focus)
+            {:reply, {:ok, conversation(state)}, state}
 
           not Compaction.needed?(state.messages) ->
             {:reply, {:error, "nothing to compact yet"}, state}
@@ -120,9 +121,7 @@ defmodule Brood.Server.Conversation.Handlers do
             end
 
           true ->
-            metadata = Map.put(state.metadata, :pending_compact_focus, focus || true)
-            if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
-            {:reply, {:ok, %{accepted: true, deferred: true}}, %{state | metadata: metadata}}
+            {:reply, {:ok, %{accepted: true, deferred: true}}, defer_compaction(state, focus)}
         end
       end
 
@@ -332,6 +331,8 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_call({:set_goal, text}, _from, state) do
         case Goal.normalize_text(text) do
           {:ok, goal} ->
+            state = clear_goal_wait(state)
+
             :ok =
               AgentMetadata.update(state.agent_id, %{
                 goal: goal,
@@ -367,6 +368,8 @@ defmodule Brood.Server.Conversation.Handlers do
       end
 
       def handle_call(:clear_goal, _from, state) do
+        state = clear_goal_wait(state)
+
         :ok =
           AgentMetadata.update(state.agent_id, %{goal: "", goal_status: "none", goal_turns: 0})
 
@@ -376,6 +379,9 @@ defmodule Brood.Server.Conversation.Handlers do
       end
 
       def handle_call(:resume_goal, _from, state) do
+        # Drop any parked wait first: otherwise the resume turn would count as
+        # a woken goal turn and the reset budget would start at one.
+        state = clear_goal_wait(state)
         settings = AgentMetadata.load(state.agent_id)
 
         cond do
@@ -412,13 +418,23 @@ defmodule Brood.Server.Conversation.Handlers do
 
       def handle_call({:seed_transcript, messages}, _from, %{messages: []} = state)
           when is_list(messages) do
-        if state.store? do
-          Enum.each(messages, fn message ->
-            :ok = ConversationStore.append_message(message, state.agent_id)
-          end)
-        end
+        # A rewind index addresses visible history. Recreate its boundaries so
+        # that only the segment containing the fork point becomes model input.
+        active =
+          Enum.reduce(messages, [], fn message, rows ->
+            rows =
+              if rows != [] and message[:kind] == "summary" do
+                if state.store?, do: :ok = ConversationStore.append_compact(state.agent_id, 0)
+                []
+              else
+                rows
+              end
 
-        {:reply, :ok, %{state | messages: messages, input: []}}
+            if state.store?, do: :ok = ConversationStore.append_message(message, state.agent_id)
+            [message | rows]
+          end)
+
+        {:reply, :ok, %{state | messages: Enum.reverse(active), input: []}}
       end
 
       def handle_call({:seed_transcript, _messages}, _from, state),
@@ -529,11 +545,25 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_call(:question_pending?, _from, state),
         do: {:reply, question_pending_state?(state), state}
 
-      def handle_call(:halt_after_tool_round?, _from, state),
-        do:
-          {:reply,
-           turn_prompt_pending?(state) or not is_nil(state.metadata[:pending_compact_focus]) or
-             (state.turn_tool_calls > 0 and auto_compact_after_tool_needed?(state)), state}
+      def handle_call(:halt_after_tool_round?, _from, %{task: nil} = state),
+        do: {:reply, false, state}
+
+      def handle_call(:halt_after_tool_round?, _from, state) do
+        cond do
+          turn_prompt_pending?(state) ->
+            {:reply, true, state}
+
+          Compaction.needed?(state.messages) and
+              (not is_nil(Map.get(state.task, :pending_compact_focus)) or
+                 (state.turn_tool_calls > 0 and auto_compact_after_tool_needed?(state))) ->
+            # The final usage sample can differ from the one that actually
+            # stopped the tool loop. Never lose a positive handoff decision.
+            {:reply, true, %{state | task: Map.put(state.task, :compact_halt?, true)}}
+
+          true ->
+            {:reply, false, state}
+        end
+      end
 
       def handle_call({:enqueue, sender, text, hops}, _from, state),
         do: enqueue_message(state, sender, text, hops)
@@ -740,6 +770,21 @@ defmodule Brood.Server.Conversation.Handlers do
       end
 
       @impl true
+      # A child subagent left running/compacting (Agents forwards the notice
+      # after any relay of its report). Resume a parked standing goal when
+      # this agent is at rest and no child remains active.
+      def handle_cast({:child_settled, child_id}, state),
+        do: {:noreply, state |> resolve_goal_child(child_id) |> maybe_resume_goal_wait()}
+
+      # Agents restarted and may have lost a child's settle notice: resolve
+      # every awaited child that is no longer active, then re-check the wait.
+      def handle_cast(:reconcile_goal_wait, state),
+        do: {:noreply, state |> reconcile_goal_children() |> maybe_resume_goal_wait()}
+
+      # The LiveStatus table owner restarted (table recreated empty). Nothing
+      # to do here: after_callback republishes this conversation's row.
+      def handle_cast(:republish_live_status, state), do: {:noreply, state}
+
       def handle_info({:subscribe_async, subscriber}, state) do
         {:noreply, attach_listener(state, subscriber, :session)}
       end
@@ -777,7 +822,6 @@ defmodule Brood.Server.Conversation.Handlers do
         # durable order matches what the user watched stream by.
         state = flush_live_text(state)
         if state.store?, do: :ok = ConversationStore.append_message(message, state.agent_id)
-        broadcast(state, Map.delete(event, :thought_signature))
 
         state =
           %{
@@ -789,6 +833,13 @@ defmodule Brood.Server.Conversation.Handlers do
           |> refresh_todos()
           |> checkpoint_provider_session()
 
+        broadcast(
+          state,
+          event
+          |> Map.delete(:thought_signature)
+          |> Map.put(:context, Usage.live_context_summary(state))
+        )
+
         {:noreply, state}
       end
 
@@ -797,32 +848,52 @@ defmodule Brood.Server.Conversation.Handlers do
             %{run_id: run_id} = state
           ) do
         incoming = strip_provider_context_limit(metadata)
+        account? = Map.get(event, :account_usage?, true)
 
         metadata =
           if projection_invalidated?(state) do
             state
             |> merge_metadata_after_projection(incoming)
-            |> account_usage(incoming)
+            |> then(fn m -> if account?, do: account_usage(m, incoming), else: m end)
           else
             state.metadata
             |> merge_provider_metadata(incoming, incoming[:provider] || state.settings.provider)
             |> put_effective_context_limit(state)
-            |> account_usage(incoming)
+            |> then(fn m -> if account?, do: account_usage(m, incoming), else: m end)
           end
 
-        if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
+        if account? and state.store?,
+          do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
 
         state =
           state
           |> Map.put(:metadata, metadata)
-          |> Map.put(:context_measurement_message_count, length(state.messages))
-          |> Map.put(
-            :turn_usage_accounted?,
-            state.turn_usage_accounted? or Usage.measured_usage?(incoming)
-          )
-          |> accumulate_turn_output(incoming)
+          |> then(fn s ->
+            if not projection_invalidated?(s) and Usage.measured_usage?(incoming),
+              do: Map.put(s, :context_measurement_message_count, length(s.messages)),
+              else: s
+          end)
+          |> then(fn s ->
+            if account? do
+              s
+              |> Map.put(
+                :turn_usage_accounted?,
+                s.turn_usage_accounted? or Usage.measured_usage?(incoming)
+              )
+              |> accumulate_turn_output(incoming)
+            else
+              s
+            end
+          end)
 
-        broadcast(state, %{event | metadata: metadata})
+        broadcast(
+          state,
+          event
+          |> Map.delete(:account_usage?)
+          |> Map.put(:metadata, metadata)
+          |> Map.put(:context, Usage.live_context_summary(state))
+        )
+
         {:noreply, state}
       end
 
@@ -1029,7 +1100,7 @@ defmodule Brood.Server.Conversation.Handlers do
         # include provider identity (and may report an alias). The selected task is
         # authoritative for the conversation's active model and its context window.
         incoming = metadata
-        pending_compact = state.metadata[:pending_compact_focus]
+        pending_compact = Map.get(state.task, :pending_compact_focus)
         compact_requested? = not is_nil(pending_compact)
         compact_focus = if is_binary(pending_compact), do: pending_compact, else: nil
 
@@ -1060,19 +1131,12 @@ defmodule Brood.Server.Conversation.Handlers do
             end)
           end
 
-        metadata =
-          if compact_requested?,
-            do: Map.put(metadata, :pending_compact_focus, nil),
-            else: metadata
-
         # Prose committed at a tool boundary is already in the transcript; the
         # provider's final text repeats it verbatim.
         text = strip_committed_draft(text, state.committed_draft)
 
         {text, goal_decision} =
           if Goal.active?(settings), do: Goal.split_status(text), else: {text, :none}
-
-        if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
 
         response_metrics = turn_response_metrics(state, incoming)
         now_iso = DateTime.utc_now() |> DateTime.to_iso8601()
@@ -1083,21 +1147,55 @@ defmodule Brood.Server.Conversation.Handlers do
         # a transcript message. An empty assistant row would only add noise.
         commit_message? = String.trim(text) != ""
 
+        committed_messages =
+          if commit_message?, do: state.messages ++ [message], else: state.messages
+
+        # When a provider omits measured context tokens (e.g. an ephemeral Codex
+        # turn or a rollout-free fallback), refresh the estimated meter from the
+        # settled transcript so the UI bar, runtime context, and auto-compaction
+        # never stay frozen at 0 or a stale post-compaction estimate.
+        metadata =
+          if not projection_invalidated? and not state.turn_usage_accounted? and
+               not Usage.measured_usage?(incoming) and
+               is_nil(Usage.measured_input_tokens(metadata)) do
+            estimated =
+              Usage.projected_tokens(%{state | messages: committed_messages, metadata: metadata})
+
+            metadata
+            |> Map.put(:input_tokens, estimated)
+            |> Map.put(:input_tokens_source, :estimated)
+          else
+            metadata
+          end
+
+        if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
+
         if state.store? and commit_message? do
           :ok = ConversationStore.append_message(message, state.agent_id)
         end
 
-        committed_messages =
-          if commit_message?, do: state.messages ++ [message], else: state.messages
-
         prompt_halted? = turn_prompt_pending?(state)
-        interrupted_mid_turn? = state.turn_tool_calls > 0 and not commit_message?
+        compact_halt? = Map.get(state.task, :compact_halt?, false)
+
+        # A trailer-only reply after tool rounds strips to empty text, but an
+        # explicit <goal-status> is a final answer, not an interrupted round.
+        explicit_goal_decision? = goal_decision in [:continue, :complete]
+
+        interrupted_mid_turn? =
+          compact_halt? or
+            (state.turn_tool_calls > 0 and not commit_message? and not explicit_goal_decision?)
+
         resume_after_compact? = interrupted_mid_turn? and not prompt_halted?
         pending_after_turn? = pending_work?(state)
 
+        # A `continue` with child subagents still running parks the goal
+        # (see settle_goal/2) instead of reprompting, so it is not immediate
+        # work and must not by itself trigger post-turn auto-compaction.
         goal_continuing? =
           Goal.active?(settings) and goal_decision == :continue and
             (settings.goal_turns || 0) + 1 < Goal.max_turns()
+
+        goal_reprompting? = goal_continuing? and goal_ready_to_continue?(state)
 
         # Trigger automatic post-turn compaction when context crossed the
         # threshold and work is still in flight (a tool round halted mid-turn
@@ -1106,13 +1204,14 @@ defmodule Brood.Server.Conversation.Handlers do
         # queued, stay idle and let the next submit compact before running.
         automatic_compact? =
           not prompt_halted? and
-            (interrupted_mid_turn? or pending_after_turn? or goal_continuing?) and
+            (interrupted_mid_turn? or pending_after_turn? or goal_reprompting?) and
             Compaction.needed?(committed_messages) and
-            auto_compact_after_tool_needed?(%{
-              state
-              | metadata: metadata,
-                messages: committed_messages
-            })
+            (compact_halt? or
+               auto_compact_after_tool_needed?(%{
+                 state
+                 | metadata: metadata,
+                   messages: committed_messages
+               }))
 
         provider_session =
           if projection_invalidated?,
@@ -1153,6 +1252,11 @@ defmodule Brood.Server.Conversation.Handlers do
                 else:
                   next_input || Map.get(state.task, :request_input, state.input) ++ context_items
               ),
+            context_measurement_message_count:
+              if(not projection_invalidated? and Usage.measured_usage?(incoming),
+                do: length(committed_messages),
+                else: state.context_measurement_message_count
+              ),
             context_provider: if(projection_invalidated?, do: nil, else: state.task.provider),
             context_model: if(projection_invalidated?, do: nil, else: state.task.model),
             settings: settings
@@ -1165,26 +1269,44 @@ defmodule Brood.Server.Conversation.Handlers do
         # both describe the same projected view immediately, without a restart.
         state = if projection_invalidated?, do: resync_context_usage(state), else: state
 
-        # Unread is an agent-level finalized-turn state, not a count of transcript
-        # messages. Intermediate durable messages and streamed output never set it.
-        if state.store?, do: :ok = AgentMetadata.update(state.agent_id, %{unread: true})
-        completed_message = if commit_message?, do: message, else: nil
+        # An interrupted tool round is not a final answer. In particular a
+        # parent must not receive its child's progress as a settled report.
+        continuing? = resume_after_compact? and (compact_requested? or automatic_compact?)
 
-        broadcast(state, %{
-          event: "assistant.completed",
-          message: completed_message,
-          metadata: Map.merge(state.metadata, response_metrics),
-          context: context_summary(state)
-        })
+        state =
+          if continuing? do
+            state
+          else
+            # Unread is an agent-level finalized-turn state, not a count of transcript
+            # messages. Intermediate durable messages and streamed output never set it.
+            if state.store?, do: :ok = AgentMetadata.update(state.agent_id, %{unread: true})
+            completed_message = if commit_message?, do: message, else: nil
 
-        # A subagent's settled reply is the report: relay it to the parent's
-        # inbox automatically so a missed report is impossible, instead of
-        # relying on the child to remember Brood.send. Cast rather than call -
-        # a busy or gone Agents registry must never block this conversation's
-        # own settle path. Brood.send/2 stays available for extra reports.
-        if commit_message? and AgentMetadata.role(settings) == "subagent" do
-          GenServer.cast(Brood.Server.Agents, {:relay_last_message, state.agent_id, text})
-        end
+            broadcast(state, %{
+              event: "assistant.completed",
+              message: completed_message,
+              metadata: Map.merge(state.metadata, response_metrics),
+              context: context_summary(state)
+            })
+
+            # A subagent's settled reply is the report: relay it to the parent's
+            # inbox automatically so a missed report is impossible, instead of
+            # relying on the child to remember Brood.send. Cast rather than call -
+            # a busy or gone Agents registry must never block this conversation's
+            # own settle path. Brood.send/2 stays available for extra reports.
+            if commit_message? and AgentMetadata.role(settings) == "subagent" do
+              token = make_ref()
+
+              GenServer.cast(
+                Brood.Server.Agents,
+                {:relay_last_message, state.agent_id, text, token}
+              )
+
+              Map.put(state, :settle_token, token)
+            else
+              state
+            end
+          end
 
         state =
           cond do
@@ -1194,7 +1316,7 @@ defmodule Brood.Server.Conversation.Handlers do
                 resume: resume_after_compact?,
                 mid_turn?: resume_after_compact?,
                 automatic?: false,
-                goal_decision: if(goal_continuing?, do: goal_decision, else: nil)
+                goal_decision: if(Goal.active?(settings), do: goal_decision, else: nil)
               )
 
             automatic_compact? ->
@@ -1205,12 +1327,14 @@ defmodule Brood.Server.Conversation.Handlers do
                 resume: interrupted_mid_turn?,
                 mid_turn?: interrupted_mid_turn?,
                 automatic?: true,
-                goal_decision: if(goal_continuing?, do: goal_decision, else: nil)
+                goal_decision: if(Goal.active?(settings), do: goal_decision, else: nil)
               )
 
-            # Drain exactly one queued item per turn.
+            # Drain exactly one queued item per turn. A terminal goal decision
+            # (complete, missing trailer, budget pause) still applies first;
+            # only a synthetic continuation yields to the queued work.
             pending_work?(state) ->
-              drain_and_start(state)
+              state |> settle_terminal_goal(goal_decision) |> drain_and_start()
 
             Goal.active?(state.settings) ->
               settle_goal(state, goal_decision)
@@ -1255,6 +1379,22 @@ defmodule Brood.Server.Conversation.Handlers do
         {:noreply, finish_compaction(state, {:error, reason})}
       end
 
+      def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+          when is_map_key(state.goal_child_monitors, ref) do
+        {child_id, _pid} = Map.fetch!(state.goal_child_monitors, ref)
+        {:noreply, goal_child_down(state, child_id)}
+      end
+
+      # A retried delivery this parked goal waited on finished: delivered (its
+      # message is already in this mailbox, ahead of this DOWN), gave up, or
+      # was killed. Re-check the wait.
+      def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+          when is_map_key(state, :goal_delivery_monitors) and
+                 is_map_key(state.goal_delivery_monitors, ref) do
+        state = Map.update!(state, :goal_delivery_monitors, &Map.delete(&1, ref))
+        {:noreply, maybe_resume_goal_wait(state)}
+      end
+
       # Explicit drain only. Conversation.init restores a leftover inbox
       # but does not send this — a process start must not infer.
       def handle_info(:resume_inbox, %{task: nil, compact_task: nil} = state) do
@@ -1287,6 +1427,43 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_info(_message, state), do: {:noreply, state}
 
       # Automatic handoff is decided in Agents when the pending user request arrives.
+
+      @impl true
+      def terminate(_reason, state) do
+        if is_map(state) and is_binary(state[:agent_id]),
+          do: Brood.Server.LiveStatus.delete(state.agent_id)
+
+        :ok
+      end
+
+      # Publish the post-callback run status exactly once per callback, after
+      # every transition inside it has landed. Wrapping here (instead of at
+      # each task/compact_task assignment) means the lock-free registry can
+      # never miss a transition, and a subagent's settle notice is cast only
+      # after any report relay the same callback already sent.
+      defoverridable handle_call: 3, handle_cast: 2, handle_info: 2
+
+      @impl true
+      def handle_call(message, from, state),
+        do: message |> super(from, state) |> after_callback()
+
+      @impl true
+      def handle_cast(message, state), do: message |> super(state) |> after_callback()
+
+      @impl true
+      def handle_info(message, state), do: message |> super(state) |> after_callback()
+
+      defp after_callback({:reply, reply, state}), do: {:reply, reply, sync_live_status(state)}
+
+      defp after_callback({:reply, reply, state, extra}),
+        do: {:reply, reply, sync_live_status(state), extra}
+
+      defp after_callback({:noreply, state}), do: {:noreply, sync_live_status(state)}
+
+      defp after_callback({:noreply, state, extra}),
+        do: {:noreply, sync_live_status(state), extra}
+
+      defp after_callback(other), do: other
     end
   end
 end

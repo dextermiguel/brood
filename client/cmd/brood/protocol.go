@@ -41,7 +41,7 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 			// Every agent process lived inside this BEAM. Invalidate cached live
 			// states so list/search overlays cannot advertise stale work.
 			for index := range m.agents {
-				if m.agents[index].Status == "running" {
+				if status := m.agents[index].Status; status == "running" || status == "compacting" {
 					m.agents[index].Status = "inactive"
 				}
 				m.agents[index].BackgroundJobCount = 0
@@ -62,6 +62,10 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 	if envelope.Type == "response" {
 		m.applyResponse(envelope, request)
 		return
+	}
+	if (envelope.Event == "assistant.cancelled" || envelope.Event == "assistant.failed") &&
+		m.compactingBelongsTo(envelope.AgentID) {
+		m.clearCompacting()
 	}
 	if envelope.Event == "agent.updated" {
 		m.onAgentUpdated(envelope)
@@ -106,6 +110,10 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 			m.setAgentRuntimeStatus(envelope.AgentID, "running")
 		case "assistant.completed", "assistant.cancelled", "assistant.failed":
 			m.setAgentRuntimeStatus(envelope.AgentID, "idle")
+		case "conversation.compacting":
+			m.setAgentRuntimeStatus(envelope.AgentID, "compacting")
+		case "conversation.replaced", "conversation.compact_skipped":
+			m.clearAgentCompactingStatus(envelope.AgentID)
 		}
 		// A finalized turn — or a turn that cannot continue without the user —
 		// makes the agent unread exactly once. Stream deltas and intermediate
@@ -679,12 +687,19 @@ func (m *model) acceptsConversationResponse(request requestContext, conversation
 	if request.method == "agents.create" || request.method == "conversation.new" || request.method == "conversation.fork" || request.method == "worktree.create" {
 		return true
 	}
+	// A newest-page GET may have captured the turn before a replacement.
+	// Its smaller raw history cannot supersede the newer boundary and run
+	// state. Older-page replies are reconciled separately by absolute offset.
+	if request.method == "conversation.get" && request.historyBefore == 0 &&
+		conversation.HistoryTotal > 0 && conversation.HistoryTotal < m.conversationCache[conversation.AgentID].HistoryTotal {
+		return false
+	}
 	// Mutation responses are never authoritative conversation snapshots. Their
 	// inbox and transcript transitions arrive on the ordered event stream. A
 	// delayed send/steer response can predate inbox.drained yet arrive after the
 	// run settles; applying it would resurrect an already-delivered queued row.
 	if request.method == "conversation.send" || request.method == "conversation.steer" ||
-		request.method == "conversation.unsteer" {
+		request.method == "conversation.unsteer" || request.method == "conversation.compact" {
 		return false
 	}
 	if request.agentID == "" {
@@ -819,6 +834,16 @@ func (m *model) setConversation(conversation conversationPayload) {
 	// the user has since started.
 	wasGenerating := m.isGenerating()
 	m.loading = conversation.Status == "running"
+	switch conversation.Status {
+	case "compacting":
+		m.setAgentRuntimeStatus(conversation.AgentID, "compacting")
+	case "running":
+		m.setAgentRuntimeStatus(conversation.AgentID, "running")
+	case "idle":
+		m.setAgentRuntimeStatus(conversation.AgentID, "idle")
+	default:
+		m.clearAgentCompactingStatus(conversation.AgentID)
+	}
 	switch conversation.Status {
 	case "compacting":
 		m.startCompacting(conversation.AgentID)
@@ -1097,7 +1122,7 @@ func (m *model) rememberModelContextLimit(provider, model string, limit int, cle
 }
 
 func (m *model) applyMetadata(metadata conversationPayload) {
-	m.allowOutsideWorkdir = metadata.AllowOutsideWorkdir
+	m.allowOutsideWorkdir = metadata.AllowOutsideWorkdir != nil && *metadata.AllowOutsideWorkdir
 	if metadata.Provider != "" {
 		m.provider = metadata.Provider
 	}
@@ -1118,7 +1143,9 @@ func (m *model) applyMetadata(metadata conversationPayload) {
 	if metadata.Orchestrator != nil && m.pendingOrchestrator == nil {
 		m.orchestrator = *metadata.Orchestrator
 	}
-	m.permissionMode = metadata.PermissionMode
+	if metadata.PermissionMode != "" {
+		m.permissionMode = metadata.PermissionMode
+	}
 	// Only conversation snapshots and goal.updated events carry goal fields.
 	// Provider metadata.updated payloads omit them and must not clear the UI.
 	if metadata.GoalStatus != "" {
@@ -1137,6 +1164,18 @@ func (m *model) applyMetadata(metadata conversationPayload) {
 // back to the legacy measured input tokens. This keeps the TUI's used% (the
 // estimate included, before the first provider-measured turn) identical to
 // what web and Telegram show, with no second client-side computation.
+func (m *model) applyLiveMetadata(metadata conversationPayload) {
+	prevAllow := m.allowOutsideWorkdir
+	prevPerm := m.permissionMode
+	m.applyMetadata(metadata)
+	if metadata.AllowOutsideWorkdir == nil {
+		m.allowOutsideWorkdir = prevAllow
+	}
+	if metadata.PermissionMode == "" {
+		m.permissionMode = prevPerm
+	}
+}
+
 func (m *model) applyContextAccounting(acct *contextAccountingPayload) {
 	if acct != nil && acct.Limit != nil && *acct.Limit > 0 {
 		m.contextLimit = *acct.Limit
@@ -1317,11 +1356,12 @@ func fromAPI(apiMessages []apiMessage) []message {
 func (m *model) onMetadataUpdated(envelope protocolMessage) {
 	if envelope.Metadata != nil {
 		// The accounting rides the event as a sibling of metadata; fold it in
-		// so applyMetadata resolves the context bar from the server numbers.
+		// so applyLiveMetadata resolves the context bar from the server numbers
+		// without clearing omitted permission settings on live usage updates.
 		if envelope.Context != nil {
 			envelope.Metadata.Context = envelope.Context
 		}
-		m.applyMetadata(*envelope.Metadata)
+		m.applyLiveMetadata(*envelope.Metadata)
 	}
 	// Provider/goal fields can change statusRows (and thus viewport height).
 	m.layoutConversation()
@@ -1843,6 +1883,7 @@ func copyMessages(entries []message) []message {
 
 func (m *model) onConversationCompacting(envelope protocolMessage) {
 	newlyArmed := m.startCompacting(envelope.AgentID)
+	m.setAgentRuntimeStatus(envelope.AgentID, "compacting")
 	if envelope.BeforeTokens > 0 {
 		m.compactBeforeTokens = envelope.BeforeTokens
 	}
@@ -1856,6 +1897,7 @@ func (m *model) onConversationCompacting(envelope protocolMessage) {
 }
 
 func (m *model) onConversationCompactSkipped(envelope protocolMessage) {
+	m.clearAgentCompactingStatus(envelope.AgentID)
 	if m.compactingBelongsTo(envelope.AgentID) {
 		m.clearCompacting()
 		m.layoutConversation()
@@ -1868,20 +1910,63 @@ func (m *model) onConversationCompactSkipped(envelope protocolMessage) {
 	}
 }
 
+// Align raw history windows before counting visible entries. A summary and
+// its hidden marker occupy two raw rows, even if the cap splits the pair.
+func replacementFrontier(old, next []renderedMessage, printed, offset int) int {
+	if printed <= 0 {
+		return 0
+	}
+	end := 0
+	for end < len(old) && printed > 0 {
+		if old[end].rendered != "" {
+			printed--
+		}
+		end++
+	}
+	if end < len(old) && end > 0 && isCompactionSummary(old[end-1].message) && isCompactionMarker(old[end].message) {
+		end++
+	}
+	if printed != 0 || end+offset <= 0 || end+offset > len(next) {
+		return 0
+	}
+	visible := 0
+	for i, row := range next[:end+offset] {
+		if i >= offset && row.message != old[i-offset].message {
+			return 0
+		}
+		if row.rendered != "" {
+			visible++
+		}
+	}
+	return visible
+}
+
 func (m *model) onConversationReplaced(envelope protocolMessage) {
 	if envelope.Conversation == nil {
 		return
 	}
 	incoming := *envelope.Conversation
+	m.clearAgentCompactingStatus(envelope.AgentID)
+	if incoming.AgentID != envelope.AgentID {
+		m.clearAgentCompactingStatus(incoming.AgentID)
+	}
 	wasCompacting := m.compactingBelongsTo(incoming.AgentID)
 	beforeTokens := m.compactBeforeTokens
+	oldRows, printed := m.renderedMessages, m.committedThrough
+	offset := m.historyOmitted - incoming.HistoryOmitted
 	m.messages = nil
 	m.renderedMessages = nil
 	m.summaryJumpActive = false
 	m.historyOmitted = incoming.HistoryOmitted
 	m.pinnedToBottom = true
-	m.inlineResetFrontier()
 	m.setConversation(incoming)
+	if m.inline {
+		if frontier := replacementFrontier(oldRows, m.renderedMessages, printed, offset); frontier > 0 {
+			m.committedThrough = frontier
+		} else {
+			m.inlineResetFrontier()
+		}
+	}
 	if wasCompacting {
 		m.clearCompacting()
 		if beforeTokens > 0 && m.contextLimit > 0 {

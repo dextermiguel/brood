@@ -186,4 +186,149 @@ defmodule Brood.Server.Conversation.UsageTest do
     refute Usage.projection_invalidated?(%{task: %{}})
     refute Usage.projection_invalidated?(%{task: nil})
   end
+
+  test "stale estimated input_tokens never overrides live projected_tokens in reports, compaction, or context_fits" do
+    big_message = %{role: "assistant", text: String.duplicate("word ", 60_000)}
+
+    for source <- [:estimated, "estimated"] do
+      state = %{
+        messages: [big_message],
+        metadata: %{input_tokens: 6_773, input_tokens_source: source},
+        settings: %{provider: "codex", model: "gpt-5.6-luna"}
+      }
+
+      live_estimate = Usage.projected_tokens(state)
+      assert live_estimate > 50_000
+
+      assert Usage.deciding_tokens(state) == live_estimate
+
+      report = Usage.context_report(state)
+      assert report.used == live_estimate
+      assert report.source == :estimated
+      assert report.measured == nil
+
+      # When transcript exceeds a smaller model limit, context_fits uses the live
+      # estimate instead of the stale 6,773 snapshot.
+      oversized = %{
+        state
+        | messages: [
+            %{
+              role: "assistant",
+              text:
+                String.duplicate(
+                  "token ",
+                  Brood.Server.AgentMetadata.context_limit("codex", "gpt-5.6-luna")
+                )
+            }
+          ]
+      }
+
+      assert {:error, _} = Usage.context_fits(oversized, "codex", "gpt-5.6-luna")
+      assert Usage.auto_compact_needed?(oversized)
+    end
+  end
+
+  test "account_usage uses billed_input_tokens for multi-round turns while keeping single-request context occupancy" do
+    incoming = %{
+      provider: "codex",
+      input_tokens: 150_308,
+      cached_input_tokens: 150_016,
+      billed_input_tokens: 750_000,
+      billed_cached_input_tokens: 740_000,
+      output_tokens: 420
+    }
+
+    merged = Usage.merge_provider_metadata(%{provider: "codex"}, incoming, "codex")
+    accounted = Usage.account_usage(merged, incoming)
+
+    assert merged.input_tokens == 150_308
+    assert merged.cached_input_tokens == 150_016
+    assert merged.input_tokens_source == :measured
+    refute Map.has_key?(merged, :billed_input_tokens)
+    refute Map.has_key?(merged, :billed_cached_input_tokens)
+
+    assert accounted.usage_input_tokens == 750_000
+    assert accounted.usage_cache_tokens == 740_000
+    assert accounted.usage_output_tokens == 420
+    assert accounted.usage_turns == 1
+  end
+
+  test "context_fits rejects oversized unmeasured transcripts when input_tokens is absent" do
+    limit = Brood.Server.AgentMetadata.context_limit("codex", "gpt-5.6-luna")
+
+    state = %{
+      messages: [%{role: "assistant", text: String.duplicate("token ", limit)}],
+      metadata: %{},
+      settings: %{provider: "codex", model: "gpt-5.6-luna"}
+    }
+
+    assert {:error, _} = Usage.context_fits(state, "codex", "gpt-5.6-luna")
+  end
+
+  test "inline MCP base64 image payloads in tool output do not trigger false auto-compaction" do
+    # Reproduces a 1 MiB PNG serialized inside a tool message's JSON content list.
+    # Previously ContextTokens divided the 1M base64 chars by 2 (~500k tokens),
+    # tripping auto_compact_after_tool_needed? at 9% measured context.
+    inline_image_output =
+      Jason.encode!(%{
+        "content" => [
+          %{"type" => "text", "text" => "{:ok, %{path: \"atlas.png\"}}"},
+          %{
+            "type" => "image",
+            "data" => String.duplicate("B", 1_048_000),
+            "mimeType" => "image/png"
+          }
+        ]
+      })
+
+    tool_msg = %{
+      role: "tool",
+      tool: "elixir_repl",
+      call_id: "call_img",
+      code: "Brood.see(\"atlas.png\")",
+      output: inline_image_output,
+      status: "success"
+    }
+
+    state = %{
+      messages: [
+        %{role: "user", text: "inspect the atlas"},
+        tool_msg
+      ],
+      metadata: %{
+        input_tokens: 24_800,
+        input_tokens_source: :measured
+      },
+      context_measurement_message_count: 1,
+      settings: %{provider: "codex", model: "gpt-6.3-astra"}
+    }
+
+    assert Brood.Server.ContextTokens.estimate([tool_msg]) < 5_000
+    refute Usage.auto_compact_after_tool_needed?(state)
+    summary = Usage.live_context_summary(state)
+    assert summary.used < 30_000
+    refute summary.compact_imminent
+  end
+
+  test "ContextTokens prices nested MCP image envelopes as images, not base64 code" do
+    b64 = String.duplicate("QUJD", 250_000)
+    image = %{"type" => "image", "data" => b64, "mimeType" => "image/png"}
+    inner = Jason.encode!(%{"content" => [%{"type" => "text", "text" => "ok"}, image]})
+    nested = Jason.encode!(%{"content" => [%{"type" => "text", "text" => inner}]})
+    tool = fn output -> %{role: "tool", call_id: "c", code: "see()", output: output} end
+
+    nested_tokens = Brood.Server.ContextTokens.estimate([tool.(nested)])
+    plain_tokens = Brood.Server.ContextTokens.estimate([tool.("ok")])
+
+    assert nested_tokens ==
+             plain_tokens + Brood.Server.Attachments.image_token_estimate()
+
+    # URL-backed image JSON is ordinary text, not an inline image.
+    url_json = ~s({"id":1,"content":[{"type":"image","data":"https://example.com/hero.png"}]})
+
+    assert Brood.Server.ContextTokens.estimate([tool.(url_json)]) ==
+             Brood.Server.ContextTokens.estimate([
+               tool.(String.duplicate("x", String.length(url_json)))
+             ])
+  end
 end

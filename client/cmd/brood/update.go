@@ -107,7 +107,7 @@ func (m model) spinnerRunning() bool {
 	// The top bar shows fleet activity when the agent list is closed, so a
 	// background run must keep the ticker alive or that status spinner freezes.
 	for _, agent := range m.agents {
-		if agent.Status == "running" {
+		if agent.Status == "running" || agent.Status == "compacting" {
 			return true
 		}
 	}

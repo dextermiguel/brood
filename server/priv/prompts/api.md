@@ -38,7 +38,8 @@ Another machine's daemon is reachable only when a mesh is configured on both (`b
 ### Context stewardship
 Every tool result includes `<tool-context call_id="..." tokens="..." />`.
 - `Brood.prune(tool_calls: ids)` / `Brood.prune(keep_last: n)` / `Brood.unprune(tool_calls: ids)` — removes bulky, erroneous, or superseded tool outputs from future provider input without altering the JSONL transcript. Review expensive results at the end of a tool-heavy turn.
-- `Brood.compact(focus \\ nil)` — compacts the conversation in-place into a structured summary while preserving REPL bindings and todos (deferred until the current tool round settles).
+- `Brood.compact(focus \\ nil)` — summarizes model context, not visible history. In-flight work resumes after the tool boundary; do not end the task just to compact.
+- `Brood.search("distinctive phrase", agent_id: Brood.whoami(), limit: 5)` — recover earlier turns from this agent’s journal, including before compaction. Use `include_tools: true` for tool results. Check prior decisions and live state before repeating work or asking the user to restate the task.
 
 ```elixir
 # Batch independent reads; return a compact summary

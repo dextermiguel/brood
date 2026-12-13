@@ -153,6 +153,71 @@ defmodule Brood.Server.CompactionTest do
   end
 
   describe "manual and RPC compaction" do
+    test "visible scrollback, pages and rewinds span the boundary without rehydrating model history" do
+      {:ok, agent} = Agents.create()
+      on_exit(fn -> Agents.delete(agent.id) end)
+      :ok = Agents.subscribe(self())
+      parent = self()
+      id = agent.id
+
+      Application.put_env(:brood_server, :default_inference, fn messages ->
+        send(parent, {:provider_input, messages})
+        {:ok, %{text: "reply", input_tokens: 123}}
+      end)
+
+      Application.put_env(:brood_server, :compaction_inference, fn _ -> {:ok, "abbreviated"} end)
+
+      call = fn method, params ->
+        %{conversation: snapshot} =
+          Dispatch.handle(%{
+            "id" => "timeline",
+            "method" => "conversation." <> method,
+            "params" => Map.put(params, "agent_id", id)
+          })
+
+        snapshot
+      end
+
+      archive = "only-in-archive-" <> String.duplicate("z", 12_000) <> "-end"
+      call.("send", %{"text" => archive})
+      assert_receive {:provider_input, _}, 3_000
+      assert_receive {:conversation_event, %{agent_id: ^id, event: "assistant.completed"}}, 3_000
+      call.("compact", %{})
+
+      assert_receive {:conversation_event,
+                      %{event: "conversation.replaced", agent_id: ^id, conversation: replacement}},
+                     3_000
+
+      assert [%{text: ^archive}, %{text: "reply"}, %{kind: "summary"}, %{kind: "compaction"}] =
+               replacement.messages
+
+      assert %{history_total: 4, history_omitted: 2, messages: [summary, marker]} =
+               call.("get", %{"limit" => 2})
+
+      assert %{
+               history_total: 4,
+               history_omitted: 0,
+               messages: [%{text: ^archive}, %{text: "reply"}]
+             } =
+               call.("get", %{"limit" => 2, "before" => 2})
+
+      assert {:ok, [_, _]} = ConversationStore.load(id)
+      assert replacement.context.used < 2000
+      assert %{messages: [%{text: ^archive} | _]} = call.("send", %{"text" => "next"})
+      assert_receive {:provider_input, next}, 3_000
+      refute Enum.any?(next, &String.contains?(&1.text, archive))
+      assert List.last(next).text == "next"
+      assert_receive {:conversation_event, %{agent_id: ^id, event: "assistant.completed"}}, 3_000
+
+      for {index, active} <- [{0, [archive]}, {4, [summary.text, marker.text, "next"]}] do
+        forked = call.("fork", %{"through" => index})
+        on_exit(fn -> Agents.delete(forked.agent_id) end)
+        assert length(forked.messages) == index + 1
+        assert {:ok, rows} = ConversationStore.load(forked.agent_id)
+        assert Enum.map(rows, & &1.text) == active
+      end
+    end
+
     test "manual conversation.compact compacts in-place, preserves REPL bindings, and persists durably" do
       {:ok, agent} = Agents.create()
       on_exit(fn -> Agents.delete(agent.id) end)
@@ -381,6 +446,38 @@ defmodule Brood.Server.CompactionTest do
       end)
     end
 
+    test "a failed idle compact still delivers a user turn submitted during summarization" do
+      {:ok, agent} = Agents.create()
+      on_exit(fn -> Agents.delete(agent.id) end)
+      parent = self()
+
+      Application.put_env(:brood_server, :default_inference, fn messages ->
+        send(parent, {:received, List.last(messages).text})
+        {:ok, %{text: "ack"}}
+      end)
+
+      Application.put_env(:brood_server, :compaction_inference, fn _ ->
+        send(parent, {:summarizing, self()})
+
+        receive do
+          :fail -> {:error, "offline"}
+        end
+      end)
+
+      assert {:ok, _} = Agents.submit(agent.id, "initial")
+      assert_receive {:received, "initial"}, 3000
+      assert_eventually(fn -> match?({:ok, %{status: "idle"}}, Agents.snapshot(agent.id)) end)
+      assert {:ok, _} = Agents.compact(agent.id)
+      assert_receive {:summarizing, pid}, 3000
+      assert {:ok, _} = Agents.submit(agent.id, "follow-up")
+      send(pid, :fail)
+      assert_receive {:received, "follow-up"}, 3000
+
+      assert_eventually(fn ->
+        match?({:ok, %{status: "idle", queue_count: 0}}, Agents.snapshot(agent.id))
+      end)
+    end
+
     test "Brood.compact defers during a live tool turn and compacts in-place at settle" do
       {:ok, agent} = Agents.create()
       on_exit(fn -> Agents.delete(agent.id) end)
@@ -406,6 +503,125 @@ defmodule Brood.Server.CompactionTest do
       end)
     end
 
+    test "Codex resumes a deferred compact and a second tool boundary without a new submit" do
+      id = "cli-compact-#{System.unique_integer([:positive])}"
+      :ok = AgentMetadata.create(id)
+      previous = Application.get_env(:brood_server, :codex_auth_probe)
+
+      Application.put_env(:brood_server, :codex_auth_probe, fn _ ->
+        {:ok, "Logged in using ChatGPT\n"}
+      end)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:brood_server, :codex_auth_probe, previous),
+          else: Application.delete_env(:brood_server, :codex_auth_probe)
+
+        File.rm_rf(Path.dirname(ConversationStore.path(id)))
+      end)
+
+      # Deliberately lose the mandate in both model-generated summaries.
+      parent = self()
+
+      Application.put_env(:brood_server, :compaction_inference, fn _ ->
+        send(parent, {:summarizing, self()})
+
+        receive do
+          :offline -> {:error, "offline"}
+          :summarize -> {:ok, String.duplicate("partial ", 6_000)}
+        end
+      end)
+
+      runs = :atomics.new(1, [])
+
+      inference = fn messages, delta, tool, halt? ->
+        n = :atomics.add_get(runs, 1, 1)
+        owner = Process.get(:brood_conversation)
+        send(parent, {:inferred, n, messages})
+
+        if n <= 3 do
+          if n == 1 do
+            assert {:ok, %{status: "running"}} = Conversation.compact("stay on task", owner)
+          else
+            assert {:ok, %{deferred: true}} = Conversation.request_agent_compact(nil, owner)
+          end
+
+          Brood.Server.Codex.complete(
+            messages,
+            Conversation.repl(owner),
+            delta,
+            tool,
+            fn -> [] end,
+            codex_executable: "/fake/codex",
+            brood_executable: "/fake/brood",
+            halt?: halt?,
+            run: fn _, consume ->
+              chunk =
+                [
+                  %{
+                    type: "item.completed",
+                    item: %{type: "agent_message", text: "progress #{n}"}
+                  },
+                  %{
+                    type: "item.completed",
+                    item: %{
+                      type: "mcp_tool_call",
+                      id: "call-#{n}",
+                      tool: "elixir_repl",
+                      arguments: %{description: "checking step #{n}", code: "probe()"},
+                      result: %{content: "raw evidence"}
+                    }
+                  },
+                  %{type: "item.completed", item: %{type: "agent_message", text: "not final"}}
+                ]
+                |> Enum.map_join("", &(Jason.encode!(&1) <> "\n"))
+
+              assert {:halt, _} = consume.(chunk)
+              {:ok, 0}
+            end
+          )
+        else
+          {:ok, %{text: "finished"}}
+        end
+      end
+
+      {:ok, pid} =
+        Conversation.start_link(name: nil, agent_id: id, store: true, inference: inference)
+
+      :ok = Conversation.subscribe(self(), pid)
+      assert {:ok, _} = Conversation.submit("repair the rollout; do not publish", pid)
+      assert_receive {:inferred, 1, _}, 3_000
+
+      assert_receive {:summarizing, failed}, 3_000
+      assert {:ok, _} = Conversation.steer("user", "also keep the old settings", 5, pid)
+      send(failed, :offline)
+      assert_receive {:inferred, 2, fallback}, 3_000
+      assert List.last(fallback).text == "also keep the old settings"
+
+      for n <- 3..4 do
+        assert_receive {:summarizing, worker}, 3_000
+        send(worker, :summarize)
+        assert_receive {:inferred, ^n, resumed}, 3_000
+        assert Enum.any?(resumed, &String.contains?(&1.text, "also keep the old settings"))
+        summary = Enum.find(resumed, &(&1[:kind] == "summary"))
+        assert summary.text =~ "repair the rollout; do not publish"
+        assert summary.text =~ "checking step #{n - 1}"
+        assert byte_size(summary.text) < 16_000
+        refute summary.text =~ "raw evidence"
+        refute summary.text =~ "not final"
+        refute Enum.any?(resumed, &(&1.role == "tool"))
+      end
+
+      assert_receive {:conversation_event, %{event: "assistant.completed", message: final}}, 3_000
+      assert final.text == "finished"
+      assert Conversation.snapshot(pid).status == "idle"
+      assert :atomics.get(runs, 1) == 4
+      assert {:ok, active} = ConversationStore.load(id)
+      display = ConversationStore.with_history(id, active)
+      assert Enum.count(display, &(&1.role == "tool")) == 3
+      assert Enum.count(display, &(&1[:kind] == "compaction")) == 2
+    end
+
     test "mid-turn tool round crossing compact_ratio halts, compacts in-place, and resumes seamlessly" do
       agent_id = "mid-turn-compact-#{System.unique_integer([:positive])}"
       :ok = AgentMetadata.create(agent_id)
@@ -426,6 +642,9 @@ defmodule Brood.Server.CompactionTest do
         send(parent, {:mid_turn_call, n, messages})
 
         if n == 1 do
+          owner = Process.get(:brood_conversation)
+          assert {:ok, _} = Conversation.steer("user", "only inspect the staging log", 5, owner)
+          assert [_] = GenServer.call(owner, :drain_inbox)
           big_output = String.duplicate("x", 20_000)
 
           on_tool.(%{
@@ -446,7 +665,8 @@ defmodule Brood.Server.CompactionTest do
 
           assert halt?.() == true
           # Halted mid-turn with no final assistant reply yet.
-          {:ok, %{text: "", input_tokens: 9_500}}
+          # A later sample below the threshold must not strand this handoff.
+          {:ok, %{text: "", input_tokens: 100}}
         else
           {:ok, %{text: "finished after mid-turn compaction", input_tokens: 900}}
         end
@@ -471,7 +691,9 @@ defmodule Brood.Server.CompactionTest do
       assert_receive {:mid_turn_call, 2, resumed_messages}, 3_000
 
       assert Enum.any?(resumed_messages, fn msg ->
-               msg[:kind] == "summary" and msg.text =~ "Continue executing the in-progress work"
+               msg[:kind] == "summary" and msg.text =~ "inspect large log" and
+                 msg.text =~ "only inspect the staging log" and
+                 not String.contains?(msg.text, "xxxxxxxxxx")
              end)
 
       assert_eventually(fn ->

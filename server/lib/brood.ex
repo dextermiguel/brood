@@ -1233,7 +1233,8 @@ defmodule Brood do
 
   @doc """
   Returns a template's full definition (`:id`, `:name`, `:description`,
-  `:prompt`, and any pinned `:provider`, `:model`, `:effort`, `:service_tier`).
+  `:prompt`, and any pinned `:provider`, `:model`, `:effort`, `:service_tier`,
+  or `:orchestrator` flag).
   """
   def template(id) when is_binary(id), do: Template.load(id)
 
@@ -1241,9 +1242,11 @@ defmodule Brood do
   Creates or updates a template under `templates_path/<id>/`.
 
   Accepts a map or keyword list with any subset of `:name`, `:description`,
-  `:prompt`, `:provider`, `:model`, `:effort`, and `:service_tier`. Omitted
-  fields keep their existing values; pass `nil` or `""` to clear an optional
-  routing field (`:provider`, `:model`, `:effort`, `:service_tier`).
+  `:prompt`, `:provider`, `:model`, `:effort`, `:service_tier`, and boolean
+  `:orchestrator` (`orchestrator: true` enables Orchestrator Mode automatically
+  on spawn or creation). Omitted fields keep their existing values; pass `nil`
+  or `""` to clear an optional routing field (`:provider`, `:model`, `:effort`,
+  `:service_tier`), or `nil` to clear an `:orchestrator` override (restoring the built-in default on built-in templates).
   """
   def save_template(id, attrs) when is_binary(id), do: Template.save(id, attrs)
 

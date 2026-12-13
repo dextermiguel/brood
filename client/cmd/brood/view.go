@@ -1277,7 +1277,7 @@ func (m model) runningAgentCount() int {
 	}
 	count := 0
 	for _, agent := range m.agents {
-		if agent.Status == "running" {
+		if agent.Status == "running" || agent.Status == "compacting" {
 			count++
 		}
 	}

@@ -446,7 +446,7 @@ func (m *model) stagePastedText(text string) bool {
 	if m.pastedBlocks == nil {
 		m.pastedBlocks = make(map[string]string)
 	}
-	m.pastedBlocks[token] = text
+	m.pastedBlocks[token] = normalized
 	m.insertInlineToken(token)
 	return true
 }
@@ -734,8 +734,9 @@ func (m model) handleClipboardPasteResult(msg clipboardPasteResultMsg) (model, t
 		return m, cmd
 	}
 	if msg.textErr == nil && msg.text != "" {
-		if !m.stagePastedText(msg.text) {
-			m.composer.InsertString(msg.text)
+		normalized := strings.ReplaceAll(strings.ReplaceAll(msg.text, "\r\n", "\n"), "\r", "\n")
+		if !m.stagePastedText(normalized) {
+			m.composer.InsertString(normalized)
 			m.syncComposerHeight()
 			m.layoutConversation()
 		}

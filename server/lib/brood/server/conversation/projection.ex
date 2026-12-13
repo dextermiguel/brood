@@ -28,11 +28,13 @@ defmodule Brood.Server.Conversation.Projection do
     pruned = normalize(projection).pruned_tool_calls
 
     projected =
-      Enum.reject(messages, fn
+      messages
+      |> Enum.reject(fn
         %{role: "tool", call_id: call_id} -> call_id in pruned
         %{role: role} -> role not in @provider_roles
         _ -> true
       end)
+      |> Enum.map(&sanitize_tool_output/1)
 
     if Keyword.get(opts, :trim?, true) do
       projected
@@ -129,7 +131,15 @@ defmodule Brood.Server.Conversation.Projection do
         marker =
           "\n[... large clip saved to #{path} (#{byte_size(text)} bytes, #{line_count} lines) — inspect with File.read!/1 or grep]"
 
-        %{msg | text: preview <> marker}
+        # The end of a mechanical handoff contains the current todos, active
+        # request, latest steering and next-action instruction. A modest tail
+        # preview keeps those available even when the model wrote a huge body.
+        tail =
+          if msg[:kind] == "summary",
+            do: "\n" <> String.slice(text, -7_000, 7_000),
+            else: ""
+
+        %{msg | text: preview <> marker <> tail}
 
       msg ->
         msg
@@ -233,7 +243,13 @@ defmodule Brood.Server.Conversation.Projection do
         end
 
       lines = String.split(text, "\n")
-      preview = lines |> Enum.take(@preview_lines) |> Enum.join("\n")
+
+      preview =
+        lines
+        |> Enum.take(@preview_lines)
+        |> Enum.join("\n")
+        |> String.slice(0, @trim_threshold_chars)
+
       preview <> "\n\n[output trimmed; result bound in REPL]" <> context_tag
     else
       text
@@ -241,6 +257,23 @@ defmodule Brood.Server.Conversation.Projection do
   end
 
   def trim_output_text(text), do: text
+
+  @doc false
+  def sanitize_tool_output(%{role: "tool", output: output} = tool) when is_binary(output) do
+    case strip_inline_mcp_images(output) do
+      {:stripped, cleaned} -> %{tool | output: cleaned}
+      :unchanged -> tool
+    end
+  end
+
+  def sanitize_tool_output(msg), do: msg
+
+  defp strip_inline_mcp_images(output) when is_binary(output) do
+    case Brood.Server.McpImages.sanitize(output, "\n") do
+      {:stripped, cleaned, _stats} -> {:stripped, cleaned}
+      :unchanged -> :unchanged
+    end
+  end
 
   def normalize(nil), do: empty()
 

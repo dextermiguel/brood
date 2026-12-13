@@ -178,8 +178,21 @@ func (m *model) restoreConversationView(agentID string) bool {
 }
 
 func (m *model) prependConversationHistory(page conversationPayload) {
-	incoming := dropOverlappingPrefix(fromAPI(page.Messages), persistentMessages(m.messages))
 	m.historyLoading = false
+	rows := page.Messages
+	if page.HistoryTotal > 0 {
+		// A replacement may have loaded this range while the get was in
+		// flight. Join only contiguous raw rows, not matching message text.
+		missing := m.historyOmitted - page.HistoryOmitted
+		if missing <= 0 || missing > len(rows) {
+			return
+		}
+		rows = rows[:missing]
+	}
+	incoming := fromAPI(rows)
+	if page.HistoryTotal <= 0 {
+		incoming = dropOverlappingPrefix(incoming, persistentMessages(m.messages))
+	}
 	if len(incoming) == 0 {
 		if page.HistoryTotal > 0 || page.HasMore || page.HistoryOmitted > 0 {
 			m.historyOmitted = page.HistoryOmitted

@@ -187,25 +187,25 @@ defmodule Brood.Server.Provider.Router do
     %{
       provider: "codex",
       model: "gpt-5.6-terra",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "strongest reasoning · ChatGPT subscription"
     },
     %{
       provider: "codex",
       model: "gpt-5.6-luna",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "fast and cheap · ChatGPT subscription"
     },
     %{
       provider: "codex",
       model: "gpt-5.6-sol",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "flagship balanced · ChatGPT subscription"
     },
     %{
       provider: "codex",
       model: "gpt-6-astra",
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "newest flagship · ChatGPT subscription"
     },
     # Curated OpenRouter picks (see Provider.Curated for capabilities).

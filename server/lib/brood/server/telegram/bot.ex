@@ -348,6 +348,12 @@ defmodule Brood.Server.Telegram.Bot do
   def handle_info({:conversation_event, %{agent_id: agent_id} = event}, state) do
     state = observe_agent_activity(state, event)
 
+    state =
+      if agent_id == state.pending_compaction_agent_id and
+           event[:event] in ["assistant.cancelled", "assistant.failed", "agent.crashed"],
+         do: %{state | pending_compaction_agent_id: nil},
+         else: state
+
     cond do
       agent_id == state.agent_id ->
         {:noreply, render_event(event, state)}
@@ -1612,6 +1618,7 @@ Use /effort <low|medium|high|xhigh> to change it.",
     conversation
     |> field(:messages)
     |> List.wrap()
+    |> Enum.reverse()
     |> Enum.find_value(fn message ->
       text = field(message, :text)
 

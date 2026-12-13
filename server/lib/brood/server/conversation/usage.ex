@@ -15,7 +15,8 @@ defmodule Brood.Server.Conversation.Usage do
         do: Map.drop(current, @provider_usage_keys ++ [:input_tokens_source]),
         else: current
 
-    merged = Map.merge(carried, incoming)
+    merged =
+      Map.merge(carried, Map.drop(incoming, [:billed_input_tokens, :billed_cached_input_tokens]))
 
     # A provider-reported figure and this server's chars/4 estimate are not the
     # same kind of number, and the estimate silently replaces the measurement on
@@ -54,8 +55,8 @@ defmodule Brood.Server.Conversation.Usage do
 
   def account_usage(metadata, incoming) do
     if measured_usage?(incoming) do
-      input = incoming[:input_tokens]
-      cache = incoming[:cached_input_tokens] || 0
+      input = incoming[:billed_input_tokens] || incoming[:input_tokens]
+      cache = incoming[:billed_cached_input_tokens] || incoming[:cached_input_tokens] || 0
       output = incoming[:output_tokens] || 0
       # All providers report total prompt tokens (including cached) in
       # input_tokens so input >= cache; keep the fallback for legacy records.
@@ -120,7 +121,16 @@ defmodule Brood.Server.Conversation.Usage do
       case {state.metadata[:input_tokens], state.metadata[:input_tokens_source]} do
         {measured, source}
         when is_integer(measured) and measured > 0 and source in [:measured, "measured"] ->
-          {max(measured - delta, remaining), :measured}
+          live_baseline =
+            case Map.fetch(state, :context_measurement_message_count) do
+              {:ok, count} when is_integer(count) ->
+                measured + ContextTokens.estimate(Enum.drop(state.messages, count))
+
+              _ ->
+                measured
+            end
+
+          {max(live_baseline - delta, remaining), :measured}
 
         _ ->
           {remaining, :estimated}
@@ -166,14 +176,27 @@ defmodule Brood.Server.Conversation.Usage do
     end
   end
 
+  def measured_input_tokens(metadata) when is_map(metadata) do
+    case metadata[:input_tokens] do
+      n when is_integer(n) and n > 0 ->
+        if metadata[:input_tokens_source] in [:estimated, "estimated"], do: nil, else: n
+
+      _ ->
+        nil
+    end
+  end
+
+  def measured_input_tokens(_metadata), do: nil
+
   def context_report(state) do
     limit = AgentMetadata.context_limit(state.settings.provider, state.settings.model)
-    measured = state.metadata[:input_tokens]
+    measured = measured_input_tokens(state.metadata)
     estimated = projected_tokens(state)
-    used = if is_integer(measured) and measured > 0, do: measured, else: estimated
+    used = measured || estimated
     # Same figure the terminal bar shows: provider-measured usage while we
-    # have it, otherwise the transcript estimate. Taking max(measured,
-    # estimated) triggered compaction at 70–85% of the bar when the estimator ran hot.
+    # have it, otherwise the live transcript estimate. Taking max(measured,
+    # estimated) triggered compaction at 70–85% of the bar when the estimator ran hot,
+    # while trusting a stale :estimated snapshot froze the meter after compaction.
     deciding = used
     ratio = AgentMetadata.compact_ratio()
     compacts_at = if is_integer(limit) and limit > 0, do: trunc(limit * ratio), else: nil
@@ -213,6 +236,25 @@ defmodule Brood.Server.Conversation.Usage do
     }
   end
 
+  def live_context_summary(state) do
+    report = context_report(state)
+    used = tokens_after_latest_measurement(state)
+    limit = report.limit
+    compacts_at = report.compacts_at
+
+    %{
+      used: used,
+      limit: limit,
+      headroom: if(is_integer(limit), do: max(limit - used, 0), else: nil),
+      used_pct: percent(used, limit),
+      compacts_at: compacts_at,
+      compact_ratio: report.compact_ratio,
+      headroom_to_compact: if(is_integer(compacts_at), do: max(compacts_at - used, 0), else: nil),
+      compact_imminent: is_integer(compacts_at) and used > 0 and used >= compacts_at,
+      source: report.source
+    }
+  end
+
   def usage_source(_metadata, nil), do: :estimated
 
   def usage_source(metadata, _measured) do
@@ -238,12 +280,7 @@ defmodule Brood.Server.Conversation.Usage do
   end
 
   def deciding_tokens(state) do
-    estimated = projected_tokens(state)
-
-    case state.metadata[:input_tokens] do
-      n when is_integer(n) and n > 0 -> n
-      _ -> estimated
-    end
+    measured_input_tokens(state.metadata) || projected_tokens(state)
   end
 
   def auto_compact_after_tool_needed?(state) do
@@ -297,7 +334,7 @@ defmodule Brood.Server.Conversation.Usage do
 
   def context_fits(state, provider, model) do
     limit = AgentMetadata.context_limit(provider, model)
-    tokens = state.metadata[:input_tokens] || 0
+    tokens = deciding_tokens(state)
 
     cond do
       not is_integer(limit) ->

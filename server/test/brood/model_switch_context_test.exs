@@ -71,7 +71,7 @@ defmodule Brood.Server.ModelSwitchContextTest do
 
     assert seed != nil
     assert Router.context_limit("codex", "gpt-5.6-luna") == seed.context_limit
-    assert seed.context_limit != Router.context_limit("openai", "gpt-5.2")
+    assert seed.context_limit != Router.context_limit("anthropic", "claude-sonnet-5")
   end
 
   test "switching models updates context_limit and blocks overflow" do

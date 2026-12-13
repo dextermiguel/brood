@@ -79,6 +79,9 @@ var (
 	diffHunkStyle        = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("250"))
 	agentWorkingStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor))
 	agentUnreadStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color(attentionColor)).Bold(true)
+	// agentDelegatedStyle marks an idle agent whose subagents are still working:
+	// amber, so it never reads as the agent's own (red) run.
+	agentDelegatedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(attentionColor))
 )
 
 var priorityStyles = map[string]lipgloss.Style{

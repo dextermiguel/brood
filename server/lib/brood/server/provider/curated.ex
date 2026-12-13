@@ -31,7 +31,7 @@ defmodule Brood.Server.Provider.Curated do
       effort_levels: ["low", "medium", "high", "xhigh"],
       default_effort: "medium",
       fast_mode: true,
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "flagship balanced · ChatGPT subscription"
     },
     %{
@@ -40,7 +40,7 @@ defmodule Brood.Server.Provider.Curated do
       effort_levels: ["low", "medium", "high", "xhigh"],
       default_effort: "medium",
       fast_mode: true,
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "strongest reasoning · ChatGPT subscription"
     },
     %{
@@ -49,7 +49,7 @@ defmodule Brood.Server.Provider.Curated do
       effort_levels: ["low", "medium", "high", "xhigh"],
       default_effort: "medium",
       fast_mode: true,
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "fast and cheap · ChatGPT subscription"
     },
     # gpt-6-astra: vendor docs list low/medium/high/xhigh/max. The Codex
@@ -61,7 +61,7 @@ defmodule Brood.Server.Provider.Curated do
       effort_levels: ["low", "medium", "high", "xhigh", "max"],
       default_effort: "medium",
       fast_mode: true,
-      context_limit: 872_000,
+      context_limit: 272_000,
       hint: "newest flagship · ChatGPT subscription"
     },
     # -- Meta Model API --------------------------------------------------------

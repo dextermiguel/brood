@@ -334,7 +334,9 @@ func TestAgentListNestsSubagentsUnderParentAndKeepsOrphansSelectable(t *testing.
 
 	view := xansi.Strip(m.agentListView())
 	oIdx := strings.Index(view, "↳ orphan (missing)")
-	pIdx := strings.Index(view, "\n    Planner")
+	// Planner is idle but its Researcher is running, so it carries the
+	// delegated spinner in the status gutter.
+	pIdx := strings.Index(view, "\n  "+spinnerFrames[m.spinnerFrame%len(spinnerFrames)]+" Planner")
 	rIdx := strings.Index(view, "└─ Researcher")
 	if oIdx == -1 || pIdx == -1 || rIdx == -1 || oIdx > pIdx || pIdx > rIdx {
 		t.Fatalf("tree order should put orphan first by recency, then Planner, then nested Researcher: %q", view)

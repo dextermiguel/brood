@@ -229,4 +229,114 @@ defmodule Brood.Server.Conversation.ProjectionTest do
     assert File.read!(saved_path) == big_clip
     File.rm(saved_path)
   end
+
+  test "trim_output_text caps oversized single-line payloads without newlines" do
+    huge_single_line = String.duplicate("x", 50_000)
+    trimmed = Projection.trim_output_text(huge_single_line)
+
+    assert String.contains?(trimmed, "[output trimmed; result bound in REPL]")
+    assert String.length(trimmed) < 600
+  end
+
+  test "projected_context strips inline MCP base64 image JSON even in the recent tail" do
+    fake_b64 = String.duplicate("A", 100_000)
+
+    with_text =
+      Jason.encode!(%{
+        "content" => [
+          %{"type" => "text", "text" => "{:ok, %{bytes: 100000}}"},
+          %{"type" => "image", "data" => fake_b64, "mimeType" => "image/png"}
+        ]
+      })
+
+    image_only =
+      Jason.encode!(%{
+        "content" => [
+          %{"type" => "image", "data" => fake_b64, "mimeType" => "image/webp"}
+        ]
+      })
+
+    ordinary_json = Jason.encode!(%{"content" => [%{"type" => "text", "text" => "keep raw"}]})
+
+    messages = [
+      %{role: "tool", call_id: "c1", code: "see 1", output: with_text},
+      %{role: "tool", call_id: "c2", code: "see 2", output: image_only},
+      %{role: "tool", call_id: "c3", code: "json", output: ordinary_json}
+    ]
+
+    [p1, p2, p3] = Projection.projected_context(messages, nil, keep_tail: 3)
+
+    assert p1.output == "{:ok, %{bytes: 100000}}"
+    refute String.contains?(p1.output, fake_b64)
+    assert p2.output == "[image/webp image]"
+    assert p3.output == ordinary_json
+
+    # Also stripped when trim?: false (used by compaction)
+    [u1 | _] = Projection.projected_context(messages, nil, trim?: false)
+    assert u1.output == "{:ok, %{bytes: 100000}}"
+  end
+
+  test "sanitize_tool_output handles nested envelopes, URL images, empty text and odd mimes" do
+    b64 = String.duplicate("QUJD", 25_000)
+    image = %{"type" => "image", "data" => b64, "mimeType" => "image/png"}
+    tool = fn output -> %{role: "tool", call_id: "c", code: "x", output: output} end
+
+    inner = Jason.encode!(%{"content" => [%{"type" => "text", "text" => "ok"}, image]})
+    nested = Jason.encode!(%{"content" => [%{"type" => "text", "text" => inner}]})
+    assert Projection.sanitize_tool_output(tool.(nested)).output == "ok"
+
+    leading = "  \n" <> Jason.encode!(%{"content" => [image]})
+    assert Projection.sanitize_tool_output(tool.(leading)).output == "[image/png image]"
+
+    empty_text = Jason.encode!(%{"content" => [%{"type" => "text", "text" => ""}, image]})
+    assert Projection.sanitize_tool_output(tool.(empty_text)).output == "[image/png image]"
+
+    odd_mime =
+      Jason.encode!(%{
+        "content" => [%{"type" => "image", "data" => b64, "mimeType" => %{}, "mime_type" => 3}]
+      })
+
+    assert Projection.sanitize_tool_output(tool.(odd_mime)).output == "[image image]"
+
+    url_image =
+      ~s({"id":1,"content":[{"type":"image","data":"https://example.com/hero.png"}]})
+
+    non_image = ~s({"content":[],"answer":42})
+
+    for raw <- [url_image, non_image] do
+      assert Projection.sanitize_tool_output(tool.(raw)).output == raw
+    end
+  end
+
+  test "sanitize_tool_output only strips genuine inline image payloads" do
+    tool = fn output -> %{role: "tool", call_id: "c", code: "x", output: output} end
+    envelope = fn block -> Jason.encode!(%{"content" => [block]}) end
+
+    for data <- [
+          "a",
+          "placeholder",
+          "img_12345",
+          "   ",
+          "/static/logo",
+          "//cdn/avatar",
+          "data:text/plain,hello"
+        ] do
+      raw = envelope.(%{"type" => "image", "data" => data, "mimeType" => "image/png"})
+      assert Projection.sanitize_tool_output(tool.(raw)).output == raw, data
+    end
+
+    data_uri = envelope.(%{"type" => "image", "data" => "data:image/png;base64,AAAA"})
+    assert Projection.sanitize_tool_output(tool.(data_uri)).output == "[image image]"
+
+    # An image block that also carries a "text" key is still an image.
+    with_text_key =
+      envelope.(%{
+        "type" => "image",
+        "data" => String.duplicate("QUJD", 5_000),
+        "mimeType" => "image/png",
+        "text" => ""
+      })
+
+    assert Projection.sanitize_tool_output(tool.(with_text_key)).output == "[image/png image]"
+  end
 end

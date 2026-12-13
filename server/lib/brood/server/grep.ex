@@ -5,6 +5,15 @@ defmodule Brood.Server.Grep do
   # build produces and .gitignore would exclude in a real work tree.
   @junk_dirs ~w(.git _build deps node_modules dist release-dist tmp .elixir_ls)
 
+  def junk_dirs, do: @junk_dirs
+
+  def junk_path?(relative_path) when is_binary(relative_path) do
+    relative_path
+    |> Path.split()
+    |> Enum.drop(-1)
+    |> Enum.any?(&(&1 in @junk_dirs))
+  end
+
   # Skip obvious binary/media/archive extensions before touching the filesystem.
   @binary_extensions MapSet.new([
                        ".png",
@@ -83,7 +92,7 @@ defmodule Brood.Server.Grep do
     enumerate(base)
     |> Enum.filter(&regular_file?/1)
     |> Enum.map(&Path.relative_to(&1, base))
-    |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "..")))
+    |> Enum.reject(&(&1 == "" or ".." in Path.split(&1)))
     |> Enum.sort()
   end
 
@@ -130,9 +139,8 @@ defmodule Brood.Server.Grep do
   end
 
   defp git_files(base) do
-    with {root, 0} <-
+    with {_root, 0} <-
            System.cmd("git", ["-C", base, "rev-parse", "--show-toplevel"], stderr_to_stdout: true),
-         root <- String.trim(root),
          {out, 0} <-
            System.cmd("git", [
              "-C",
@@ -143,10 +151,13 @@ defmodule Brood.Server.Grep do
              "--others",
              "--exclude-standard"
            ]) do
+      # `git -C base ls-files` emits paths relative to `base` (not the repo
+      # toplevel), so joining against `base` works for both repo roots and
+      # subdirectories (and symlinked mount prefixes).
       files =
         out
         |> String.split("\0", trim: true)
-        |> Enum.map(&Path.join(root, &1))
+        |> Enum.map(&Path.join(base, &1))
         |> Enum.filter(&under?(&1, base))
 
       {:ok, files}
@@ -157,11 +168,9 @@ defmodule Brood.Server.Grep do
     _ -> :error
   end
 
-  # `git ls-files` reports paths from the work-tree root even when run from a
-  # subdirectory; keep only the entries the requested base actually contains.
   defp under?(path, base) do
     rel = Path.relative_to(path, base)
-    rel != path and not String.starts_with?(rel, "../")
+    rel != path and ".." not in Path.split(rel)
   end
 
   defp walk(base) do
@@ -178,9 +187,7 @@ defmodule Brood.Server.Grep do
   defp junk_dir?(path, base) do
     path
     |> Path.relative_to(base)
-    |> Path.split()
-    |> Enum.drop(-1)
-    |> Enum.any?(&(&1 in @junk_dirs))
+    |> junk_path?()
   end
 
   defp scan(files, regex, base, opts) do

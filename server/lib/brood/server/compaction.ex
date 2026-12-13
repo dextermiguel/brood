@@ -515,13 +515,84 @@ defmodule Brood.Server.Compaction do
           body,
           "### Surviving REPL bindings\n" <> bindings_section(bindings),
           "### Current todos\n" <> todos_section(todos)
-        ] ++ if(mid_turn?, do: [@mid_turn_continuation], else: [])
+        ] ++
+          Keyword.get(opts, :handoff, []) ++
+          if(mid_turn?, do: [@mid_turn_continuation], else: [])
 
       {:ok, Enum.join(sections, "\n\n")}
     end
   end
 
   def build_summary(_, _opts), do: {:error, :empty_summary}
+
+  # Keep a small source-grounded handoff even if the summarizer drops the
+  # request or incorrectly reports completion. A second compact in the same
+  # turn must not replace the original mandate with the previous summary.
+  # Never promote raw tool results, REPL code or hidden reasoning to user text.
+  def handoff(messages, projection, prior_request, turn_start) do
+    mid_turn? = is_integer(turn_start)
+    recent = messages |> Projection.projected_context(projection, trim?: false) |> Enum.reverse()
+
+    requests =
+      Enum.filter(recent, fn
+        %{role: "user", text: text} = row when is_binary(text) ->
+          not summary_row?(row) and not control_message?(row) and
+            row[:kind] != "background" and not String.starts_with?(text, "[vision]")
+
+        _ ->
+          false
+      end)
+
+    latest = List.first(requests)
+    direct = Enum.find(requests, &(not String.starts_with?(&1.text, "[from: ")))
+    {anchor, prior_update} = prior_request || {nil, nil}
+    # Steering can already have been drained into the transcript before the
+    # first halt. Use the initiating message, not an incidental later note.
+    initial = if mid_turn? and turn_start > 0, do: Enum.at(messages, turn_start - 1)
+    original = if initial && initial in requests, do: initial, else: direct || latest
+    request = anchor || excerpt(original, 3_200)
+
+    update =
+      cond do
+        latest == nil -> prior_update
+        anchor == nil and latest == original -> nil
+        true -> excerpt(latest, 1_200)
+      end
+
+    reply = Enum.find(recent, &(&1.role == "assistant")) |> excerpt(800)
+
+    tools =
+      if mid_turn? do
+        recent
+        |> Stream.filter(&(&1.role == "tool"))
+        |> Enum.take(3)
+        |> Enum.reverse()
+        |> Enum.map(fn row ->
+          description = row[:description] || row[:tool] || "tool"
+          "- #{row[:status] || "unknown"}: #{String.slice(description, 0, 180)}"
+        end)
+      else
+        []
+      end
+
+    lines =
+      [
+        if(request, do: "Request: " <> request),
+        if(update, do: "Latest input: " <> update),
+        if(reply, do: "Assistant: " <> reply)
+        | tools
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    title = if mid_turn?, do: "Unfinished turn", else: "Recent history (not a new request)"
+    sections = if lines == [], do: [], else: [Enum.join(["### " <> title | lines], "\n")]
+    {{request, update}, sections}
+  end
+
+  defp excerpt(%{text: text}, limit) when is_binary(text) and text != "",
+    do: head_tail_truncate(text, limit)
+
+  defp excerpt(_, _), do: nil
 
   def estimate_tokens(messages) when is_list(messages), do: ContextTokens.estimate(messages)
   def estimate_chars(message), do: ContextTokens.estimate_chars(message)

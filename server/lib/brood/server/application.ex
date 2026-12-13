@@ -7,6 +7,8 @@ defmodule Brood.Server.Application do
   def start(_type, _args) do
     children =
       [
+        # Owns the lock-free run-status table conversations publish into.
+        Brood.Server.LiveStatus,
         {Task.Supervisor, name: Brood.Server.TaskSupervisor},
         Brood.Server.Metrics,
         Brood.Server.WorktreeLock,

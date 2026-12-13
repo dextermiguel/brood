@@ -456,6 +456,13 @@ defmodule Brood.Server.Agents do
     # swarm's worth of provider calls on "Received a message" traffic.
     # :backfill_settle_relays remains a demand-only cast for tests / a
     # one-shot catch-up — nothing schedules it from boot.
+    # Child settle notices queued in a crashed predecessor are gone; parents
+    # that survived it re-check their parked goal waits against LiveStatus.
+    Enum.each(live_agents, fn
+      {_id, pid} when is_pid(pid) -> GenServer.cast(pid, :reconcile_goal_wait)
+      _ -> :ok
+    end)
+
     state = halt_boot_work(state)
     maybe_schedule_restart_resume()
     {:ok, state}
@@ -809,7 +816,7 @@ defmodule Brood.Server.Agents do
 
       true ->
         {source, _pid, state} = conversation_of(state, from_id)
-        prefix = Enum.take(source.messages, through + 1)
+        prefix = Enum.take(ConversationRead.for_display(source).messages, through + 1)
         project_root = AgentMetadata.load(from_id)[:project_root]
         id = next_id(state.agents)
 
@@ -951,6 +958,14 @@ defmodule Brood.Server.Agents do
         {:error, reason} -> throw({:spawn_error, reason})
       end
 
+    orchestrator_override =
+      case Keyword.fetch(opts, :orchestrator) do
+        {:ok, value} when is_boolean(value) -> %{orchestrator: value}
+        {:ok, nil} -> %{}
+        {:ok, _} -> throw({:spawn_error, "invalid orchestrator option"})
+        :error -> %{}
+      end
+
     cond do
       live_agent_count(state) >= agent_limit() ->
         {:reply, {:error, "agent limit reached"}, state}
@@ -988,10 +1003,12 @@ defmodule Brood.Server.Agents do
         :ok =
           AgentMetadata.update(
             id,
-            Map.merge(lineage, %{
+            lineage
+            |> Map.merge(%{
               project_root: inherited_project_root(from),
               work_root: work_root
             })
+            |> Map.merge(orchestrator_override)
           )
 
         if settings != %{}, do: :ok = AgentMetadata.pin_model(id, settings)
@@ -1037,6 +1054,14 @@ defmodule Brood.Server.Agents do
       case Map.get(state.agents, agent_id) do
         pid when is_pid(pid) -> :ok = Conversation.reload_settings(pid)
         _ -> :ok
+      end
+
+      # The former parent may be parked on this child; it will never hear
+      # this child settle now, so let it drop the child and re-decide.
+      with false <- same_parent?,
+           old when is_binary(old) <- current[:parent_id],
+           old_pid when is_pid(old_pid) <- Map.get(state.agents, old) do
+        GenServer.cast(old_pid, {:child_settled, agent_id})
       end
 
       state =
@@ -1354,33 +1379,100 @@ defmodule Brood.Server.Agents do
   # (see Conversation.Handlers). Wrapped like notify_background: a relay
   # target that is unknown, archived, or gone must lose one message, not take
   # the whole registry down with it.
-  def handle_cast({:relay_last_message, child_id, text}, state) do
-    parent_id = AgentMetadata.load(child_id)[:parent_id]
+  # The token identifies the settlement that produced this report; the
+  # child's own settle notice for that same settlement carries it too.
+  def handle_cast({:relay_last_message, child_id, text, token}, state) when is_reference(token),
+    do: relay_last_message(state, child_id, text, token)
 
-    with true <- is_binary(parent_id),
-         {:ok, id} <- resolve_id(state, parent_id),
-         true <- File.exists?(AgentMetadata.path(id)),
-         :ok <- reject_archived(id),
-         {pid, state} <- ensure_agent(state, id) do
-      try do
-        _ = deliver_message(state, id, child_id, text, @default_hops, pid)
-      rescue
-        error ->
-          Logger.warning(
-            "settle relay from #{child_id} to #{id} could not be delivered: " <>
-              Exception.message(error)
-          )
-      catch
-        kind, reason ->
-          Logger.warning(
-            "settle relay from #{child_id} to #{id} could not be delivered: " <>
-              inspect({kind, reason})
-          )
-      end
+  # Backfill (and untokened) relays: no paired settle notice follows, so
+  # nothing is marked for suppression.
+  def handle_cast({:relay_last_message, child_id, text, :backfill}, state),
+    do: relay_last_message(state, child_id, text, nil)
 
-      {:noreply, disarm_monitor(state, child_id)}
-    else
-      _ -> {:noreply, state}
+  def handle_cast({:relay_last_message, child_id, text}, state),
+    do: relay_last_message(state, child_id, text, nil)
+
+  # A subagent left running/compacting. Forward to its live parent so a
+  # standing goal parked on active children can resume even when the child
+  # stopped without a report (failure, cancel, empty reply, crash restart).
+  # Routed through this process so it lands after any relay_last_message the
+  # child cast first. When that relay was deferred (parent mailbox overloaded)
+  # the deferred delivery carries the notice itself, after the report, so the
+  # child's own notice is dropped here instead of overtaking the report.
+  # Never revives a parent: one that is not live cannot be waiting.
+  #
+  # Suppression is correlated with one settlement via its token: a notice from
+  # a later settlement (e.g. the child kept running queued work after the
+  # deferred report, then failed silently) never matches a stale mark, which
+  # is dropped instead of swallowing that notice.
+  def handle_cast({:child_settled, child_id}, state),
+    do: handle_cast({:child_settled, child_id, nil}, state)
+
+  def handle_cast({:child_settled, child_id, _token}, state) do
+    deferred = Map.get(state, :deferred_relays, %{})
+
+    case Map.get(deferred, child_id) do
+      # Some report from this child is still being retried: hold the notice
+      # (whichever settlement it belongs to) until every retry resolves, so
+      # a later silent settlement can never overtake an undelivered report.
+      %{pending: pending} = mark when map_size(pending) > 0 ->
+        mark = %{mark | held?: true}
+        {:noreply, Map.put(state, :deferred_relays, Map.put(deferred, child_id, mark))}
+
+      # Nothing outstanding: forward now.
+      _ ->
+        state = Map.put(state, :deferred_relays, Map.delete(deferred, child_id))
+        forward_child_settled(state, child_id)
+        {:noreply, state}
+    end
+  end
+
+  # A parent saw an awaited child die. Any report relay the child cast before
+  # dying was processed ahead of this (same-node mailbox order), so either it
+  # was delivered, or its retry is registered under the child's mark. Answer
+  # with :child_settled now, or once those retries resolve.
+  def handle_cast({:child_down, child_id, parent_pid}, state) when is_pid(parent_pid) do
+    deferred = Map.get(state, :deferred_relays, %{})
+
+    case Map.get(deferred, child_id) do
+      %{pending: pending} = mark when map_size(pending) > 0 ->
+        waiters = Enum.uniq([parent_pid | Map.get(mark, :waiters, [])])
+        mark = Map.put(mark, :waiters, waiters)
+        {:noreply, Map.put(state, :deferred_relays, Map.put(deferred, child_id, mark))}
+
+      _ ->
+        GenServer.cast(parent_pid, {:child_settled, child_id})
+        {:noreply, state}
+    end
+  end
+
+  # A deferred report landed (or its retries gave up). Once no retry for the
+  # child is outstanding, release a held notice and drop the mark; a later
+  # notice then forwards directly.
+  def handle_cast({:relay_delivered, child_id, token}, state) do
+    state = demonitor_relay_retry(state, token)
+    deferred = Map.get(state, :deferred_relays, %{})
+
+    case Map.get(deferred, child_id) do
+      %{pending: pending, held?: held?} = mark ->
+        pending = Map.delete(pending, token)
+
+        if map_size(pending) == 0 do
+          state = Map.put(state, :deferred_relays, Map.delete(deferred, child_id))
+          if held?, do: forward_child_settled(state, child_id)
+
+          mark
+          |> Map.get(:waiters, [])
+          |> Enum.each(&GenServer.cast(&1, {:child_settled, child_id}))
+
+          {:noreply, state}
+        else
+          mark = %{mark | pending: pending}
+          {:noreply, Map.put(state, :deferred_relays, Map.put(deferred, child_id, mark))}
+        end
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -1443,6 +1535,17 @@ defmodule Brood.Server.Agents do
     {:noreply, state}
   end
 
+  # A deferred relay's retry task exited. Normal completion casts
+  # :relay_delivered first (which demonitors), so reaching here means it
+  # died before reporting: release its token as if the retry gave up.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+      when is_map_key(state, :relay_retry_monitors) and
+             is_map_key(state.relay_retry_monitors, ref) do
+    {child_id, token} = Map.fetch!(state.relay_retry_monitors, ref)
+    state = Map.update!(state, :relay_retry_monitors, &Map.delete(&1, ref))
+    handle_cast({:relay_delivered, child_id, token}, state)
+  end
+
   def handle_info({:DOWN, _ref, :process, subscriber, _reason}, state),
     do:
       {:noreply,
@@ -1468,6 +1571,108 @@ defmodule Brood.Server.Agents do
       end)
 
     {:noreply, state}
+  end
+
+  defp monitor_relay_retry(state, child_id, token, pid) do
+    ref = Process.monitor(pid)
+    monitors = Map.get(state, :relay_retry_monitors, %{})
+    {:monitored, Map.put(state, :relay_retry_monitors, Map.put(monitors, ref, {child_id, token}))}
+  end
+
+  defp demonitor_relay_retry(state, token) do
+    monitors = Map.get(state, :relay_retry_monitors, %{})
+
+    case Enum.find(monitors, fn {_ref, {_child, t}} -> t == token end) do
+      {ref, _} ->
+        Process.demonitor(ref, [:flush])
+        Map.put(state, :relay_retry_monitors, Map.delete(monitors, ref))
+
+      nil ->
+        state
+    end
+  end
+
+  defp forward_child_settled(state, child_id) do
+    with parent_id when is_binary(parent_id) <- AgentMetadata.load(child_id)[:parent_id],
+         pid when is_pid(pid) <- Map.get(state.agents, parent_id) do
+      GenServer.cast(pid, {:child_settled, child_id})
+    end
+
+    :ok
+  end
+
+  defp relay_last_message(state, child_id, text, token) do
+    parent_id = AgentMetadata.load(child_id)[:parent_id]
+
+    with true <- is_binary(parent_id),
+         {:ok, id} <- resolve_id(state, parent_id),
+         true <- File.exists?(AgentMetadata.path(id)),
+         :ok <- reject_archived(id),
+         {_pid, state} <- ensure_agent(state, id) do
+      state =
+        try do
+          # An accepted report is already in the parent's mailbox, ahead of
+          # anything this process forwards later. A deferred one marks its
+          # settlement token: the child's matching settle notice is held here
+          # until the retry reports the report landed (see :relay_delivered).
+          agents = self()
+
+          case Conversation.deliver(
+                 child_id,
+                 text,
+                 @default_hops,
+                 AgentWorker.conversation_name(id),
+                 delivery_ref: token || make_ref(),
+                 return_retry_pid: true,
+                 after_retry: fn ->
+                   if token, do: GenServer.cast(agents, {:relay_delivered, child_id, token})
+                 end
+               ) do
+            {:ok, :retrying, retry} when is_reference(token) and is_pid(retry) ->
+              # A retry killed before after_retry runs never casts
+              # :relay_delivered; its DOWN releases the token instead (an
+              # already-finished retry yields an immediate :noproc DOWN).
+              case monitor_relay_retry(state, child_id, token, retry) do
+                {:monitored, state} ->
+                  deferred = Map.get(state, :deferred_relays, %{})
+
+                  mark =
+                    case Map.get(deferred, child_id) do
+                      %{pending: pending} = mark ->
+                        %{mark | pending: Map.put(pending, token, true)}
+
+                      _ ->
+                        %{pending: %{token => true}, held?: false}
+                    end
+
+                  Map.put(state, :deferred_relays, Map.put(deferred, child_id, mark))
+              end
+
+            _ ->
+              state
+          end
+        rescue
+          error ->
+            Logger.warning(
+              "settle relay from #{child_id} to #{id} could not be delivered: " <>
+                Exception.message(error)
+            )
+
+            state
+        catch
+          kind, reason ->
+            Logger.warning(
+              "settle relay from #{child_id} to #{id} could not be delivered: " <>
+                inspect({kind, reason})
+            )
+
+            state
+        end
+
+      {:noreply, disarm_monitor(state, child_id)}
+    else
+      _ -> {:noreply, state}
+    end
   end
 
   # The subagent report monitor: tracks parent lineage for a spawned worker,
@@ -1662,6 +1867,11 @@ defmodule Brood.Server.Agents do
 
   defp idle_for?(id, pid, now) do
     case Conversation.snapshot(pid) do
+      # A standing goal parked on running subagents is waiting, not idle:
+      # reaping it would drop the monitors that wake it when a child stops.
+      %{goal_waiting_children: true} ->
+        false
+
       %{status: "idle", queue_count: 0} ->
         metadata = AgentMetadata.load(id)
 
@@ -1855,7 +2065,7 @@ defmodule Brood.Server.Agents do
          {:ok, text} <- last_committed_assistant_text(child_id),
          {:ok, parent_messages} <- ConversationStore.load(parent_id),
          false <- already_relayed?(parent_messages, child_id, text) do
-      GenServer.cast(self(), {:relay_last_message, child_id, text})
+      GenServer.cast(self(), {:relay_last_message, child_id, text, :backfill})
     else
       _ -> :ok
     end
@@ -2036,16 +2246,22 @@ defmodule Brood.Server.Agents do
   # Terminate the AgentWorker (DS child). Falls back to the bare Conversation
   # pid for any legacy/test path that still put Conversation under the DS.
   defp terminate_agent_process(id, conversation_pid) do
-    case Registry.lookup(Brood.Server.AgentRegistry, {:worker, id}) do
-      [{worker, _}] ->
-        DynamicSupervisor.terminate_child(Brood.Server.AgentSupervisor, worker)
+    result =
+      case Registry.lookup(Brood.Server.AgentRegistry, {:worker, id}) do
+        [{worker, _}] ->
+          DynamicSupervisor.terminate_child(Brood.Server.AgentSupervisor, worker)
 
-      [] when is_pid(conversation_pid) ->
-        DynamicSupervisor.terminate_child(Brood.Server.AgentSupervisor, conversation_pid)
+        [] when is_pid(conversation_pid) ->
+          DynamicSupervisor.terminate_child(Brood.Server.AgentSupervisor, conversation_pid)
 
-      [] ->
-        :ok
-    end
+        [] ->
+          :ok
+      end
+
+    # A supervisor shutdown skips Conversation.terminate/2 (no trap_exit), so
+    # drop the stopped conversation's run-status row here.
+    Brood.Server.LiveStatus.forget(id)
+    result
   end
 
   # Every metadata write (set_model, set_limit, archive, rename, spawn, ...)
