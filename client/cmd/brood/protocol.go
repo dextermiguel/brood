@@ -18,6 +18,17 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 		return
 	}
 	if envelope.Type == "error" {
+		if request.method == "daemon.restart_terminals" && m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting {
+			warn := "could not notify peer terminals"
+			if envelope.Error != "" {
+				warn = fmt.Sprintf("could not notify peer terminals: %s", envelope.Error)
+			}
+			m.devUpdateWarning = appendDevUpdateWarning(m.devUpdateWarning, warn)
+			m.devUpdateBroadcastID = 0
+			m.devUpdateNeedsDaemonRestart = true
+			m.status = "Restarting daemon… (" + warn + ")"
+			return
+		}
 		if request.method == "conversation.steer" {
 			m.rollbackOptimisticSteer()
 		}
@@ -30,12 +41,27 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 		if request.method == "agents.update" || envelope.ID == "" {
 			m.orchestratorUpdateInFlight = false
 		}
+		if request.method == "agents.list" {
+			m.requestedAgentLookupPending = false
+		}
+		backendExit := envelope.Event == "backend.exited" || envelope.Event == "backend.restarting" || envelope.Error == "Elixir backend stopped"
+		devUpdateInFlight := m.devUpdating && (m.devUpdateTarget == "" || m.devUpdateBroadcastID != 0 || m.devUpdateDaemonRestarting || m.devUpdateNeedsDaemonRestart)
+		if envelope.ID == "" && !backendExit && !devUpdateInFlight {
+			m.devUpdating = false
+			m.devUpdateTarget = ""
+			m.devUpdateWarning = ""
+			m.devUpdateBroadcastID = 0
+			m.devUpdateNeedsDaemonRestart = false
+			m.devUpdateDaemonRestarting = false
+		}
 		m.creatingAgent = false
 		m.retrieving = false
 		m.loading = false
-		m.updating = false
+		if !m.devUpdating {
+			m.updating = false
+		}
 		m.status = envelope.Error
-		if envelope.Event == "backend.exited" || envelope.Event == "backend.restarting" || envelope.Error == "Elixir backend stopped" {
+		if backendExit {
 			m.backendStopped = true
 			m.curatorPanel = curatorPanel{open: m.curatorPanel.open}
 			// Every agent process lived inside this BEAM. Invalidate cached live
@@ -172,6 +198,23 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 	}
 	if request.method == "daemon.restart_terminals" {
 		if m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting {
+			var res struct {
+				Broadcasted bool   `json:"broadcasted"`
+				Error       string `json:"error"`
+			}
+			warn := ""
+			if err := json.Unmarshal(envelope.Result, &res); err != nil {
+				warn = fmt.Sprintf("could not notify peer terminals: invalid response (%v)", err)
+			} else if res.Error != "" {
+				warn = fmt.Sprintf("could not notify peer terminals: %s", res.Error)
+			} else if !res.Broadcasted {
+				warn = "could not notify peer terminals"
+			}
+			if warn != "" {
+				m.devUpdateWarning = appendDevUpdateWarning(m.devUpdateWarning, warn)
+				m.status = "Restarting daemon… (" + warn + ")"
+			}
+			m.devUpdateBroadcastID = 0
 			m.devUpdateNeedsDaemonRestart = true
 		}
 		return
@@ -319,7 +362,15 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 		return
 	}
 	if request.method == "agents.list" && result.Agents != nil {
-		m.showAllAgents = result.ShowAll
+		if result.ShowAll {
+			m.showAllAgents = true
+			if m.requestedAgentID != "" {
+				m.requestedAgentCheckedAll = true
+				m.requestedAgentLookupPending = false
+			}
+		} else if !m.requestedAgentLookupPending {
+			m.showAllAgents = false
+		}
 	}
 	if request.method == "server.version" {
 		m.serverVersion = result.Version
@@ -415,10 +466,21 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 		m.reconcileRosterUnread()
 		m.reconcileDeleteSelection(request.method == "agents.list" && m.deleteRefreshRequested, previousSelected)
 		if request.method == "agents.list" {
-			// An empty roster (or a roster without the remembered agent) is a
-			// blank terminal, not a reason to manufacture a conversation the
-			// user never asked for.
-			if len(m.agents) == 0 {
+			if m.awaitingRequestedAgentLookup() {
+				// An explicitly requested agent (e.g. --agent across restart)
+				// was not in this project's scoped roster; widen to all
+				// projects once before deciding whether to open or blank.
+				m.showAllAgents = true
+				m.requestedAgentCheckedAll = true
+				m.requestedAgentLookupPending = true
+				m.refreshAgentsForRequested = true
+			} else if m.requestedAgentLookupPending {
+				// Still waiting for the show_all=true agents.list response;
+				// ignore an older scoped snapshot instead of blanking.
+			} else if len(m.agents) == 0 {
+				// An empty roster (or a roster without the remembered agent) is a
+				// blank terminal, not a reason to manufacture a conversation the
+				// user never asked for.
 				forgetLastAgent(m.lastAgentFile)
 				m.enterBlankConversation("")
 			} else {
@@ -433,7 +495,7 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 			}
 		}
 
-		if request.method == "agents.list" && m.displayedAgentID == "" && m.activeAgentID != "" {
+		if request.method == "agents.list" && !m.refreshAgentsForRequested && !m.requestedAgentLookupPending && m.displayedAgentID == "" && m.activeAgentID != "" {
 			m.loadAfterAgentList = true
 		}
 	}

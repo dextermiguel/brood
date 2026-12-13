@@ -92,15 +92,19 @@ type model struct {
 	historyOmitted int
 	historyLoading bool
 	// Pause automatic refill until a page makes progress or a fresh snapshot arrives.
-	historyFillBlocked  bool
-	pendingDraftAgentID string
-	agents              []agentSummary
-	agentNames          map[string]string
-	activeAgentID       string
-	displayedAgentID    string
-	lastAgentFile       string
-	showThinking        bool
-	loadAfterAgentList  bool
+	historyFillBlocked          bool
+	pendingDraftAgentID         string
+	agents                      []agentSummary
+	agentNames                  map[string]string
+	activeAgentID               string
+	requestedAgentID            string
+	requestedAgentCheckedAll    bool
+	requestedAgentLookupPending bool
+	refreshAgentsForRequested   bool
+	displayedAgentID            string
+	lastAgentFile               string
+	showThinking                bool
+	loadAfterAgentList          bool
 	// legacyAgentID is the pre-scoping last-agent id offered to a project with
 	// no record of its own; it is only opened if the roster proves it belongs
 	// here (agents.go adoptLegacyLastAgent).
@@ -372,8 +376,8 @@ type model struct {
 	// once it has been confirmed to be this process's own executable; "" when
 	// the offer came from the update-pending marker instead.
 	updateRestartPath string
-	// autoRestartTerminal triggers an immediate re-exec after a live
-	// terminal_installed (auto_restart: true) or dev terminal_restart event.
+	// autoRestartTerminal triggers an immediate re-exec after a dev
+	// terminal_restart event.
 	autoRestartTerminal bool
 	autoRestartTarget   string
 	// devUpdating tracks the multi-step source-build /update flow:
@@ -381,6 +385,8 @@ type model struct {
 	devUpdating                 bool
 	devUpdateTarget             string
 	devUpdateWarning            string
+	devUpdateBroadcastSeq       int
+	devUpdateBroadcastID        int
 	devUpdateNeedsDaemonRestart bool
 	devUpdateDaemonRestarting   bool
 	// updateAvailable holds a newer published version advertised by the

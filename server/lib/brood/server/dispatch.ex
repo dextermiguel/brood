@@ -370,23 +370,18 @@ defmodule Brood.Server.Dispatch do
     result =
       case {request[:local_transport], get_in(request, ["params", "target"])} do
         {true, target} when is_binary(target) and target != "" ->
-          expanded = Path.expand(target)
-
-          cond do
-            Path.type(target) != :absolute ->
-              %{error: "target must be an absolute path"}
-
-            not File.regular?(expanded) ->
-              %{error: "target binary not found"}
-
-            true ->
+          case validate_terminal_restart_target(target) do
+            {:ok, resolved} ->
               Agents.broadcast_sync(%{
                 event: "terminal_restart",
-                target: expanded,
+                target: resolved,
                 source_connection_id: request["connection_id"]
               })
 
-              %{broadcasted: true, target: expanded}
+              %{broadcasted: true, target: resolved}
+
+            {:error, reason} ->
+              %{error: reason}
           end
 
         {true, _} ->
@@ -397,6 +392,42 @@ defmodule Brood.Server.Dispatch do
       end
 
     send(server, {:response, id, result})
+  end
+
+  defp validate_terminal_restart_target(target) do
+    if Path.type(target) != :absolute do
+      {:error, "target must be an absolute path"}
+    else
+      expanded = Path.expand(target)
+
+      expected =
+        Path.join(
+          Brood.Server.Paths.normalize_root(Brood.Server.Paths.state_dir()),
+          "terminal-dev"
+        )
+
+      case File.lstat(expanded) do
+        {:ok, %File.Stat{type: :regular, mode: mode}} ->
+          resolved = Brood.Server.Paths.normalize_root(expanded)
+
+          cond do
+            resolved != expected ->
+              {:error, "target must be state_dir/terminal-dev"}
+
+            Bitwise.band(mode, 0o111) == 0 ->
+              {:error, "target binary is not executable"}
+
+            true ->
+              {:ok, resolved}
+          end
+
+        {:ok, %File.Stat{type: :symlink}} ->
+          {:error, "target must not be a symlink"}
+
+        _ ->
+          {:error, "target binary not found"}
+      end
+    end
   end
 
   defp dispatch(%{"id" => id, "method" => "daemon.stop"}, server) do

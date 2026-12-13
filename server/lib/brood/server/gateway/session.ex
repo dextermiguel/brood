@@ -60,7 +60,7 @@ defmodule Brood.Server.Gateway.Session do
   @impl true
   def handle_info(:send_ready, state) do
     Brood.Server.UpdateCheck.request_check()
-    {:push, encode(ready_event()), state}
+    {:push, encode(ready_event(state)), state}
   end
 
   def handle_info(:send_authentication_required, state) do
@@ -160,6 +160,10 @@ defmodule Brood.Server.Gateway.Session do
     {:ok, remember_reveal(state, request)}
   end
 
+  defp handle_message(%{"type" => "update"}, %{local?: false} = state) do
+    {:push, encode(%{type: "error", error: "local connection required"}), state}
+  end
+
   defp handle_message(%{"type" => "update"} = request, state) do
     session = self()
 
@@ -182,10 +186,17 @@ defmodule Brood.Server.Gateway.Session do
 
   defp handle_message(_message, state), do: {:ok, state}
 
-  defp ready_event do
-    %{type: "event", event: "ready"}
-    |> Map.merge(Runtime.identity())
-    |> Map.merge(Dispatch.ready_payload())
+  defp ready_event(state) do
+    payload =
+      %{type: "event", event: "ready"}
+      |> Map.merge(Runtime.identity())
+      |> Map.merge(Dispatch.ready_payload())
+
+    if state.local? do
+      payload
+    else
+      Map.delete(payload, :terminal_installed)
+    end
   end
 
   defp remember_reveal(state, %{"method" => "agents.list"} = request) do

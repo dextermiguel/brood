@@ -127,7 +127,7 @@ func main() {
 	terminal.inline = inline
 	terminal.terminalOutput = os.Stdout
 	if parsed.agentID != "" {
-		terminal.activeAgentID = parsed.agentID
+		terminal.setRequestedAgent(parsed.agentID)
 	}
 	herdr := newHerdrReporterFromEnv()
 	terminal.herdr = herdr

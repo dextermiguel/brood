@@ -481,9 +481,66 @@ defmodule Brood.Server.UpdateTest do
     record = Update.installed_record(state_dir: state_dir)
     assert record.terminal_version == @remote_version
     assert record.auto_restart == true
+    assert is_binary(record.installed_at)
 
     assert_received {:broadcast, %{event: "terminal_installed", terminal_installed: announced}}
     assert announced.auto_restart == true
+  end
+
+  test "stale or missing installed_at downgrades auto_restart to false" do
+    state_dir = tmp_dir!("auto_restart_stale")
+    now = ~U[2026-12-13 12:00:00Z]
+    recent_ts = DateTime.add(now, -300, :second) |> DateTime.to_iso8601()
+    stale_ts = DateTime.add(now, -601, :second) |> DateTime.to_iso8601()
+
+    File.write!(
+      Update.installed_record_path(state_dir),
+      Jason.encode!(%{
+        terminal_version: "v2.0.0",
+        terminal_paths: ["/usr/local/bin/brood"],
+        auto_restart: true,
+        installed_at: recent_ts
+      })
+    )
+
+    assert %{
+             terminal_version: "v2.0.0",
+             terminal_paths: ["/usr/local/bin/brood"],
+             auto_restart: true,
+             installed_at: ^recent_ts
+           } = Update.installed_record(state_dir: state_dir, now: now)
+
+    File.write!(
+      Update.installed_record_path(state_dir),
+      Jason.encode!(%{
+        terminal_version: "v2.0.0",
+        terminal_paths: ["/usr/local/bin/brood"],
+        auto_restart: true,
+        installed_at: stale_ts
+      })
+    )
+
+    assert %{
+             terminal_version: "v2.0.0",
+             terminal_paths: ["/usr/local/bin/brood"],
+             auto_restart: false,
+             installed_at: ^stale_ts
+           } = Update.installed_record(state_dir: state_dir, now: now)
+
+    File.write!(
+      Update.installed_record_path(state_dir),
+      Jason.encode!(%{
+        terminal_version: "v2.0.0",
+        terminal_paths: ["/usr/local/bin/brood"],
+        auto_restart: true
+      })
+    )
+
+    assert %{
+             terminal_version: "v2.0.0",
+             terminal_paths: ["/usr/local/bin/brood"],
+             auto_restart: false
+           } = Update.installed_record(state_dir: state_dir, now: now)
   end
 
   test "restart_terminals false or omitted persists and broadcasts auto_restart false" do

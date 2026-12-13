@@ -673,12 +673,15 @@ defmodule Brood.Server.DispatchTest do
         else: System.delete_env("BROOD_STATE_DIR")
     end)
 
+    installed_at = DateTime.utc_now() |> DateTime.to_iso8601()
+
     File.write!(
       Brood.Server.Update.installed_record_path(tmp),
       Jason.encode!(%{
         terminal_version: "v9.9.9",
         terminal_paths: ["/usr/local/bin/brood"],
-        auto_restart: true
+        auto_restart: true,
+        installed_at: installed_at
       })
     )
 
@@ -686,16 +689,26 @@ defmodule Brood.Server.DispatchTest do
              terminal_installed: %{
                terminal_version: "v9.9.9",
                terminal_paths: ["/usr/local/bin/brood"],
-               auto_restart: true
+               auto_restart: true,
+               installed_at: ^installed_at
              }
            } = Dispatch.ready_payload()
   end
 
   @tag :tmp_dir
-  test "daemon.restart_terminals broadcasts terminal_restart for local requests only", %{
-    tmp_dir: tmp
-  } do
+  test "daemon.restart_terminals broadcasts terminal_restart only for local state_dir/terminal-dev",
+       %{tmp_dir: tmp} do
+    previous = System.get_env("BROOD_STATE_DIR")
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("BROOD_STATE_DIR", previous),
+        else: System.delete_env("BROOD_STATE_DIR")
+    end)
+
     target = Path.join(tmp, "terminal-dev")
+    expected_target = Path.join(Brood.Server.Paths.normalize_root(tmp), "terminal-dev")
     File.write!(target, "#!/bin/sh
 ")
     File.chmod!(target, 0o755)
@@ -708,7 +721,7 @@ defmodule Brood.Server.DispatchTest do
       500 -> :ok
     end
 
-    assert %{broadcasted: true, target: ^target} =
+    assert %{broadcasted: true, target: ^expected_target} =
              Dispatch.handle(
                %{
                  "id" => "restart-all",
@@ -723,7 +736,7 @@ defmodule Brood.Server.DispatchTest do
     assert_receive {:conversation_event,
                     %{
                       event: "terminal_restart",
-                      target: ^target,
+                      target: ^expected_target,
                       source_connection_id: "conn-initiator"
                     }},
                    500
@@ -743,7 +756,7 @@ defmodule Brood.Server.DispatchTest do
 
     refute_receive {:conversation_event, %{event: "terminal_restart"}}, 50
 
-    # Relative and missing targets fail closed.
+    # Relative, missing, arbitrary, and symlinked targets fail closed.
     assert %{error: "target must be an absolute path"} =
              Dispatch.handle(
                %{
@@ -762,6 +775,55 @@ defmodule Brood.Server.DispatchTest do
                  "id" => "restart-missing",
                  "method" => "daemon.restart_terminals",
                  "params" => %{"target" => Path.join(tmp, "missing-bin")},
+                 :local_transport => true
+               },
+               nil,
+               "conn-initiator"
+             )
+
+    evil_dir = Path.join(tmp, "tmp")
+    File.mkdir_p!(evil_dir)
+    evil = Path.join(evil_dir, "evil.sh")
+    File.write!(evil, "#!/bin/sh
+")
+    File.chmod!(evil, 0o755)
+
+    assert %{error: "target must be state_dir/terminal-dev"} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-arbitrary",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => evil},
+                 :local_transport => true
+               },
+               nil,
+               "conn-initiator"
+             )
+
+    link_to_target = Path.join(tmp, "link-terminal-dev")
+    File.ln_s!(target, link_to_target)
+
+    assert %{error: "target must not be a symlink"} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-symlink-alias",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => link_to_target},
+                 :local_transport => true
+               },
+               nil,
+               "conn-initiator"
+             )
+
+    File.rm!(target)
+    File.ln_s!(evil, target)
+
+    assert %{error: "target must not be a symlink"} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-symlink-target",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => target},
                  :local_transport => true
                },
                nil,

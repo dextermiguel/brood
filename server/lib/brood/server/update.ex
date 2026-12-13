@@ -312,6 +312,7 @@ defmodule Brood.Server.Update do
   end
 
   @installed_record_file "update-installed.json"
+  @auto_restart_ttl_seconds 10 * 60
 
   @doc """
   What the last successful self-update actually installed, or `nil`.
@@ -325,10 +326,11 @@ defmodule Brood.Server.Update do
   """
   def installed_record(opts \\ []) do
     state_dir = Keyword.get_lazy(opts, :state_dir, &Paths.state_dir/0)
+    now = Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
 
     with {:ok, contents} <- File.read(installed_record_path(state_dir)),
          {:ok, decoded} <- Jason.decode(contents) do
-      decode_installed_record(decoded)
+      decode_installed_record(decoded, now)
     else
       _ -> nil
     end
@@ -337,7 +339,8 @@ defmodule Brood.Server.Update do
   def installed_record_path(state_dir), do: Path.join(state_dir, @installed_record_file)
 
   defp decode_installed_record(
-         %{"terminal_version" => version, "terminal_paths" => paths} = decoded
+         %{"terminal_version" => version, "terminal_paths" => paths} = decoded,
+         now
        )
        when is_binary(version) and version != "" and is_list(paths) do
     case Enum.filter(paths, &(is_binary(&1) and &1 != "")) do
@@ -345,16 +348,42 @@ defmodule Brood.Server.Update do
         nil
 
       paths ->
+        installed_at =
+          case Map.get(decoded, "installed_at") do
+            ts when is_binary(ts) and ts != "" -> ts
+            _ -> nil
+          end
+
         record = %{terminal_version: version, terminal_paths: paths}
+        record = if installed_at, do: Map.put(record, :installed_at, installed_at), else: record
 
         case Map.get(decoded, "auto_restart") do
-          auto when is_boolean(auto) -> Map.put(record, :auto_restart, auto)
-          _ -> record
+          true ->
+            Map.put(record, :auto_restart, recent_install?(installed_at, now))
+
+          false ->
+            Map.put(record, :auto_restart, false)
+
+          _ ->
+            record
         end
     end
   end
 
-  defp decode_installed_record(_), do: nil
+  defp decode_installed_record(_, _now), do: nil
+
+  defp recent_install?(ts, now) when is_binary(ts) do
+    case DateTime.from_iso8601(ts) do
+      {:ok, installed_at, _offset} ->
+        age = DateTime.diff(now, installed_at, :second)
+        age >= -60 and age <= @auto_restart_ttl_seconds
+
+      _ ->
+        false
+    end
+  end
+
+  defp recent_install?(_, _now), do: false
 
   defp write_installed_record(state_dir, record) do
     atomic_write(installed_record_path(state_dir), Jason.encode!(record) <> "\n", 0o600)

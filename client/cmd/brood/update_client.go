@@ -88,6 +88,7 @@ type terminalInstalled struct {
 	TerminalVersion string   `json:"terminal_version"`
 	TerminalPaths   []string `json:"terminal_paths"`
 	AutoRestart     bool     `json:"auto_restart,omitempty"`
+	InstalledAt     string   `json:"installed_at,omitempty"`
 }
 
 // resolvedExecutablePath is installedTerminalPath's resolution half without
@@ -155,6 +156,22 @@ func (b *backend) restartOffer() (bool, string) {
 		return terminalInstalledOffer(b.terminalInstalled, version, currentExecutable)
 	}
 	return updatePendingReady(), ""
+}
+
+// shouldAutoRestartOnReconnect reports whether a reconnected local daemon has
+// restarted onto the newly installed version advertised in terminalInstalled.
+// When both versions are known and differ, the old daemon is still draining
+// or restarting, so auto-restart waits instead of re-execing prematurely.
+func (b *backend) shouldAutoRestartOnReconnect() bool {
+	if b == nil || b.remote || b.terminalInstalled == nil || !b.terminalInstalled.AutoRestart {
+		return false
+	}
+	installedVer := normalizedVersion(b.terminalInstalled.TerminalVersion)
+	daemonVer := normalizedVersion(b.serverVersion)
+	if installedVer != "" && daemonVer != "" && daemonVer != installedVer {
+		return false
+	}
+	return true
 }
 
 // installedTerminalPath names the binary this terminal is running from — the
@@ -270,16 +287,15 @@ func (m *model) onUpdateStaged(envelope protocolMessage) {
 // terminal binaries on disk. An open session would otherwise only learn this
 // by reconnecting, so the record is adopted onto the backend (where a later
 // reconnect-time recompute reads it too) and the restart offer recomputed
-// against this process's own executable.
+// against this process's own executable. Packaged updates broadcast this
+// event before the daemon drains and restarts, so auto-restart waits for the
+// reconnect ready handshake once the new daemon is up.
 func (m *model) onTerminalInstalled(envelope protocolMessage) {
 	if envelope.TerminalInstalled == nil || m.backend == nil || m.backend.remote {
 		return
 	}
 	m.backend.terminalInstalled = envelope.TerminalInstalled
 	m.updateReady, m.updateRestartPath = m.backend.restartOffer()
-	if m.updateReady && envelope.TerminalInstalled.AutoRestart {
-		m.autoRestartTerminal = true
-	}
 }
 
 // onTerminalRestart handles a dev-mode ephemeral broadcast telling peer local
@@ -307,22 +323,15 @@ func canonicalDir(dir string) string {
 	return cleaned
 }
 
-func pathWithinDir(target, dir string) bool {
-	if target == "" || dir == "" {
-		return false
-	}
-	rel, err := filepath.Rel(dir, target)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
 // validTerminalRestartTarget ensures an ephemeral terminal_restart broadcast
-// can only re-exec a verified executable matching this terminal's own file,
-// living inside stateDir(), or living inside the same source checkout.
+// can only re-exec a verified non-symlink executable at exact
+// stateDir()/terminal-dev or matching this terminal's own executable file.
 func validTerminalRestartTarget(target string, self func() (string, error)) (string, bool) {
-	if target == "" || !filepath.IsAbs(target) || !isExecutableFile(target) {
+	if target == "" || !filepath.IsAbs(target) {
+		return "", false
+	}
+	info, err := os.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
 		return "", false
 	}
 	resolved, err := filepath.EvalSymlinks(target)
@@ -333,16 +342,11 @@ func validTerminalRestartTarget(target string, self func() (string, error)) (str
 	if !filepath.IsAbs(resolved) || !isExecutableFile(resolved) {
 		return "", false
 	}
+	if state := canonicalDir(stateDir()); state != "" && resolved == filepath.Join(state, "terminal-dev") {
+		return resolved, true
+	}
 	if own := resolvedExecutablePath(self); own != "" && sameTerminalFile(resolved, own) {
 		return resolved, true
-	}
-	if state := canonicalDir(stateDir()); pathWithinDir(resolved, state) {
-		return resolved, true
-	}
-	if clientDir, err := findClientDir(); err == nil {
-		if pathWithinDir(resolved, canonicalCheckoutDir(clientDir)) {
-			return resolved, true
-		}
 	}
 	return "", false
 }
@@ -363,6 +367,12 @@ func setTerminalRestartTarget(path string) {
 	terminalRestartMu.Lock()
 	defer terminalRestartMu.Unlock()
 	terminalRestartTarget = path
+}
+
+func hasTerminalRestartTarget() bool {
+	terminalRestartMu.Lock()
+	defer terminalRestartMu.Unlock()
+	return terminalRestartTarget != ""
 }
 
 func takeTerminalRestartTarget() string {
@@ -626,14 +636,36 @@ type terminalRebuiltMsg struct {
 	devUpdate bool
 }
 
+var (
+	devUpdateBroadcastTimeout = 5 * time.Second
+	removeUpdatePending       = os.Remove
+)
+
 type devUpdateBroadcastFailedMsg struct {
+	id     int
 	target string
+	err    error
+}
+
+type devUpdateBroadcastTimeoutMsg struct {
+	id int
 }
 
 type devUpdateDaemonRestartedMsg struct {
 	target  string
 	warning string
 	err     error
+}
+
+func appendDevUpdateWarning(existing, extra string) string {
+	extra = strings.TrimSpace(extra)
+	if extra == "" {
+		return existing
+	}
+	if existing == "" {
+		return extra
+	}
+	return existing + "; " + extra
 }
 
 const staleStagingMaxAge = 5 * time.Minute
@@ -811,13 +843,19 @@ func rebuildTerminalCmdWithMode(clientDir string, devUpdate bool) tea.Cmd {
 	}
 }
 
-func devUpdateBroadcastCmd(b *backend, target string) tea.Cmd {
+func devUpdateBroadcastCmd(b *backend, target string, id int) tea.Cmd {
 	return func() tea.Msg {
 		if err := b.request("daemon.restart_terminals", map[string]any{"target": target}); err != nil {
-			return devUpdateBroadcastFailedMsg{target: target}
+			return devUpdateBroadcastFailedMsg{id: id, target: target, err: err}
 		}
 		return nil
 	}
+}
+
+func devUpdateBroadcastTimeoutCmd(id int, timeout time.Duration) tea.Cmd {
+	return tea.Tick(timeout, func(time.Time) tea.Msg {
+		return devUpdateBroadcastTimeoutMsg{id: id}
+	})
 }
 
 func devUpdateRestartDaemonCmd(target, warning string) tea.Cmd {
@@ -844,15 +882,24 @@ func (m model) handleTerminalRebuilt(msg terminalRebuiltMsg) (model, tea.Cmd) {
 		m.devUpdating = false
 		m.devUpdateTarget = ""
 		m.devUpdateWarning = ""
+		m.devUpdateBroadcastID = 0
+		m.devUpdateNeedsDaemonRestart = false
+		m.devUpdateDaemonRestarting = false
 		m.status = "Rebuild failed: " + msg.err.Error()
 		return m, nil
 	}
-	if msg.devUpdate {
+	if msg.devUpdate && m.devUpdating {
 		m.devUpdateTarget = msg.target
 		m.devUpdateWarning = msg.warning
 		m.status = "Restarting terminals and daemon…"
 		if m.backend != nil && !m.backend.remote && !m.backendStopped {
-			return m, devUpdateBroadcastCmd(m.backend, msg.target)
+			m.devUpdateBroadcastSeq++
+			broadcastID := m.devUpdateBroadcastSeq
+			m.devUpdateBroadcastID = broadcastID
+			return m, tea.Batch(
+				devUpdateBroadcastCmd(m.backend, msg.target, broadcastID),
+				devUpdateBroadcastTimeoutCmd(broadcastID, devUpdateBroadcastTimeout),
+			)
 		}
 		m.devUpdateDaemonRestarting = true
 		m.updateRestarting = true
@@ -877,8 +924,13 @@ func (m model) handleDevUpdateDaemonRestarted(msg devUpdateDaemonRestartedMsg) (
 	m.updateRestarting = false
 	m.devUpdateTarget = ""
 	m.devUpdateWarning = ""
+	m.devUpdateBroadcastID = 0
 	if msg.err != nil {
 		m.status = "Daemon restart failed: " + msg.err.Error()
+		if m.backendStopped {
+			delay := reconnectBackoff(m.reconnectAttempts)
+			return m, reconnectDaemonCmd(m.backend, delay, true, m.nextConnectionGen())
+		}
 		return m, nil
 	}
 	setTerminalRestartTarget(msg.target)
@@ -935,7 +987,7 @@ func (m model) restartTerminal() (model, tea.Cmd) {
 		return m, nil
 	}
 	if hasPending {
-		if err := os.Remove(updatePendingPath()); err != nil && !os.IsNotExist(err) {
+		if err := removeUpdatePending(updatePendingPath()); err != nil && !os.IsNotExist(err) {
 			m.status = "Restart failed: " + err.Error()
 			return m, nil
 		}

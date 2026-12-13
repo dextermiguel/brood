@@ -13,6 +13,27 @@ import (
 // never adopts a conversation: roster order is a display concern (archived
 // subagents can sort first), so defaulting to index 0 opened an arbitrary
 // stale agent at boot. An unknown or absent target means a blank terminal.
+func (m *model) setRequestedAgent(agentID string) {
+	m.activeAgentID = agentID
+	m.requestedAgentID = agentID
+	m.requestedAgentCheckedAll = false
+	m.requestedAgentLookupPending = false
+	m.refreshAgentsForRequested = false
+}
+
+func (m model) awaitingRequestedAgentLookup() bool {
+	return m.requestedAgentID != "" &&
+		m.activeAgentID == m.requestedAgentID &&
+		!m.showAllAgents &&
+		!m.requestedAgentCheckedAll
+}
+
+func (m model) protectingRequestedAgent() bool {
+	return m.requestedAgentID != "" &&
+		m.activeAgentID == m.requestedAgentID &&
+		(m.requestedAgentLookupPending || (!m.showAllAgents && !m.requestedAgentCheckedAll))
+}
+
 func (m *model) selectActiveAgent() {
 	for index, agent := range m.agents {
 		if agent.ID != m.activeAgentID {
@@ -25,12 +46,24 @@ func (m *model) selectActiveAgent() {
 			break
 		}
 		m.selectedAgent = index
+		if m.requestedAgentID == agent.ID {
+			m.requestedAgentID = ""
+			m.requestedAgentCheckedAll = false
+			m.requestedAgentLookupPending = false
+		}
 		return
 	}
 	if m.activeAgentID != "" {
 		if m.creatingAgent {
 			// A roster snapshot taken before this create landed does not mean
 			// the new agent is gone; keep the target it is about to become.
+			return
+		}
+		if m.protectingRequestedAgent() {
+			// An explicitly requested agent (e.g. --agent across restart) may
+			// belong to another project; keep activeAgentID protected until the
+			// authoritative show_all=true agents.list response arrives.
+			m.clampAgentSelection()
 			return
 		}
 		// The remembered agent is not in this project's roster: forget it so a
@@ -83,6 +116,10 @@ func (m *model) enterBlankConversation(status string) {
 		m.resetUserHistory()
 	}
 	m.activeAgentID = ""
+	m.requestedAgentID = ""
+	m.requestedAgentCheckedAll = false
+	m.requestedAgentLookupPending = false
+	m.refreshAgentsForRequested = false
 	m.orchestrator = false
 	m.pendingOrchestrator = nil
 	m.orchestratorUpdateInFlight = false
@@ -223,7 +260,7 @@ func (m *model) reconcileDeleteSelection(refreshComplete bool, previousSelected 
 		// highlight to the active agent on every refresh yanks the selection
 		// away mid-navigation, so re-resolve the user's current row by ID and
 		// only fall back to the active agent when that row is gone.
-		if m.agentPresent(m.activeAgentID) && m.selectAgent(previousSelected) {
+		if m.requestedAgentID == "" && m.agentPresent(m.activeAgentID) && m.selectAgent(previousSelected) {
 			return
 		}
 		m.selectActiveAgent()
@@ -289,6 +326,12 @@ func (m *model) openPendingAgent(agentID, status string) {
 		}
 	}
 	m.activeAgentID = agentID
+	if agentID != m.requestedAgentID {
+		m.requestedAgentID = ""
+		m.requestedAgentCheckedAll = false
+		m.requestedAgentLookupPending = false
+		m.refreshAgentsForRequested = false
+	}
 	m.displayedAgentID = ""
 	m.messages = nil
 	m.summaryJumpActive = false

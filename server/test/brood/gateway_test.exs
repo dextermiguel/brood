@@ -165,6 +165,56 @@ defmodule Brood.Server.GatewayTest do
            } = Jason.decode!(installed_json)
   end
 
+  @tag :tmp_dir
+  test "remote session rejects raw update frames and omits terminal_installed from ready", %{
+    tmp_dir: tmp
+  } do
+    previous = System.get_env("BROOD_STATE_DIR")
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("BROOD_STATE_DIR", previous),
+        else: System.delete_env("BROOD_STATE_DIR")
+    end)
+
+    File.write!(
+      Brood.Server.Update.installed_record_path(tmp),
+      Jason.encode!(%{
+        terminal_version: "v2.0.0",
+        terminal_paths: ["/usr/local/bin/brood"],
+        auto_restart: true,
+        installed_at: DateTime.utc_now() |> DateTime.to_iso8601()
+      })
+    )
+
+    token = String.duplicate("d", 32)
+    digest = :crypto.hash(:sha256, token)
+    assert {:ok, remote} = Session.init(authentication: :remote, token_digest: digest)
+    auth = Jason.encode!(%{type: "authenticate", token: token})
+    assert {:ok, remote} = Session.handle_in({auth, opcode: :text}, remote)
+
+    assert {:push, {:text, remote_ready_json}, remote} = Session.handle_info(:send_ready, remote)
+    remote_ready = Jason.decode!(remote_ready_json)
+    assert remote_ready["event"] == "ready"
+    refute Map.has_key?(remote_ready, "terminal_installed")
+
+    # Local sessions still receive terminal_installed in ready.
+    assert {:ok, local} = Session.init(authentication: :local)
+    assert {:push, {:text, local_ready_json}, _local} = Session.handle_info(:send_ready, local)
+    local_ready = Jason.decode!(local_ready_json)
+    assert local_ready["terminal_installed"]["terminal_version"] == "v2.0.0"
+
+    # Remote raw update frame returns an error frame and never spawns Update.run.
+    update_frame = Jason.encode!(%{type: "update", channel: "latest", restart_terminals: true})
+
+    assert {:push, {:text, err_json}, _remote} =
+             Session.handle_in({update_frame, opcode: :text}, remote)
+
+    assert %{"type" => "error", "error" => "local connection required"} = Jason.decode!(err_json)
+    refute_receive {:update_event, _}, 50
+  end
+
   test "router serves JSON health check" do
     conn =
       Plug.Test.conn(:get, "/health")

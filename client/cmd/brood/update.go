@@ -216,7 +216,25 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case terminalRebuiltMsg:
 		return m.handleTerminalRebuilt(msg)
 	case devUpdateBroadcastFailedMsg:
-		if m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting {
+		if m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting && m.devUpdateBroadcastID != 0 && msg.id == m.devUpdateBroadcastID {
+			warn := "could not notify peer terminals"
+			if msg.err != nil {
+				warn = fmt.Sprintf("could not notify peer terminals: %v", msg.err)
+			}
+			m.devUpdateWarning = appendDevUpdateWarning(m.devUpdateWarning, warn)
+			m.status = "Restarting daemon… (" + warn + ")"
+			m.devUpdateBroadcastID = 0
+			m.devUpdateDaemonRestarting = true
+			m.updateRestarting = true
+			return m, devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
+		}
+		return m, nil
+	case devUpdateBroadcastTimeoutMsg:
+		if m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting && m.devUpdateBroadcastID != 0 && msg.id == m.devUpdateBroadcastID {
+			warn := "timed out notifying peer terminals"
+			m.devUpdateWarning = appendDevUpdateWarning(m.devUpdateWarning, warn)
+			m.status = "Restarting daemon… (" + warn + ")"
+			m.devUpdateBroadcastID = 0
 			m.devUpdateDaemonRestarting = true
 			m.updateRestarting = true
 			return m, devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
@@ -289,29 +307,43 @@ func (m model) handleProtocolEnvelope(msg protocolEnvelopeMsg) (model, tea.Cmd) 
 	if wasHandoff == "" && m.handoffToken != "" {
 		handoffCmd = handoffTick(m.handoffToken)
 	}
+	var restartAsyncCmd tea.Cmd
 	if m.autoRestartTerminal {
 		m.autoRestartTerminal = false
+		var next model
+		var cmd tea.Cmd
 		if target := m.autoRestartTarget; target != "" {
 			m.autoRestartTarget = ""
-			return m.restartTerminalTo(target)
+			next, cmd = m.restartTerminalTo(target)
+		} else {
+			next, cmd = m.restartTerminal()
 		}
-		return m.restartTerminal()
+		if cmd != nil && hasTerminalRestartTarget() {
+			return next, cmd
+		}
+		m = next
+		restartAsyncCmd = cmd
 	}
 	if m.devUpdateNeedsDaemonRestart {
 		m.devUpdateNeedsDaemonRestart = false
+		m.devUpdateBroadcastID = 0
 		m.devUpdateDaemonRestarting = true
 		m.updateRestarting = true
 		cmd := devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
 		if m.backendStopped {
 			return m, cmd
 		}
-		return m, tea.Batch(cmd, waitForProtocol(m.backend))
+		return m, tea.Batch(cmd, waitForProtocol(m.backend), handoffCmd, restartAsyncCmd)
 	}
 	// A closed message channel would otherwise re-arm into a hot loop of
 	// instant error envelopes; once the backend is gone, stop pumping.
 	if m.backendStopped {
 		if m.devUpdating && m.devUpdateTarget != "" {
 			if !m.devUpdateDaemonRestarting {
+				warn := "could not notify peer terminals: daemon disconnected"
+				m.devUpdateWarning = appendDevUpdateWarning(m.devUpdateWarning, warn)
+				m.status = "Restarting daemon… (" + warn + ")"
+				m.devUpdateBroadcastID = 0
 				m.devUpdateDaemonRestarting = true
 				m.updateRestarting = true
 				return m, devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
@@ -360,12 +392,16 @@ func (m model) handleProtocolEnvelope(msg protocolEnvelopeMsg) (model, tea.Cmd) 
 		}
 		return m, tea.Batch(requestCmd(m.backend, "agents.create", createParams), waitForProtocol(m.backend))
 	}
+	if m.refreshAgentsForRequested {
+		m.refreshAgentsForRequested = false
+		return m, tea.Batch(m.agentsListCmd(), waitForProtocol(m.backend), handoffCmd, restartAsyncCmd)
+	}
 	if m.loadAfterAgentList && m.activeAgentID != "" {
 		m.loadAfterAgentList = false
 		m.retrieving = true
 		m.loading = true
 		m.status = "Retrieving…"
-		return m, tea.Batch(requestCmd(m.backend, "conversation.get", conversationGetParams(m.activeAgentID, 0)), waitForProtocol(m.backend))
+		return m, tea.Batch(requestCmd(m.backend, "conversation.get", conversationGetParams(m.activeAgentID, 0)), waitForProtocol(m.backend), handoffCmd, restartAsyncCmd)
 	}
 	if m.refreshAgentsAfterDelete {
 		m.refreshAgentsAfterDelete = false
@@ -393,9 +429,9 @@ func (m model) handleProtocolEnvelope(msg protocolEnvelopeMsg) (model, tea.Cmd) 
 	spin := m.startSpinner()
 	if agentID := m.markReadAgentID; agentID != "" {
 		m.markReadAgentID = ""
-		return m, tea.Batch(waitForProtocol(m.backend), spin, markReadCmd(m.backend, agentID))
+		return m, tea.Batch(waitForProtocol(m.backend), spin, markReadCmd(m.backend, agentID), handoffCmd, restartAsyncCmd)
 	}
-	return m, tea.Batch(waitForProtocol(m.backend), spin, handoffCmd)
+	return m, tea.Batch(waitForProtocol(m.backend), spin, handoffCmd, restartAsyncCmd)
 }
 
 func reconnectBackoff(attempts int) time.Duration {
@@ -471,9 +507,23 @@ func (m model) handleDaemonLifecycle(msg daemonLifecycleMsg) (model, tea.Cmd) {
 	// The daemon exits as part of installing an update, so a successful
 	// reconnect is the moment to ask the fresh handshake what it installed
 	// (falling back to update-pending.json) and surface the Ctrl+U notice.
+	if m.backend != nil && m.backend.serverVersion != "" {
+		m.serverVersion = m.backend.serverVersion
+	}
 	m.updateReady, m.updateRestartPath = m.backend.restartOffer()
-	if m.updateReady && m.backend != nil && !m.backend.remote && m.backend.terminalInstalled != nil && m.backend.terminalInstalled.AutoRestart {
-		return m.restartTerminal()
+	var restartErrStatus string
+	var restartAsyncCmd tea.Cmd
+	if m.updateReady && m.backend.shouldAutoRestartOnReconnect() {
+		next, cmd := m.restartTerminal()
+		if cmd != nil && hasTerminalRestartTarget() {
+			return next, cmd
+		}
+		m = next
+		if cmd != nil {
+			restartAsyncCmd = cmd
+		} else {
+			restartErrStatus = m.status
+		}
 	}
 	// Ready carries update_available; without this copy a reconnect drops the
 	// footer notice even when the daemon already knows a newer release.
@@ -484,13 +534,20 @@ func (m model) handleDaemonLifecycle(msg daemonLifecycleMsg) (model, tea.Cmd) {
 	}
 	m.loading = true
 	m.retrieving = m.activeAgentID != ""
-	m.status = "Reconnecting…"
+	if restartErrStatus != "" {
+		m.status = restartErrStatus
+	} else {
+		m.status = "Reconnecting…"
+	}
 	commands := []tea.Cmd{
 		m.agentsListCmd(),
 		requestCmd(m.backend, "models.list", nil),
 		requestCmd(m.backend, "schedules.list", nil),
 		requestCmd(m.backend, "processes.list", nil),
 		waitForProtocol(m.backend),
+	}
+	if restartAsyncCmd != nil {
+		commands = append(commands, restartAsyncCmd)
 	}
 	if m.activeAgentID != "" {
 		commands = append(commands, requestCmd(m.backend, "conversation.get", conversationGetParams(m.activeAgentID, 0)))
