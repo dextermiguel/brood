@@ -584,7 +584,7 @@ func TestDaemonCommandIsVisibleAndAvailableWhileDisconnected(t *testing.T) {
 	m.backendStopped = true
 	m.composer.SetValue("/daemon ")
 	matches := m.commandSuggestions()
-	if len(matches) != 4 || matches[0].name != "/daemon status" || matches[1].name != "/daemon reconnect" || matches[3].name != "/daemon stop" {
+	if len(matches) != 5 || matches[0].name != "/daemon status" || matches[1].name != "/daemon reconnect" || matches[2].name != "/daemon restart" || matches[3].name != "/daemon update" || matches[4].name != "/daemon stop" {
 		t.Fatalf("daemon suggestions = %#v", matches)
 	}
 

@@ -39,6 +39,7 @@ func writeExecutable(t *testing.T, dir, name string) string {
 // /update must send the raw top-level update request, not a request/response
 // method envelope.
 func TestUpdateCommandSendsRawUpdateRequest(t *testing.T) {
+	forceRestartRebuild(t, false)
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -56,20 +57,26 @@ func TestUpdateCommandSendsRawUpdateRequest(t *testing.T) {
 		t.Fatalf("update request errored: %#v", msg)
 	}
 	writer.Close()
-	var request map[string]string
+	var request map[string]any
 	if err := json.NewDecoder(reader).Decode(&request); err != nil {
 		t.Fatal(err)
 	}
 	if request["type"] != "update" || request["channel"] != "latest" {
 		t.Fatalf("wire request = %#v, want type=update channel=latest", request)
 	}
-	if request["id"] != "" || request["method"] != "" {
-		t.Fatalf("update request leaked request/response fields: %#v", request)
+	if request["restart_terminals"] != true {
+		t.Fatalf("wire request restart_terminals = %#v, want true", request["restart_terminals"])
+	}
+	if _, hasID := request["id"]; hasID {
+		t.Fatalf("update request leaked id field: %#v", request)
+	}
+	if _, hasMethod := request["method"]; hasMethod {
+		t.Fatalf("update request leaked method field: %#v", request)
 	}
 	// This is a source build: it owns no installed binary, so it must never
 	// name one for the daemon to overwrite.
-	if request["terminal_path"] != "" {
-		t.Fatalf("source build advertised terminal_path %q", request["terminal_path"])
+	if path, _ := request["terminal_path"].(string); path != "" {
+		t.Fatalf("source build advertised terminal_path %q", path)
 	}
 
 	// A second /update while one is in flight is refused locally.
@@ -122,11 +129,12 @@ func TestUpdateRequestNamesTheInstalledTerminal(t *testing.T) {
 		{"missing file stays silent", at(filepath.Join(dir, "gone")), true, false, ""},
 	}
 	for _, tc := range cases {
-		request := updateRequestPayload("latest", tc.self, tc.packaged, tc.remote)
-		if request["type"] != "update" || request["channel"] != "latest" {
+		request := updateRequestPayload("latest", tc.self, tc.packaged, tc.remote, true)
+		if request["type"] != "update" || request["channel"] != "latest" || request["restart_terminals"] != true {
 			t.Fatalf("%s: envelope = %#v", tc.name, request)
 		}
-		if got := request["terminal_path"]; got != tc.want {
+		got, _ := request["terminal_path"].(string)
+		if got != tc.want {
 			t.Fatalf("%s: terminal_path = %q, want %q", tc.name, got, tc.want)
 		}
 	}

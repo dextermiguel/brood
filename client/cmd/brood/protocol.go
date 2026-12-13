@@ -170,6 +170,12 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 		m.applyProjectFiles(envelope.Result)
 		return
 	}
+	if request.method == "daemon.restart_terminals" {
+		if m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting {
+			m.devUpdateNeedsDaemonRestart = true
+		}
+		return
+	}
 	var result struct {
 		Conversation *conversationPayload `json:"conversation"`
 		Agents       []agentSummary       `json:"agents"`
@@ -641,6 +647,8 @@ func (m *model) applyEvent(envelope protocolMessage) {
 		m.onUpdateStaged(envelope)
 	case "terminal_installed":
 		m.onTerminalInstalled(envelope)
+	case "terminal_restart":
+		m.onTerminalRestart(envelope)
 	case "update_available":
 		if m.backend == nil || !m.backend.remote {
 			m.updateAvailable = envelope.Version

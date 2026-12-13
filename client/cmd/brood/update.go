@@ -215,6 +215,15 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	case terminalRebuiltMsg:
 		return m.handleTerminalRebuilt(msg)
+	case devUpdateBroadcastFailedMsg:
+		if m.devUpdating && m.devUpdateTarget != "" && !m.devUpdateDaemonRestarting {
+			m.devUpdateDaemonRestarting = true
+			m.updateRestarting = true
+			return m, devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
+		}
+		return m, nil
+	case devUpdateDaemonRestartedMsg:
+		return m.handleDevUpdateDaemonRestarted(msg)
 	case tea.KeyMsg:
 		// Any keypress dismisses a mouse selection (selection.go).
 		m.clearSelection()
@@ -280,9 +289,35 @@ func (m model) handleProtocolEnvelope(msg protocolEnvelopeMsg) (model, tea.Cmd) 
 	if wasHandoff == "" && m.handoffToken != "" {
 		handoffCmd = handoffTick(m.handoffToken)
 	}
+	if m.autoRestartTerminal {
+		m.autoRestartTerminal = false
+		if target := m.autoRestartTarget; target != "" {
+			m.autoRestartTarget = ""
+			return m.restartTerminalTo(target)
+		}
+		return m.restartTerminal()
+	}
+	if m.devUpdateNeedsDaemonRestart {
+		m.devUpdateNeedsDaemonRestart = false
+		m.devUpdateDaemonRestarting = true
+		m.updateRestarting = true
+		cmd := devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
+		if m.backendStopped {
+			return m, cmd
+		}
+		return m, tea.Batch(cmd, waitForProtocol(m.backend))
+	}
 	// A closed message channel would otherwise re-arm into a hot loop of
 	// instant error envelopes; once the backend is gone, stop pumping.
 	if m.backendStopped {
+		if m.devUpdating && m.devUpdateTarget != "" {
+			if !m.devUpdateDaemonRestarting {
+				m.devUpdateDaemonRestarting = true
+				m.updateRestarting = true
+				return m, devUpdateRestartDaemonCmd(m.devUpdateTarget, m.devUpdateWarning)
+			}
+			return m, nil
+		}
 		delay := reconnectBackoff(m.reconnectAttempts)
 		if m.updateRestarting {
 			m.status = updateRestartingStatus
@@ -437,6 +472,9 @@ func (m model) handleDaemonLifecycle(msg daemonLifecycleMsg) (model, tea.Cmd) {
 	// reconnect is the moment to ask the fresh handshake what it installed
 	// (falling back to update-pending.json) and surface the Ctrl+U notice.
 	m.updateReady, m.updateRestartPath = m.backend.restartOffer()
+	if m.updateReady && m.backend != nil && !m.backend.remote && m.backend.terminalInstalled != nil && m.backend.terminalInstalled.AutoRestart {
+		return m.restartTerminal()
+	}
 	// Ready carries update_available; without this copy a reconnect drops the
 	// footer notice even when the daemon already knows a newer release.
 	if m.backend != nil && !m.backend.remote {

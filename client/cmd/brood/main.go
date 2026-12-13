@@ -147,11 +147,12 @@ func main() {
 	// /restart-terminal (Ctrl+U) validated an on-disk binary and quit the
 	// program; exec only now, after the emulator is back in cooked mode.
 	if target := takeTerminalRestartTarget(); target != "" {
+		agentID := takeTerminalRestartAgent()
 		if warning := takeTerminalRestartWarning(); warning != "" {
 			fmt.Fprintln(os.Stderr, "brood: warning:", warning)
 		}
 		backend.Close()
-		args := append([]string{target}, os.Args[1:]...)
+		args := terminalRestartArgs(target, os.Args[1:], agentID)
 		if err := execTerminal(target, args, os.Environ()); err != nil {
 			fmt.Fprintln(os.Stderr, "brood: terminal restart failed:", err)
 			os.Exit(1)

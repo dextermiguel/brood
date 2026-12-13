@@ -149,7 +149,7 @@ defmodule Brood.Server.Update do
          :ok <- verify(sums, terminal_zip_name, terminal_zip),
          {:ok, terminal_bin} <- unzip_single(terminal_zip, "brood-#{platform}"),
          emit.(progress("stage")),
-         :ok <- stage(target.version, terminal_bin, targets, opts) do
+         :ok <- stage(target.version, terminal_bin, targets, auto_restart?(request), opts) do
       {:ok, %{version: target.version}}
     end
   end
@@ -249,12 +249,15 @@ defmodule Brood.Server.Update do
   # The checksum is verified before this point; from here on we only place
   # verified bytes. The atomic terminal rename is the commit point; the
   # pending marker is written after so it never describes an unstaged binary.
-  defp stage(version, terminal_bin, targets, opts) do
+  defp auto_restart?(request), do: Map.get(request, "restart_terminals") == true
+
+  defp stage(version, terminal_bin, targets, auto_restart?, opts) do
     state_dir = Keyword.get_lazy(opts, :state_dir, &Paths.state_dir/0)
 
     record = %{
       terminal_version: version,
       terminal_paths: Enum.map(targets.paths, &Path.expand/1),
+      auto_restart: auto_restart?,
       installed_at: DateTime.utc_now() |> DateTime.to_iso8601()
     }
 
@@ -333,11 +336,21 @@ defmodule Brood.Server.Update do
 
   def installed_record_path(state_dir), do: Path.join(state_dir, @installed_record_file)
 
-  defp decode_installed_record(%{"terminal_version" => version, "terminal_paths" => paths})
+  defp decode_installed_record(
+         %{"terminal_version" => version, "terminal_paths" => paths} = decoded
+       )
        when is_binary(version) and version != "" and is_list(paths) do
     case Enum.filter(paths, &(is_binary(&1) and &1 != "")) do
-      [] -> nil
-      paths -> %{terminal_version: version, terminal_paths: paths}
+      [] ->
+        nil
+
+      paths ->
+        record = %{terminal_version: version, terminal_paths: paths}
+
+        case Map.get(decoded, "auto_restart") do
+          auto when is_boolean(auto) -> Map.put(record, :auto_restart, auto)
+          _ -> record
+        end
     end
   end
 

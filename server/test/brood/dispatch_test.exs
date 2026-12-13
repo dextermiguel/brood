@@ -662,6 +662,115 @@ defmodule Brood.Server.DispatchTest do
     assert muse_err =~ "muse logout"
   end
 
+  @tag :tmp_dir
+  test "ready_payload exposes terminal_installed auto_restart flag from disk", %{tmp_dir: tmp} do
+    previous = System.get_env("BROOD_STATE_DIR")
+    System.put_env("BROOD_STATE_DIR", tmp)
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("BROOD_STATE_DIR", previous),
+        else: System.delete_env("BROOD_STATE_DIR")
+    end)
+
+    File.write!(
+      Brood.Server.Update.installed_record_path(tmp),
+      Jason.encode!(%{
+        terminal_version: "v9.9.9",
+        terminal_paths: ["/usr/local/bin/brood"],
+        auto_restart: true
+      })
+    )
+
+    assert %{
+             terminal_installed: %{
+               terminal_version: "v9.9.9",
+               terminal_paths: ["/usr/local/bin/brood"],
+               auto_restart: true
+             }
+           } = Dispatch.ready_payload()
+  end
+
+  @tag :tmp_dir
+  test "daemon.restart_terminals broadcasts terminal_restart for local requests only", %{
+    tmp_dir: tmp
+  } do
+    target = Path.join(tmp, "terminal-dev")
+    File.write!(target, "#!/bin/sh
+")
+    File.chmod!(target, 0o755)
+    :ok = Brood.Server.Agents.subscribe(self())
+
+    # Drain the initial roster snapshot sent on subscribe.
+    receive do
+      {:conversation_event, %{event: "agents.updated"}} -> :ok
+    after
+      500 -> :ok
+    end
+
+    assert %{broadcasted: true, target: ^target} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-all",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => target},
+                 :local_transport => true
+               },
+               nil,
+               "conn-initiator"
+             )
+
+    assert_receive {:conversation_event,
+                    %{
+                      event: "terminal_restart",
+                      target: ^target,
+                      source_connection_id: "conn-initiator"
+                    }},
+                   500
+
+    # Non-local callers are rejected and broadcast nothing.
+    assert %{error: "local connection required"} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-remote",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => target},
+                 :local_transport => false
+               },
+               nil,
+               "conn-remote"
+             )
+
+    refute_receive {:conversation_event, %{event: "terminal_restart"}}, 50
+
+    # Relative and missing targets fail closed.
+    assert %{error: "target must be an absolute path"} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-rel",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => "./terminal-dev"},
+                 :local_transport => true
+               },
+               nil,
+               "conn-initiator"
+             )
+
+    assert %{error: "target binary not found"} =
+             Dispatch.handle(
+               %{
+                 "id" => "restart-missing",
+                 "method" => "daemon.restart_terminals",
+                 "params" => %{"target" => Path.join(tmp, "missing-bin")},
+                 :local_transport => true
+               },
+               nil,
+               "conn-initiator"
+             )
+
+    refute_receive {:conversation_event, %{event: "terminal_restart"}}, 50
+  end
+
   defp worktree_repo! do
     tmp = Path.join(System.tmp_dir!(), "brood-dispatch-wt-#{System.unique_integer([:positive])}")
     File.mkdir_p!(tmp)

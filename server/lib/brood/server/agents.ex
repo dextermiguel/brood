@@ -375,6 +375,10 @@ defmodule Brood.Server.Agents do
   @doc "Deliver an out-of-band event to every subscribed session."
   def broadcast(event) when is_map(event), do: GenServer.cast(@name, {:broadcast, event})
 
+  @doc "Deliver an out-of-band event to every subscribed session before returning."
+  def broadcast_sync(event) when is_map(event),
+    do: GenServer.call(@name, {:broadcast, event})
+
   defp with_agent(id, operation, timeout \\ 5_000),
     do: GenServer.call(@name, {:agent, id, operation}, timeout)
 
@@ -1103,6 +1107,11 @@ defmodule Brood.Server.Agents do
       send(subscriber, {:conversation_event, agents_event(state)})
     end)
 
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:broadcast, event}, _from, state) do
+    Enum.each(state.subscribers, &send(&1, {:conversation_event, event}))
     {:reply, :ok, state}
   end
 

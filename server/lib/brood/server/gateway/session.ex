@@ -194,6 +194,19 @@ defmodule Brood.Server.Gateway.Session do
 
   defp remember_reveal(state, _request), do: state
 
+  defp visible_event(%{event: "terminal_restart"}, %{local?: false}), do: :skip
+  defp visible_event(%{event: "terminal_installed"}, %{local?: false}), do: :skip
+
+  defp visible_event(
+         %{event: "terminal_restart", source_connection_id: source},
+         %{connection_id: source}
+       )
+       when is_binary(source) and source != "",
+       do: :skip
+
+  defp visible_event(%{event: "terminal_restart"} = event, _state),
+    do: Map.delete(event, :source_connection_id)
+
   defp visible_event(event, %{show_all: true}), do: event
   defp visible_event(event, %{root: nil}), do: event
 

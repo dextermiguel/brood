@@ -87,6 +87,7 @@ func updatePendingReady() bool {
 type terminalInstalled struct {
 	TerminalVersion string   `json:"terminal_version"`
 	TerminalPaths   []string `json:"terminal_paths"`
+	AutoRestart     bool     `json:"auto_restart,omitempty"`
 }
 
 // resolvedExecutablePath is installedTerminalPath's resolution half without
@@ -173,8 +174,12 @@ func installedTerminalPath(self func() (string, error), packaged, remote bool) s
 // keeps the PATH binary from going stale: the daemon otherwise only knows the
 // executable that launched it, which a long-lived daemon may have captured
 // from an earlier session at a location the user no longer runs.
-func updateRequestPayload(channel string, self func() (string, error), packaged, remote bool) map[string]string {
-	request := map[string]string{"type": "update", "channel": channel}
+func updateRequestPayload(channel string, self func() (string, error), packaged, remote, restartTerminals bool) map[string]any {
+	request := map[string]any{
+		"type":              "update",
+		"channel":           channel,
+		"restart_terminals": restartTerminals,
+	}
 	if path := installedTerminalPath(self, packaged, remote); path != "" {
 		request["terminal_path"] = path
 	}
@@ -184,10 +189,10 @@ func updateRequestPayload(channel string, self func() (string, error), packaged,
 // sendUpdate writes the raw update request. Unlike request(), the update
 // message is a top-level protocol type ({"type":"update"}) rather than a
 // request/response method, so there is no pending-id bookkeeping.
-func (b *backend) sendUpdate(channel string) error {
+func (b *backend) sendUpdate(channel string, restartTerminals bool) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	payload := updateRequestPayload(channel, currentExecutable, packagedBuild, b.remote)
+	payload := updateRequestPayload(channel, currentExecutable, packagedBuild, b.remote, restartTerminals)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -195,9 +200,9 @@ func (b *backend) sendUpdate(channel string) error {
 	return b.writeEncoded(encoded)
 }
 
-func updateRequestCmd(backend *backend, channel string) tea.Cmd {
+func updateRequestCmd(backend *backend, channel string, restartTerminals bool) tea.Cmd {
 	return func() tea.Msg {
-		if err := backend.sendUpdate(channel); err != nil {
+		if err := backend.sendUpdate(channel, restartTerminals); err != nil {
 			return protocolEnvelopeMsg{protocolMessage{sourceID: backend.connectionID, Type: "error", Error: err.Error()}}
 		}
 		return nil
@@ -272,6 +277,74 @@ func (m *model) onTerminalInstalled(envelope protocolMessage) {
 	}
 	m.backend.terminalInstalled = envelope.TerminalInstalled
 	m.updateReady, m.updateRestartPath = m.backend.restartOffer()
+	if m.updateReady && envelope.TerminalInstalled.AutoRestart {
+		m.autoRestartTerminal = true
+	}
+}
+
+// onTerminalRestart handles a dev-mode ephemeral broadcast telling peer local
+// terminals to re-exec a freshly rebuilt binary without each running go build.
+func (m *model) onTerminalRestart(envelope protocolMessage) {
+	if m.backend == nil || m.backend.remote || !rebuildOnRestart || m.devUpdating {
+		return
+	}
+	target, ok := validTerminalRestartTarget(envelope.Target, currentExecutable)
+	if !ok {
+		return
+	}
+	m.autoRestartTerminal = true
+	m.autoRestartTarget = target
+}
+
+func canonicalDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	cleaned := normalizeCheckoutDir(dir)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func pathWithinDir(target, dir string) bool {
+	if target == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dir, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// validTerminalRestartTarget ensures an ephemeral terminal_restart broadcast
+// can only re-exec a verified executable matching this terminal's own file,
+// living inside stateDir(), or living inside the same source checkout.
+func validTerminalRestartTarget(target string, self func() (string, error)) (string, bool) {
+	if target == "" || !filepath.IsAbs(target) || !isExecutableFile(target) {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", false
+	}
+	resolved = filepath.Clean(resolved)
+	if !filepath.IsAbs(resolved) || !isExecutableFile(resolved) {
+		return "", false
+	}
+	if own := resolvedExecutablePath(self); own != "" && sameTerminalFile(resolved, own) {
+		return resolved, true
+	}
+	if state := canonicalDir(stateDir()); pathWithinDir(resolved, state) {
+		return resolved, true
+	}
+	if clientDir, err := findClientDir(); err == nil {
+		if pathWithinDir(resolved, canonicalCheckoutDir(clientDir)) {
+			return resolved, true
+		}
+	}
+	return "", false
 }
 
 const updateRestartingStatus = "Daemon restarting for update…"
@@ -283,6 +356,7 @@ const updateReadyNotice = "Restart to load the latest version"
 var (
 	terminalRestartMu     sync.Mutex
 	terminalRestartTarget string
+	terminalRestartAgent  string
 )
 
 func setTerminalRestartTarget(path string) {
@@ -297,6 +371,45 @@ func takeTerminalRestartTarget() string {
 	target := terminalRestartTarget
 	terminalRestartTarget = ""
 	return target
+}
+
+func setTerminalRestartAgent(agentID string) {
+	terminalRestartMu.Lock()
+	defer terminalRestartMu.Unlock()
+	terminalRestartAgent = strings.TrimSpace(agentID)
+}
+
+func takeTerminalRestartAgent() string {
+	terminalRestartMu.Lock()
+	defer terminalRestartMu.Unlock()
+	agentID := terminalRestartAgent
+	terminalRestartAgent = ""
+	return agentID
+}
+
+// terminalRestartArgs constructs argv for execTerminal: preserves existing
+// flags (such as --inline and --local), strips any prior --agent / --agent=
+// flag, and appends --agent <agentID> when a focused agent is active so every
+// restarting terminal returns to its own focused conversation.
+func terminalRestartArgs(target string, origArgs []string, agentID string) []string {
+	args := make([]string, 0, len(origArgs)+3)
+	args = append(args, target)
+	for i := 0; i < len(origArgs); i++ {
+		switch {
+		case origArgs[i] == "--agent":
+			if i+1 < len(origArgs) {
+				i++
+			}
+		case strings.HasPrefix(origArgs[i], "--agent="):
+			continue
+		default:
+			args = append(args, origArgs[i])
+		}
+	}
+	if agentID = strings.TrimSpace(agentID); agentID != "" {
+		args = append(args, "--agent", agentID)
+	}
+	return args
 }
 
 // currentExecutable and execLookPath are injectable so tests can simulate
@@ -507,6 +620,17 @@ func findClientDir() (string, error) {
 
 // terminalRebuiltMsg reports the async dev rebuild started by /restart-terminal.
 type terminalRebuiltMsg struct {
+	target    string
+	warning   string
+	err       error
+	devUpdate bool
+}
+
+type devUpdateBroadcastFailedMsg struct {
+	target string
+}
+
+type devUpdateDaemonRestartedMsg struct {
 	target  string
 	warning string
 	err     error
@@ -637,29 +761,37 @@ func shouldRefreshDurableDevHelper(clientDir string, syncedInstalled bool) bool 
 // rebuilding over a running terminal-dev, clean up stale staging remnants, and
 // refresh installed dev binaries so new shells and daemon helpers stay in sync.
 func rebuildTerminalCmd(clientDir string) tea.Cmd {
+	return rebuildTerminalCmdWithMode(clientDir, false)
+}
+
+func rebuildTerminalForDevUpdateCmd(clientDir string) tea.Cmd {
+	return rebuildTerminalCmdWithMode(clientDir, true)
+}
+
+func rebuildTerminalCmdWithMode(clientDir string, devUpdate bool) tea.Cmd {
 	return func() tea.Msg {
 		clientDir = normalizeCheckoutDir(clientDir)
 		state := stateDir()
 		if err := os.MkdirAll(state, 0o700); err != nil {
-			return terminalRebuiltMsg{err: fmt.Errorf("create state dir: %w", err)}
+			return terminalRebuiltMsg{err: fmt.Errorf("create state dir: %w", err), devUpdate: devUpdate}
 		}
 		pruneStaleStagingEntries(state, ".terminal-dev-", staleStagingMaxAge, time.Now())
 		tmpDir, err := os.MkdirTemp(state, ".terminal-dev-*")
 		if err != nil {
-			return terminalRebuiltMsg{err: fmt.Errorf("stage rebuild dir: %w", err)}
+			return terminalRebuiltMsg{err: fmt.Errorf("stage rebuild dir: %w", err), devUpdate: devUpdate}
 		}
 		defer os.RemoveAll(tmpDir)
 
 		tmpTarget := filepath.Join(tmpDir, "terminal-dev")
 		if err := buildTerminal(clientDir, tmpTarget); err != nil {
-			return terminalRebuiltMsg{err: err}
+			return terminalRebuiltMsg{err: err, devUpdate: devUpdate}
 		}
 		if !isExecutableFile(tmpTarget) {
-			return terminalRebuiltMsg{err: fmt.Errorf("built binary %s is not executable", tmpTarget)}
+			return terminalRebuiltMsg{err: fmt.Errorf("built binary %s is not executable", tmpTarget), devUpdate: devUpdate}
 		}
 		target := filepath.Join(state, "terminal-dev")
 		if err := os.Rename(tmpTarget, target); err != nil {
-			return terminalRebuiltMsg{err: fmt.Errorf("install rebuilt terminal: %w", err)}
+			return terminalRebuiltMsg{err: fmt.Errorf("install rebuilt terminal: %w", err), devUpdate: devUpdate}
 		}
 		var warnings []string
 		synced, err := syncInstalledDevBinary(clientDir, target)
@@ -672,21 +804,85 @@ func rebuildTerminalCmd(clientDir string) tea.Cmd {
 			}
 		}
 		return terminalRebuiltMsg{
-			target:  target,
-			warning: strings.Join(warnings, "; "),
+			target:    target,
+			warning:   strings.Join(warnings, "; "),
+			devUpdate: devUpdate,
 		}
 	}
 }
 
-// handleTerminalRebuilt finishes the dev restart: a successful build stages
-// the fresh binary and quits into main's exec; a failed build keeps the
-// session alive and surfaces the compile error.
+func devUpdateBroadcastCmd(b *backend, target string) tea.Cmd {
+	return func() tea.Msg {
+		if err := b.request("daemon.restart_terminals", map[string]any{"target": target}); err != nil {
+			return devUpdateBroadcastFailedMsg{target: target}
+		}
+		return nil
+	}
+}
+
+func devUpdateRestartDaemonCmd(target, warning string) tea.Cmd {
+	return func() tea.Msg {
+		restarted, err := restartDaemonBackend()
+		if restarted != nil {
+			restarted.Close()
+		}
+		return devUpdateDaemonRestartedMsg{
+			target:  target,
+			warning: warning,
+			err:     err,
+		}
+	}
+}
+
+// handleTerminalRebuilt finishes the dev restart (or advances dev /update):
+// a successful build stages the fresh binary and quits into main's exec (or
+// notifies peer terminals and restarts the local daemon first for /update);
+// a failed build keeps the session alive and surfaces the compile error.
 func (m model) handleTerminalRebuilt(msg terminalRebuiltMsg) (model, tea.Cmd) {
 	if msg.err != nil {
+		m.updating = false
+		m.devUpdating = false
+		m.devUpdateTarget = ""
+		m.devUpdateWarning = ""
 		m.status = "Rebuild failed: " + msg.err.Error()
 		return m, nil
 	}
+	if msg.devUpdate {
+		m.devUpdateTarget = msg.target
+		m.devUpdateWarning = msg.warning
+		m.status = "Restarting terminals and daemon…"
+		if m.backend != nil && !m.backend.remote && !m.backendStopped {
+			return m, devUpdateBroadcastCmd(m.backend, msg.target)
+		}
+		m.devUpdateDaemonRestarting = true
+		m.updateRestarting = true
+		return m, devUpdateRestartDaemonCmd(msg.target, msg.warning)
+	}
 	setTerminalRestartTarget(msg.target)
+	setTerminalRestartAgent(m.activeAgentID)
+	setTerminalRestartWarning(msg.warning)
+	if msg.warning != "" {
+		m.status = "Restarting terminal… (" + msg.warning + ")"
+	} else {
+		m.status = "Restarting terminal…"
+	}
+	return m, tea.Quit
+}
+
+func (m model) handleDevUpdateDaemonRestarted(msg devUpdateDaemonRestartedMsg) (model, tea.Cmd) {
+	m.updating = false
+	m.devUpdating = false
+	m.devUpdateDaemonRestarting = false
+	m.devUpdateNeedsDaemonRestart = false
+	m.updateRestarting = false
+	m.devUpdateTarget = ""
+	m.devUpdateWarning = ""
+	if msg.err != nil {
+		m.status = "Daemon restart failed: " + msg.err.Error()
+		return m, nil
+	}
+	setTerminalRestartTarget(msg.target)
+	setTerminalRestartAgent(m.activeAgentID)
 	setTerminalRestartWarning(msg.warning)
 	if msg.warning != "" {
 		m.status = "Restarting terminal… (" + msg.warning + ")"
@@ -747,6 +943,24 @@ func (m model) restartTerminal() (model, tea.Cmd) {
 	m.updateReady = false
 	m.updateRestartPath = ""
 	setTerminalRestartTarget(target)
+	setTerminalRestartAgent(m.activeAgentID)
+	m.status = "Restarting terminal…"
+	return m, tea.Quit
+}
+
+// restartTerminalTo re-execs directly into a pre-validated binary (used by
+// dev peer terminals receiving a terminal_restart broadcast so they do not
+// redundantly run go build) while preserving this terminal's focused agent.
+func (m model) restartTerminalTo(target string) (model, tea.Cmd) {
+	if !isExecutableFile(target) {
+		m.status = "Restart failed: target terminal binary is not executable"
+		return m, nil
+	}
+	m.updateReady = false
+	m.updateRestartPath = ""
+	setTerminalRestartTarget(target)
+	setTerminalRestartAgent(m.activeAgentID)
+	setTerminalRestartWarning("")
 	m.status = "Restarting terminal…"
 	return m, tea.Quit
 }
@@ -772,7 +986,7 @@ func runUpdateCLIWith(b *backend, packaged, remote bool, install func() (updateI
 		return 1
 	}
 	fmt.Println("Checking for updates…")
-	if err := b.sendUpdate("latest"); err != nil {
+	if err := b.sendUpdate("latest", false); err != nil {
 		fmt.Fprintln(os.Stderr, "brood update:", err)
 		return 1
 	}

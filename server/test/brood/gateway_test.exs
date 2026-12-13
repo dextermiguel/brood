@@ -115,6 +115,56 @@ defmodule Brood.Server.GatewayTest do
     assert is_binary(version)
   end
 
+  test "terminal_restart and terminal_installed events respect local visibility and skip initiator" do
+    assert {:ok, initiator} = Session.init(authentication: :local)
+    assert {:ok, peer} = Session.init(authentication: :local)
+    token = String.duplicate("c", 32)
+
+    assert {:ok, remote} =
+             Session.init(authentication: :remote, token_digest: :crypto.hash(:sha256, token))
+
+    restart_event = %{
+      event: "terminal_restart",
+      target: "/tmp/brood-dev/terminal-dev",
+      source_connection_id: initiator.connection_id
+    }
+
+    # Initiating connection skips its own terminal_restart broadcast so it can finish restarting the daemon.
+    assert {:ok, _} = Session.handle_info({:conversation_event, restart_event}, initiator)
+
+    # Peer local session receives terminal_restart with source_connection_id stripped.
+    assert {:push, {:text, peer_json}, _} =
+             Session.handle_info({:conversation_event, restart_event}, peer)
+
+    decoded_peer = Jason.decode!(peer_json)
+    assert decoded_peer["type"] == "event"
+    assert decoded_peer["event"] == "terminal_restart"
+    assert decoded_peer["target"] == "/tmp/brood-dev/terminal-dev"
+    refute Map.has_key?(decoded_peer, "source_connection_id")
+
+    # Remote sessions never receive terminal_restart or terminal_installed.
+    assert {:ok, _} = Session.handle_info({:conversation_event, restart_event}, remote)
+
+    installed_event = %{
+      event: "terminal_installed",
+      terminal_installed: %{
+        terminal_version: "v2.0.0",
+        terminal_paths: ["/usr/local/bin/brood"],
+        auto_restart: true
+      }
+    }
+
+    assert {:ok, _} = Session.handle_info({:conversation_event, installed_event}, remote)
+
+    assert {:push, {:text, installed_json}, _} =
+             Session.handle_info({:conversation_event, installed_event}, peer)
+
+    assert %{
+             "event" => "terminal_installed",
+             "terminal_installed" => %{"auto_restart" => true, "terminal_version" => "v2.0.0"}
+           } = Jason.decode!(installed_json)
+  end
+
   test "router serves JSON health check" do
     conn =
       Plug.Test.conn(:get, "/health")
