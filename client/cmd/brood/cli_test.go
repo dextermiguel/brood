@@ -123,6 +123,7 @@ func TestParseArgs(t *testing.T) {
 func TestParseArgsRejectsUnusableInput(t *testing.T) {
 	for _, args := range [][]string{
 		{"nonsense"},
+		{"web"},
 		{"login", "--api-key"},
 		{"login", "openai", "--api-key", "key.txt"},
 		{"login", "openai", "extra"},

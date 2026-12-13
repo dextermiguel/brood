@@ -20,17 +20,11 @@ RUN curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.x
       | tar -C /usr/local -xJ \
  && ln -sf /usr/local/zig-x86_64-linux-0.16.0/zig /usr/local/bin/zig
 
-# Bun 1.3.14 for the web bundle (make web-build -> cd ui && bun install/build).
-# Pinned to the version that generated ui/bun.lock so --frozen-lockfile agrees.
-RUN curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
-ENV PATH=/root/.bun/bin:$PATH
-
 WORKDIR /src
 COPY Makefile /src/Makefile
 COPY scripts /src/scripts
 COPY server /src/server
 COPY client /src/client
-COPY ui /src/ui
 
 ARG BROOD_VERSION=dev
 RUN make package-linux-amd64 BROOD_VERSION=${BROOD_VERSION}

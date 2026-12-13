@@ -7,5 +7,4 @@ client/cmd/brood/internal/brood-server
 server/_build
 server/burrito_out
 server/deps
-ui/node_modules
 **/erl_crash.dump

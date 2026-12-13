@@ -34,7 +34,7 @@ Named lanes that message each other, prune their own context, and run on any mod
 
 ---
 
-Brood is a local, code-mode coding harness. One daemon supervises a **brood** of named agent lanes — an orchestrator, researchers, implementers, a curator — each with its own transcript, memory, and model. They hand work to each other with real messages, watch CI for free, and keep their context lean on their own. You steer from the terminal, the browser, or Telegram.
+Brood is a local, code-mode coding harness. One daemon supervises a **brood** of named agent lanes — an orchestrator, researchers, implementers, a curator — each with its own transcript, memory, and model. They hand work to each other with real messages, watch CI for free, and keep their context lean on their own. You steer from the terminal or Telegram.
 
 ## Why Brood
 
@@ -147,7 +147,6 @@ restarts. Turning reviews off does not delete memories or disable manual edits.
 flowchart LR
   subgraph Surfaces["Surfaces"]
     TUI["Terminal TUI · brood"]
-    WEB["Browser UI · brood web"]
     TG["Telegram channel"]
   end
 
@@ -171,7 +170,6 @@ flowchart LR
   end
 
   TUI <--> SUP
-  WEB <--> SUP
   TG <--> SUP
   SUP --> Lanes
   ORCH <-->|"Brood.send/3"| RES
@@ -196,7 +194,7 @@ Every lane is a supervised process with its own transcript, `SOUL.md` memory, to
 | **Context hygiene** | Per-call token accounting, reversible pruning, and in-place compaction | `Brood.prune/1`, `Brood.unprune/1`, `Brood.compact/1` |
 | **Monitors** | Persisted timers and shell-condition watches that cost nothing until they fire | `Scheduler.watch/3`, `Scheduler.every/4` |
 | **Extensions** | Drop `.ex` modules into `~/.brood/extensions/` or `.agents/extensions/`, reload live under a fault-isolated supervisor | `Brood.extensions_reload/0` |
-| **Surfaces** | Keyboard-first Go TUI, browser/desktop UI, Telegram | `brood`, `brood web` |
+| **Surfaces** | Keyboard-first Go TUI, Telegram | `brood` |
 
 ## Providers
 
@@ -237,7 +235,6 @@ brood login [provider]        # store a credential (prompts)
 brood logout <provider>       # remove a stored credential and any imported login
 brood auth status [--json]    # which credential each provider would use
 brood exec [options] <prompt> # run a single headless task
-brood web                     # print the daemon's browser UI URL
 brood update                  # install the latest release and restart the daemon
 brood daemon status|stop|restart
 brood daemon connect --address ADDR --token-file PATH   # use a remote daemon
@@ -262,13 +259,12 @@ brood daemon connect --address HOST:7777 --token-file PATH
 
 ## Development
 
-The repo is three pieces: `server/` (Elixir/OTP daemon), `client/` (Go terminal client), and `ui/` (TypeScript browser UI).
+The repo is two pieces: `server/` (Elixir/OTP daemon) and `client/` (Go terminal client).
 
 ```sh
 make terminal                 # terminal + supervised dev server
 (cd server && mix test)       # server tests
 (cd client && go test ./...)  # client tests
-make web-test                 # browser UI tests
 ```
 
 <details>
@@ -278,7 +274,6 @@ make web-test                 # browser UI tests
 
 ```sh
 BROOD_CWD=/path/to/project make terminal   # point the dev terminal at another project
-make web                                   # Vite on 127.0.0.1:3030, /socket proxied to Bandit on 3031
 (cd server && mix format)                  # format Elixir
 make setup-e2e-linux                       # clean Linux onboarding smoke test
 ```

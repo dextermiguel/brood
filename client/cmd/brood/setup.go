@@ -498,7 +498,6 @@ func renderOnboardingSummary(openingTerminal bool) string {
 		out.WriteString(setupOKStyle.Render("✓ Setup complete.") + "\n\n")
 		out.WriteString(fmt.Sprintf("  %s         %s\n", setupCmdStyle.Render("brood"), setupDimStyle.Render("open the terminal TUI")))
 	}
-	out.WriteString(fmt.Sprintf("  %s     %s\n", setupCmdStyle.Render("brood web"), setupDimStyle.Render("open the browser UI")))
 	out.WriteString(fmt.Sprintf("  %s        %s\n", setupCmdStyle.Render("/model"), setupDimStyle.Render("switch local & frontier models mid-thread")))
 	out.WriteString(fmt.Sprintf("  %s   %s\n\n", setupCmdStyle.Render("brood setup"), setupDimStyle.Render("re-run this setup anytime")))
 	return out.String()

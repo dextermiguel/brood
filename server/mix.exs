@@ -58,7 +58,6 @@ defmodule Brood.Server.MixProject do
       {:plug, "~> 1.16"},
       {:websock_adapter, "~> 0.6.0"},
       {:websockex, "~> 0.5.1"},
-      {:muontrap, "~> 2.0", only: :dev},
       # Already resolved transitively (req -> finch, plug); declared so the
       # metrics seam does not depend on someone else's transitive dependency.
       {:telemetry, "~> 1.0"},

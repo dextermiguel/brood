@@ -115,17 +115,34 @@ defmodule Brood.Server.GatewayTest do
     assert is_binary(version)
   end
 
-  test "router serves the packaged SPA fallback" do
+  test "router serves JSON health check" do
     conn =
-      Plug.Test.conn(:get, "/agents/example")
+      Plug.Test.conn(:get, "/health")
       |> Router.call(Router.init(authentication: :local))
 
     assert conn.status == 200
 
     assert Plug.Conn.get_resp_header(conn, "content-type")
-           |> Enum.any?(&String.starts_with?(&1, "text/html"))
+           |> Enum.any?(&String.starts_with?(&1, "application/json"))
 
-    assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+    assert %{
+             "status" => "ok",
+             "protocol_version" => 2,
+             "version" => version
+           } = Jason.decode!(conn.resp_body)
+
+    assert is_binary(version)
+  end
+
+  test "router returns 404 for root and unknown paths" do
+    for path <- ["/", "/index.html", "/agents/example"] do
+      conn =
+        Plug.Test.conn(:get, path)
+        |> Router.call(Router.init(authentication: :local))
+
+      assert conn.status == 404
+      assert conn.resp_body == "not found\n"
+    end
   end
 
   test "router rejects a cross-origin WebSocket upgrade" do
@@ -135,17 +152,6 @@ defmodule Brood.Server.GatewayTest do
       |> Router.call(Router.init(authentication: :local))
 
     assert conn.status == 403
-  end
-
-  test "missing bun disables Vite without crashing the daemon" do
-    previous_path = System.get_env("PATH")
-    System.put_env("PATH", "")
-
-    on_exit(fn ->
-      if previous_path, do: System.put_env("PATH", previous_path), else: System.delete_env("PATH")
-    end)
-
-    assert :ignore = Brood.Server.Gateway.Vite.start_link([])
   end
 
   @tag :tmp_dir
@@ -168,6 +174,10 @@ defmodule Brood.Server.GatewayTest do
       )
 
     assert File.exists?(runtime_file)
+
+    runtime = runtime_file |> File.read!() |> Jason.decode!()
+    assert runtime["endpoint"] == "ws://127.0.0.1:3999/socket"
+    refute Map.has_key?(runtime, "web_url")
 
     stop_supervised(:lifecycle_runtime)
     refute File.exists?(runtime_file)

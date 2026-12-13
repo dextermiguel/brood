@@ -25,30 +25,13 @@ else
   $(error Unsupported build host: $(HOST_OS))
 endif
 
-.PHONY: help terminal web web-dev web-prod web-build web-test client-build install-dev clean package package-linux-amd64 package-linux-amd64-native package-linux-amd64-docker package-macos-arm64 package-macos-amd64 setup-e2e-linux test server-test client-test workspaces-test
+.PHONY: help terminal client-build install-dev clean package package-linux-amd64 package-linux-amd64-native package-linux-amd64-docker package-macos-arm64 package-macos-amd64 setup-e2e-linux test server-test client-test workspaces-test
 
 # Default: launch the terminal and its supervised Elixir backend.
 # Scope agents to another codebase without leaving this checkout:
 #   BROOD_CWD=/path/to/other/project make terminal
 terminal:
 	cd client && go run ./cmd/brood
-
-# The source daemon supervises Vite on 127.0.0.1:3030; Vite proxies only the
-# unified /socket WebSocket endpoint to Elixir on 127.0.0.1:3031.
-web web-dev:
-	bash "$(CURDIR)/scripts/web-dev.sh"
-
-# Build into the Elixir application's priv/static and serve it from Bandit.
-web-prod: web-build
-	cd server && MIX_ENV=prod mix run --no-halt
-
-web-build:
-	cd ui && bun install --frozen-lockfile --no-progress
-	cd ui && bun run build
-
-web-test:
-	cd ui && bun install --frozen-lockfile --no-progress
-	cd ui && bun run test
 
 # Attach an IEx shell to the running development daemon for live inspection.
 # The daemon's node name is written to <state>/node at launch.
@@ -61,9 +44,6 @@ help:
 	@echo "  make clean                  Remove generated release/build artifacts"
 	@echo "  make terminal               Run the Go terminal and its Mix backend"
 	@echo "                              BROOD_CWD=/other/project make terminal  # scope to another codebase"
-	@echo "  make web                    Run the Vite development UI at 127.0.0.1:3030"
-	@echo "  make web-prod               Build production React and serve it from Elixir"
-
 	@echo "  make repl                   Attach IEx to the running development daemon"
 	@echo "  make client-build           Build a development Go terminal"
 	@echo "  make install-dev            Build and symlink dev brood onto ~/.local/bin/brood"
@@ -74,7 +54,7 @@ help:
 	@echo "  make setup-e2e-linux        Test the shipped Linux binary in a clean container"
 	@echo "  make test                   Run all tests"
 
-client-build: web-build
+client-build:
 	cd client && go build -ldflags='-X main.version=$(BROOD_VERSION)-dev -X main.defaultServerDir=$(CURDIR)/server' -o brood ./cmd/brood
 
 # Install the development terminal onto ~/.local/bin/brood so typing `brood`
@@ -101,7 +81,7 @@ package: package-$(HOST_PACKAGE_TARGET)
 # linux-amd64 must embed a bookworm-or-older ERTS (glibc <= 2.36). Newer
 # Linux hosts dispatch into scripts/package-linux/Dockerfile instead of
 # shipping this machine's libc.
-package-linux-amd64: clean web-build
+package-linux-amd64: clean
 	@if [ "$(HOST_OS)" = "Linux" ] && [ "$(HOST_ARCH)" = "x86_64" ] \
 	    && [ -z "$(BROOD_FORCE_HOST_ERTS)" ] \
 	    && ! "$(CURDIR)/scripts/host-erts-bookworm-ok.sh"; then \
@@ -142,7 +122,7 @@ package-linux-amd64-native:
 	cd client && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags packaged -trimpath -ldflags='-s -w -X main.version=$(BROOD_VERSION)' -o ../dist/brood-linux-amd64 ./cmd/brood
 	@echo "Created dist/brood-linux-amd64"
 
-package-macos-arm64: clean web-build
+package-macos-arm64: clean
 	@command -v go >/dev/null || { echo "package builds require Go; install it with: brew install go"; exit 1; }
 	@command -v zig >/dev/null || { echo "package builds require Zig 0.16.0 (zig): 'brew install zig xz' on macOS, your distro's zig package on Linux, or the official tarball from https://ziglang.org/download/ unpacked onto PATH"; exit 1; }
 	@command -v xz >/dev/null || { echo "package builds require xz; install it with: brew install xz"; exit 1; }
@@ -153,7 +133,7 @@ package-macos-arm64: clean web-build
 	cd client && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags packaged -trimpath -ldflags='-s -w -X main.version=$(BROOD_VERSION)' -o ../dist/brood-darwin-arm64 ./cmd/brood
 	@echo "Created dist/brood-darwin-arm64"
 
-package-macos-amd64: clean web-build
+package-macos-amd64: clean
 	@command -v go >/dev/null || { echo "package builds require Go; install it with: brew install go"; exit 1; }
 	@command -v zig >/dev/null || { echo "package builds require Zig 0.16.0 (zig): 'brew install zig xz' on macOS, your distro's zig package on Linux, or the official tarball from https://ziglang.org/download/ unpacked onto PATH"; exit 1; }
 	@command -v xz >/dev/null || { echo "package builds require xz; install it with: brew install xz"; exit 1; }
@@ -168,7 +148,7 @@ setup-e2e-linux:
 	docker build --platform linux/$(DOCKER_ARCH) --tag brood-onboarding-linux --file test/onboarding/linux/Dockerfile .
 	docker run --rm --platform linux/$(DOCKER_ARCH) --env OPENAI_API_KEY=onboarding-test-key brood-onboarding-linux
 
-test: server-test client-test web-test publish-gate-test release-test workspaces-test
+test: server-test client-test publish-gate-test release-test workspaces-test
 
 workspaces-test:
 	bash test/workspaces/test.sh

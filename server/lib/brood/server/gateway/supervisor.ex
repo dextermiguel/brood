@@ -5,7 +5,7 @@ defmodule Brood.Server.Gateway.Supervisor do
 
   require Logger
 
-  alias Brood.Server.Gateway.{Router, Runtime, Vite}
+  alias Brood.Server.Gateway.{Router, Runtime}
 
   @local_port 3031
 
@@ -18,11 +18,6 @@ defmodule Brood.Server.Gateway.Supervisor do
     local_port = env_port("BROOD_WEB_PORT", @local_port)
     endpoint = "ws://127.0.0.1:#{local_port}/socket"
 
-    web_url =
-      if Brood.Server.Paths.dev_runtime?(),
-        do: "http://127.0.0.1:3030/",
-        else: "http://127.0.0.1:#{local_port}/"
-
     children =
       [
         bandit_child(
@@ -31,8 +26,8 @@ defmodule Brood.Server.Gateway.Supervisor do
           ip: :loopback,
           port: local_port
         ),
-        {Runtime, endpoint: endpoint, web_url: web_url}
-      ] ++ remote_children() ++ vite_children()
+        {Runtime, endpoint: endpoint}
+      ] ++ remote_children()
 
     Supervisor.init(children, strategy: :one_for_one)
   end
@@ -75,10 +70,6 @@ defmodule Brood.Server.Gateway.Supervisor do
        ] ++ bandit_options},
       id: id
     )
-  end
-
-  defp vite_children do
-    if Brood.Server.Paths.dev_runtime?(), do: [Vite], else: []
   end
 
   defp remote_transport(ip) do

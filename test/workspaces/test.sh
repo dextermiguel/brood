@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Behavioral check that this repo is a Bun workspace: root `bun install`
-# links ui/ and site/ and those packages can resolve
-# their own tools. Does not string-match package.json.
+# links site/ and that package can resolve
+# its own tools. Does not string-match package.json.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -30,8 +30,7 @@ fi
 
 listing="$(bun pm ls 2>/dev/null || true)"
 for workspace in \
-  "brood-site@workspace:site" \
-  "brood-ui@workspace:ui"
+  "brood-site@workspace:site"
 do
   if printf '%s\n' "$listing" | grep -F -q "$workspace"; then
     ok
@@ -53,9 +52,6 @@ resolve() {
   fi
 }
 
-resolve ui vite
-resolve ui react-markdown
-resolve ui remark-gfm
 resolve site astro
 
 if [[ "$fail" -ne 0 ]]; then

@@ -6,15 +6,6 @@ defmodule Brood.Server.Gateway.Router do
   alias Brood.Server.Gateway.Session
 
   plug(:put_security_headers)
-  plug(:serve_entrypoint)
-
-  plug(Plug.Static,
-    at: "/",
-    from: {:brood_server, "priv/static"},
-    gzip: false,
-    cache_control_for_etags: "public, max-age=31536000, immutable"
-  )
-
   plug(:match)
   plug(:dispatch)
 
@@ -67,10 +58,6 @@ defmodule Brood.Server.Gateway.Router do
     end
   end
 
-  get "/*path" do
-    serve_index(conn)
-  end
-
   match _ do
     send_resp(conn, 404, "not found\n")
   end
@@ -82,13 +69,6 @@ defmodule Brood.Server.Gateway.Router do
     |> put_resp_header("x-content-type-options", "nosniff")
     |> put_resp_header("x-frame-options", "DENY")
   end
-
-  defp serve_entrypoint(%{method: "GET", path_info: path} = conn, _options)
-       when path in [[], ["index.html"]] do
-    conn |> serve_index() |> halt()
-  end
-
-  defp serve_entrypoint(conn, _options), do: conn
 
   defp valid_origin?(conn) do
     case get_req_header(conn, "origin") do
@@ -120,19 +100,6 @@ defmodule Brood.Server.Gateway.Router do
   defp loopback_host?("127.0.0.1"), do: true
   defp loopback_host?("::1"), do: true
   defp loopback_host?(_host), do: false
-
-  defp serve_index(conn) do
-    path = Application.app_dir(:brood_server, "priv/static/index.html")
-
-    if File.regular?(path) do
-      conn
-      |> put_resp_header("cache-control", "no-store")
-      |> put_resp_content_type("text/html")
-      |> send_file(200, path)
-    else
-      send_resp(conn, 404, "Brood web UI is not built\n")
-    end
-  end
 
   defp content_security_policy do
     "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; " <>

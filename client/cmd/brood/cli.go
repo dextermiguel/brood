@@ -26,7 +26,6 @@ Usage:
                               Run one agent turn without opening the terminal
                               (` + "`brood exec --help`" + ` for flags). Default permission
                               mode is allow_all so CI cannot hang.
-  brood web                   Print the selected daemon's browser UI URL
   brood update                Install the latest release and restart the daemon (packaged builds)
   brood --help                Show this message
   brood --version             Print the terminal version
@@ -144,7 +143,6 @@ const (
 	commandUpdate
 	commandVersion
 	commandExec
-	commandWeb
 	commandMesh
 )
 
@@ -159,7 +157,6 @@ type command struct {
 	gateway      gatewayRequest
 	install      installRequest
 	exec         execRequest
-	web          webRequest
 	mesh         meshRequest
 	// local ignores a configured remote daemon for this run. It is the way
 	// back when a remote is unreachable, so it is accepted before ANY
@@ -293,12 +290,6 @@ func parseArgs(args []string) (command, error) {
 	case "mesh":
 		return parseMeshArgs(args[1:])
 
-	case "web":
-		if len(args) != 1 {
-			return command{}, fmt.Errorf("web takes no arguments")
-		}
-		return command{kind: commandWeb}, nil
-
 	case "update":
 		if len(args) != 1 {
 			return command{}, fmt.Errorf("update takes no arguments")
@@ -413,8 +404,6 @@ func runCommand(b *backend, parsed command) int {
 		return runUpdateCLI(b)
 	case commandExec:
 		return runExec(b, parsed.exec)
-	case commandWeb:
-		return runWeb(b, parsed.web)
 	case commandMesh:
 		// `mesh init` is handled before the backend starts (main.go); only
 		// `mesh status` needs a daemon.

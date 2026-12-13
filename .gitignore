@@ -11,9 +11,6 @@ erl_crash.dump
 
 # Node / frontend build output
 node_modules/
-ui/node_modules/
-ui/dist/
-/priv/static/
 
 # Packaged binaries and release build artifacts
 /dist/

@@ -18,7 +18,6 @@ type daemonRuntime struct {
 	ProtocolVersion int    `json:"protocol_version"`
 	ServerVersion   string `json:"server_version"`
 	Endpoint        string `json:"endpoint"`
-	WebURL          string `json:"web_url"`
 	StartedAt       string `json:"started_at"`
 }
 

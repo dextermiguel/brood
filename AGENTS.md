@@ -6,7 +6,6 @@ You're in the Brood Agent development repository helping improve the Brood Agent
 
 - `server/` — Elixir OTP server.
 - `client/` — Go terminal client.
-- `ui/` — TypeScript filenames use kebab-case, except React component modules (PascalCase). Organize modules and colocated tests by feature under `ui/src/`; shared test helpers live under `ui/src/test-support/`.
 - Transcripts use JSONL. The per-project change-attribution index is SQLite at `state_dir/projects/<id>/mutations.db` (via `exqlite`; no Ecto, no migration tooling).
 - System prompt assembly lives in `server/lib/brood/server/prompt.ex`:
   - `system/1` — reads `server/priv/prompts/system.md`
@@ -28,5 +27,3 @@ You're in the Brood Agent development repository helping improve the Brood Agent
 - Server formatting: `(cd server && mix format)`
 - Client tests: `(cd client && go test ./...)`
 - Clean Linux onboarding smoke test: `make setup-e2e-linux`
-- Browser UI: `make web` (Elixir supervises Vite at 127.0.0.1:3030; `/socket` proxies to Bandit on 3031)
-- Browser UI tests: `make web-test`

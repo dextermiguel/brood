@@ -18,23 +18,10 @@ defmodule Brood.Server.Gateway.Runtime do
   def init(options) do
     Process.flag(:trap_exit, true)
     endpoint = Keyword.fetch!(options, :endpoint)
-
-    web_url =
-      Keyword.get(
-        options,
-        :web_url,
-        endpoint
-        |> URI.parse()
-        |> Map.put(:scheme, "http")
-        |> Map.put(:path, "/")
-        |> URI.to_string()
-      )
-
     token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
 
     state = %{
       endpoint: endpoint,
-      web_url: web_url,
       instance_token: token,
       started_at: DateTime.utc_now() |> DateTime.to_iso8601()
     }
@@ -68,7 +55,6 @@ defmodule Brood.Server.Gateway.Runtime do
       protocol_version: @protocol_version,
       server_version: Brood.Server.Update.current_version(),
       endpoint: state.endpoint,
-      web_url: state.web_url,
       started_at: state.started_at
     }
 
