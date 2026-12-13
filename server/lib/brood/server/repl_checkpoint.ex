@@ -44,6 +44,17 @@ defmodule Brood.Server.ReplCheckpoint do
     _ -> {:error, :invalid_checkpoint}
   end
 
+  @doc false
+  def new_cache do
+    %{
+      entries: %{},
+      last_saved_names: nil,
+      last_declarations: nil,
+      last_dropped: [],
+      saved_once?: false
+    }
+  end
+
   def save(nil, _bindings, _declarations), do: {:ok, %{dropped: []}}
 
   # Returns {:ok, %{dropped: names}} so the caller can warn the agent about
@@ -51,60 +62,172 @@ defmodule Brood.Server.ReplCheckpoint do
   # only reporting them missing after the next restart.
   def save(agent_id, bindings, declarations)
       when is_binary(agent_id) and is_list(bindings) and is_list(declarations) do
-    # The name manifest is written first and independently of value encoding:
-    # a binding that cannot be encoded (or a checkpoint write that fails
-    # outright) must still leave a record that the name existed, so the next
-    # session can tell the agent which bindings did not survive.
-    _ = save_names(agent_id, bindings)
+    all_keys =
+      for {name, _value} <- bindings,
+          is_atom(name),
+          name not in @reserved_bindings,
+          do: name
 
-    # Smallest first, and encode only while the budget lasts. Two failures made
-    # this necessary, both observed on a live session that had accumulated a
-    # few multi-megabyte bindings: encoding ran on every successful eval and
-    # cost over a second of pure work each time, and the moment the result
-    # exceeded the cap the whole checkpoint was discarded - so one oversized
-    # binding silently cost the agent every other binding it held. Ordering by
-    # size keeps the greatest number of bindings and drops only the giants,
-    # and the running total means a binding too big to fit is never encoded.
-    {encoded_bindings, dropped, _budget} =
-      bindings
-      |> Enum.filter(fn
+    case save_incremental(agent_id, bindings, declarations, all_keys, [], new_cache()) do
+      {:ok, result, _cache} -> {:ok, result}
+      {:error, reason, _cache} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  def save_incremental(nil, _bindings, _declarations, _changed_keys, _removed_keys, cache),
+    do: {:ok, %{dropped: []}, cache}
+
+  # Incremental checkpoint persistence: re-encodes only bindings in `changed_keys`
+  # (or not yet present in `cache.entries`), reuses pre-encoded JSON fragments
+  # for unchanged bindings, and short-circuits completely when no persistable
+  # bindings or declarations changed since the previous successful save.
+  def save_incremental(
+        agent_id,
+        bindings,
+        declarations,
+        changed_keys,
+        removed_keys,
+        cache
+      )
+      when is_binary(agent_id) and is_list(bindings) and is_list(declarations) and
+             is_list(changed_keys) and is_list(removed_keys) and is_map(cache) do
+    persistable =
+      Enum.filter(bindings, fn
         {name, _value} -> is_atom(name) and name not in @reserved_bindings
         _entry -> false
       end)
-      |> Enum.sort_by(fn {_name, value} -> term_size(value) end)
-      |> Enum.reduce({[], [], @max_file_bytes - @envelope_bytes}, fn {name, value},
-                                                                     {kept, dropped, budget} ->
-        name = Atom.to_string(name)
 
-        with true <- term_size(value) <= budget,
-             {:ok, encoded} <- encode_value(value, 0),
-             entry = %{"name" => name, "value" => encoded},
-             entry_bytes = entry_size(entry),
-             true <- entry_bytes <= budget do
-          {[entry | kept], dropped, budget - entry_bytes}
-        else
-          _ -> {kept, [name | dropped], budget}
-        end
-      end)
+    declarations = Enum.filter(declarations, &is_binary/1)
 
-    checkpoint = %{
-      "version" => @version,
-      "elixir_version" => System.version(),
-      "otp_release" => System.otp_release(),
-      "bindings" => Enum.reverse(encoded_bindings),
-      "declarations" => Enum.filter(declarations, &is_binary/1)
-    }
+    changed_set =
+      changed_keys
+      |> Enum.filter(&(is_atom(&1) and &1 not in @reserved_bindings))
+      |> MapSet.new()
 
-    encoded = Jason.encode!(checkpoint)
+    removed_set =
+      removed_keys
+      |> Enum.filter(&(is_atom(&1) and &1 not in @reserved_bindings))
+      |> MapSet.new()
 
-    dropped = dropped |> Enum.uniq() |> Enum.sort()
+    present_keys = MapSet.new(persistable, fn {name, _} -> name end)
 
-    if byte_size(encoded) > @max_file_bytes do
-      {:error, :checkpoint_too_large}
+    missing_from_cache? =
+      Enum.any?(persistable, fn {name, _} -> not Map.has_key?(cache.entries, name) end)
+
+    unchanged? =
+      cache.saved_once? and
+        MapSet.size(changed_set) == 0 and
+        MapSet.size(removed_set) == 0 and
+        not missing_from_cache? and
+        declarations == cache.last_declarations
+
+    if unchanged? do
+      {:ok, %{dropped: cache.last_dropped}, cache}
     else
-      case atomic_write(path(agent_id), encoded) do
-        :ok -> {:ok, %{dropped: dropped}}
-        other -> other
+      names = Enum.map(persistable, fn {name, _} -> Atom.to_string(name) end)
+
+      # The name manifest is written first and independently of value encoding
+      # whenever the set/order of binding names changed.
+      next_saved_names =
+        if names != cache.last_saved_names do
+          case save_names_list(agent_id, names) do
+            :ok -> names
+            _ -> cache.last_saved_names
+          end
+        else
+          cache.last_saved_names
+        end
+
+      max_payload = @max_file_bytes - @envelope_bytes
+
+      # Drop removed or no-longer-present entries, then ensure every persistable
+      # binding has a cached `{term_size, status}` entry without re-encoding
+      # unchanged bindings.
+      pruned_entries =
+        cache.entries
+        |> Map.drop(MapSet.to_list(removed_set))
+        |> Map.take(MapSet.to_list(present_keys))
+
+      entries =
+        Enum.reduce(persistable, pruned_entries, fn {name, value}, acc ->
+          if MapSet.member?(changed_set, name) or not Map.has_key?(acc, name) do
+            Map.put(acc, name, build_cache_entry(name, value, max_payload))
+          else
+            acc
+          end
+        end)
+
+      # Smallest first, packing pre-encoded JSON fragments while budget lasts.
+      {encoded_fragments, dropped, _budget} =
+        persistable
+        |> Enum.map(fn {name, _value} -> {name, Map.fetch!(entries, name)} end)
+        |> Enum.sort_by(fn {_name, entry} -> entry.term_size end)
+        |> Enum.reduce({[], [], max_payload}, fn {name, entry}, {kept, dropped, budget} ->
+          name_str = Atom.to_string(name)
+
+          case entry do
+            %{term_size: ts, status: {:ok, raw_json, entry_bytes}}
+            when ts <= budget and entry_bytes <= budget ->
+              {[Jason.Fragment.new(raw_json) | kept], dropped, budget - entry_bytes}
+
+            _ ->
+              {kept, [name_str | dropped], budget}
+          end
+        end)
+
+      checkpoint = %{
+        "version" => @version,
+        "elixir_version" => System.version(),
+        "otp_release" => System.otp_release(),
+        "bindings" => Enum.reverse(encoded_fragments),
+        "declarations" => declarations
+      }
+
+      encoded = Jason.encode!(checkpoint)
+      dropped = dropped |> Enum.uniq() |> Enum.sort()
+
+      if byte_size(encoded) > @max_file_bytes do
+        {:error, :checkpoint_too_large,
+         %{cache | entries: entries, last_saved_names: next_saved_names, saved_once?: false}}
+      else
+        case atomic_write(path(agent_id), encoded) do
+          :ok ->
+            next_cache = %{
+              entries: entries,
+              last_saved_names: next_saved_names,
+              last_declarations: declarations,
+              last_dropped: dropped,
+              saved_once?: true
+            }
+
+            {:ok, %{dropped: dropped}, next_cache}
+
+          {:error, reason} ->
+            {:error, reason,
+             %{cache | entries: entries, last_saved_names: next_saved_names, saved_once?: false}}
+        end
+      end
+    end
+  end
+
+  defp build_cache_entry(name, value, max_payload) do
+    ts = term_size(value)
+
+    if ts > max_payload do
+      %{term_size: ts, status: :too_large}
+    else
+      case encode_value(value, 0) do
+        {:ok, encoded} ->
+          try do
+            raw_json = Jason.encode!(%{"name" => Atom.to_string(name), "value" => encoded})
+            %{term_size: ts, status: {:ok, raw_json, byte_size(raw_json)}}
+          rescue
+            _ -> %{term_size: ts, status: :unencodable}
+          end
+
+        :error ->
+          %{term_size: ts, status: :unencodable}
       end
     end
   end
@@ -118,12 +241,6 @@ defmodule Brood.Server.ReplCheckpoint do
     _ -> 0
   catch
     _, _ -> 0
-  end
-
-  defp entry_size(entry) do
-    entry |> Jason.encode!() |> byte_size()
-  rescue
-    _ -> @max_file_bytes
   end
 
   def clear(nil), do: :ok
@@ -158,13 +275,7 @@ defmodule Brood.Server.ReplCheckpoint do
     _ -> []
   end
 
-  defp save_names(agent_id, bindings) do
-    names =
-      for {name, _value} <- bindings,
-          is_atom(name),
-          name not in @reserved_bindings,
-          do: Atom.to_string(name)
-
+  defp save_names_list(agent_id, names) do
     atomic_write(names_path(agent_id), Jason.encode!(%{"version" => @version, "names" => names}))
   rescue
     _ -> :error

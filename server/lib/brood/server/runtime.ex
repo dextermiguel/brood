@@ -8,6 +8,7 @@ defmodule Brood.Server.Runtime do
   """
 
   alias Brood.Server.{
+    ControlledWrite,
     Paths,
     Permission,
     ProjectFiles,
@@ -29,6 +30,29 @@ defmodule Brood.Server.Runtime do
     with {:ok, relative_path} <- project_relative_path(path, root) do
       ProjectFiles.read(root, relative_path)
     end
+  end
+
+  @doc false
+  def warm_reads(paths) when is_list(paths) do
+    root = Paths.agent_project_root(whoami())
+
+    rel_paths =
+      Enum.flat_map(paths, fn
+        path when is_binary(path) ->
+          case project_relative_path(path, root) do
+            {:ok, rel} -> [rel]
+            _ -> []
+          end
+
+        _ ->
+          []
+      end)
+
+    if rel_paths != [] do
+      ProjectFiles.warm_read_cache(root, rel_paths)
+    end
+
+    :ok
   end
 
   defp project_relative_path(path, root) when is_binary(root) and root != "" do
@@ -63,6 +87,7 @@ defmodule Brood.Server.Runtime do
 
         true ->
           updated = String.replace(source, needle, replacement, global: global?)
+          ControlledWrite.record_preimage(path, follow_leaf: true, known_bytes: source)
 
           case File.write(path, updated) do
             :ok -> {:ok, %{path: path, replaced: if(global?, do: occurrences, else: 1)}}

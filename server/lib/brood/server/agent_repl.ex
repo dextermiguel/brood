@@ -14,6 +14,7 @@ defmodule Brood.Server.AgentRepl do
   alias Brood.Server.{
     AgentMetadata,
     BackgroundJobs,
+    ControlledWrite,
     DangerClassifier,
     Paths,
     Permission,
@@ -137,8 +138,8 @@ defmodule Brood.Server.AgentRepl do
       restore_checkpoint(checkpoint_agent_id, seed_binding(agent_id))
 
     binding = refresh_kernel_bindings(binding, agent_id)
-
     lost_bindings = lost_bindings(checkpoint_agent_id, binding)
+    unsafe_bindings = initial_unsafe_bindings(binding)
 
     {:ok,
      %{
@@ -161,9 +162,10 @@ defmodule Brood.Server.AgentRepl do
        env: env,
        declarations: declarations,
        checkpoint?: checkpoint?,
+       checkpoint_cache: ReplCheckpoint.new_cache(),
        detached: %{},
        eval_timeout: Keyword.get(options, :eval_timeout, @eval_timeout),
-       unsafe_fun_bindings: false,
+       unsafe_bindings: unsafe_bindings,
        permission_mode: permission_mode(options, agent_id),
        request: Keyword.get(options, :request)
      }}
@@ -184,6 +186,7 @@ defmodule Brood.Server.AgentRepl do
                           :todo_complete,
                           :todo_remove,
                           :todo_clear,
+                          :todo_write,
                           :skills,
                           :templates,
                           :template,
@@ -194,7 +197,14 @@ defmodule Brood.Server.AgentRepl do
                           :secrets,
                           :repl_failures,
                           :job_output,
-                          :mcp_reload
+                          :mcp_reload,
+                          :background_jobs,
+                          :bindings,
+                          :attribution,
+                          :who_touched,
+                          :mutations_since,
+                          :search,
+                          :see
                         ])
 
   @safe_read_file_funs MapSet.new([
@@ -249,7 +259,8 @@ defmodule Brood.Server.AgentRepl do
                        Range,
                        URI,
                        Regex,
-                       Version
+                       Version,
+                       File.Stat
                      ])
 
   # Note: `:<-` is intentionally omitted so `for ... into:` (which can write to
@@ -342,6 +353,8 @@ defmodule Brood.Server.AgentRepl do
                      :update_in,
                      :get_and_update_in,
                      :pop_in,
+                     :then,
+                     :tap,
                      :self,
                      :node,
                      :sigil_s,
@@ -423,108 +436,276 @@ defmodule Brood.Server.AgentRepl do
                              :put_in,
                              :update_in,
                              :get_and_update_in,
-                             :pop_in
+                             :pop_in,
+                             :then,
+                             :tap
                            ])
 
-  defp read_only_eval?(source, state) do
-    not Map.get(state, :unsafe_fun_bindings, false) and
-      default_env_only?(Map.get(state, :env)) and
-      side_effect_free?(source)
-  end
+  # Source-sensitive, per-eval 3-way AST classifier:
+  #   - {:read_only, quoted} — provably cannot mutate project worktree; bypasses
+  #     WorktreeLock and WorktreeStats completely.
+  #   - {:controlled_writes, quoted, rewritten} — only read-only ops plus
+  #     direct controlled writes (`Brood.edit`, `File.write/write!`, `File.rm/rm!`,
+  #     `File.mkdir_p/mkdir_p!`). Acquires WorktreeLock for concurrency isolation
+  #     with full-tracking peers, but skips repo-wide `git status` and tracks
+  #     exact pre/post images via `ControlledWrite`.
+  #   - {:full_tracking, quoted | nil} — fail-closed default for arbitrary code,
+  #     `Brood.sh`, dynamic dispatch, referenced unsafe bindings, or non-Kernel
+  #     imported calls.
+  defp classify_eval(source, state) when is_binary(source) do
+    case Code.string_to_quoted(source, file: "brood_agent_repl") do
+      {:ok, quoted} ->
+        env = Map.get(state, :env)
+        unsafe_bindings = Map.get(state, :unsafe_bindings, MapSet.new())
 
-  defp default_env_only?(%Macro.Env{functions: fns, macros: macros, aliases: aliases}) do
-    aliases == [] and
-      Enum.all?(fns, fn {mod, _} -> mod == Kernel end) and
-      Enum.all?(macros, fn {mod, _} -> mod in [Kernel, Kernel.SpecialForms] end)
-  end
+        if pure_standalone_alias?(quoted) do
+          {:read_only, quoted}
+        else
+          ctx = %{env: env, unsafe_bindings: unsafe_bindings}
 
-  defp default_env_only?(_), do: false
+          case classify_ast(quoted, ctx, 0) do
+            {:ok, mode, has_dyn_dot?, has_mod_atom?, rewritten} ->
+              if has_dyn_dot? and has_mod_atom? do
+                {:full_tracking, quoted}
+              else
+                case mode do
+                  :read_only -> {:read_only, quoted}
+                  :controlled_writes -> {:controlled_writes, quoted, rewritten}
+                end
+              end
 
-  defp side_effect_free?(source) when is_binary(source) do
-    case Code.string_to_quoted(source) do
-      {:ok, ast} -> safe_ast?(ast)
-      _ -> false
+            :unsafe ->
+              {:full_tracking, quoted}
+          end
+        end
+
+      _ ->
+        {:full_tracking, nil}
     end
   end
 
-  defp side_effect_free?(_), do: false
+  defp classify_eval(_source, _state), do: {:full_tracking, nil}
 
-  # Strict fail-closed AST check for bypassing WorktreeLock / WorktreeStats.
-  # Unlike DangerClassifier.review/1 (which governs approval), any unrecognised
-  # call, struct literal, or dynamic dispatch returns false so mutating evals
-  # always take the worktree lock and attribute changes.
-  defp safe_ast?({:%, _meta, [mod_ast, {:%{}, _, kvs}]}) do
-    case resolve_module_alias(mod_ast) do
-      {:ok, mod} -> MapSet.member?(@safe_data_structs, mod) and safe_ast_list?(kvs)
-      :error -> false
+  # A standalone `alias Foo.Bar` or `alias Foo, as: F` has zero runtime disk
+  # effects. Combined expressions (`alias File, as: F; F.write!(...)`) do not
+  # match here and stay fail-closed for that eval.
+  defp pure_standalone_alias?({:alias, _meta, [target]}), do: alias_target_ast?(target)
+
+  defp pure_standalone_alias?({:alias, _meta, [target, opts]}) when is_list(opts) do
+    alias_target_ast?(target) and
+      Enum.all?(opts, fn
+        {:as, as_ast} -> alias_target_ast?(as_ast)
+        {:warn, warn} when is_boolean(warn) -> true
+        _ -> false
+      end)
+  end
+
+  defp pure_standalone_alias?(_), do: false
+
+  defp alias_target_ast?({:__aliases__, _, parts}) when is_list(parts) and parts != [] do
+    Enum.all?(parts, &is_atom/1)
+  end
+
+  defp alias_target_ast?({{:., _, [base, :{}]}, _, parts}) when is_list(parts) do
+    alias_target_ast?(base) and Enum.all?(parts, &alias_target_ast?/1)
+  end
+
+  defp alias_target_ast?(_), do: false
+
+  # Pipe operator `lhs |> rhs`: rhs receives 1 implicit leading argument.
+  defp classify_ast({:|>, meta, [lhs, rhs]}, ctx, extra_arity) do
+    with {:ok, m1, d1, a1, rw_lhs} <- classify_ast(lhs, ctx, extra_arity),
+         {:ok, m2, d2, a2, rw_rhs} <- classify_ast(rhs, ctx, 1) do
+      {:ok, merge_mode(m1, m2), d1 or d2, a1 or a2, {:|>, meta, [rw_lhs, rw_rhs]}}
     end
   end
 
-  defp safe_ast?({:%, _, _}), do: false
-
-  # Reject map literals forging `:__struct__` keys (prevents Access/protocol
-  # dispatch to arbitrary modules via forged struct maps).
-  defp safe_ast?({:%{}, _meta, kvs}) when is_list(kvs) do
-    not has_struct_key?(kvs) and safe_ast_list?(kvs)
+  # Strict fail-closed struct literal check.
+  defp classify_ast({:%, meta, [mod_ast, {:%{}, map_meta, kvs}]}, ctx, 0) do
+    with {:ok, mod} <- resolve_module_alias(mod_ast, ctx.env),
+         true <- MapSet.member?(@safe_data_structs, mod),
+         {:ok, mode, d, a, rw_kvs} <- classify_ast_list(kvs, ctx) do
+      {:ok, mode, d, a, {:%, meta, [mod_ast, {:%{}, map_meta, rw_kvs}]}}
+    else
+      _ -> :unsafe
+    end
   end
 
-  # Function captures `&Mod.fun/arity` and `&local/arity` must resolve to an
-  # allowlisted module/function rather than falling into the map-field branch.
-  defp safe_ast?({:&, _meta, [{:/, _, [{{:., _, [target, fun]}, _, []}, arity]}]})
+  defp classify_ast({:%, _, _}, _ctx, _extra_arity), do: :unsafe
+
+  # Reject map literals forging `:__struct__` keys.
+  defp classify_ast({:%{}, meta, kvs}, ctx, 0) when is_list(kvs) do
+    if has_struct_key?(kvs) do
+      :unsafe
+    else
+      with {:ok, mode, d, a, rw_kvs} <- classify_ast_list(kvs, ctx) do
+        {:ok, mode, d, a, {:%{}, meta, rw_kvs}}
+      end
+    end
+  end
+
+  # Function captures `&Mod.fun/arity` and `&local/arity` fail closed unless
+  # the target resolves to a read-only allowlisted function (never write funs).
+  defp classify_ast(
+         {:&, _meta, [{:/, _, [{{:., _, [target, fun]}, _, []}, arity]}]} = ast,
+         ctx,
+         0
+       )
        when is_atom(fun) and is_integer(arity) and arity >= 0 do
-    case resolve_module_alias(target) do
-      {:ok, mod} -> safe_remote_call?(mod, fun, arity)
-      :error -> false
-    end
-  end
-
-  defp safe_ast?({:&, _meta, [{:/, _, [{fun, _, ctx}, arity]}]})
-       when is_atom(fun) and is_atom(ctx) and is_integer(arity) and arity >= 0 do
-    MapSet.member?(@safe_local_funs, fun)
-  end
-
-  defp safe_ast?({:&, _meta, [{:/, _, _}]}), do: false
-
-  # Anonymous calls `f.(args)` are safe only when `read_only_eval?` has already
-  # verified `unsafe_fun_bindings == false` (no closures/devices/module atoms from
-  # non-read-only evals exist in bindings) and both `callee` and `args` are safe AST.
-  defp safe_ast?({{:., _, [callee]}, _, args}) when is_list(args),
-    do: safe_ast?(callee) and safe_ast_list?(args)
-
-  # Remote call `Mod.fun(args)` or map field access `map.key` (0-arg with no_parens).
-  defp safe_ast?({{:., dot_meta, [target, fun]}, call_meta, args})
-       when is_atom(fun) and is_list(args) do
-    case resolve_module_alias(target) do
+    case resolve_module_alias(target, ctx.env) do
       {:ok, mod} ->
-        safe_remote_call?(mod, fun, length(args)) and safe_ast_list?(args)
+        if classify_remote_call(mod, fun, arity) == :read_only,
+          do: {:ok, :read_only, false, false, ast},
+          else: :unsafe
 
       :error ->
-        # Map field access `expr.field` parses as 0-arg dot call with `no_parens: true`.
-        args == [] and
-          (Keyword.get(call_meta, :no_parens, false) or Keyword.get(dot_meta, :no_parens, false)) and
-          safe_ast?(target)
+        :unsafe
+    end
+  end
+
+  defp classify_ast({:&, _meta, [{:/, _, [{fun, _, var_ctx}, arity]}]} = ast, ctx, 0)
+       when is_atom(fun) and is_atom(var_ctx) and is_integer(arity) and arity >= 0 do
+    if not imported_non_kernel?(ctx.env, fun, arity) and MapSet.member?(@safe_local_funs, fun) do
+      {:ok, :read_only, false, false, ast}
+    else
+      :unsafe
+    end
+  end
+
+  defp classify_ast({:&, _meta, [{:/, _, _}]}, _ctx, _extra_arity), do: :unsafe
+
+  # Anonymous calls `f.(args)` are safe when both callee and args are safe AST
+  # (and callee references no variable in `ctx.unsafe_bindings`).
+  defp classify_ast({{:., dot_meta, [callee]}, call_meta, args}, ctx, _extra_arity)
+       when is_list(args) do
+    with {:ok, m1, d1, a1, rw_callee} <- classify_ast(callee, ctx, 0),
+         {:ok, m2, d2, a2, rw_args} <- classify_ast_list(args, ctx) do
+      {:ok, merge_mode(m1, m2), d1 or d2, a1 or a2,
+       {{:., dot_meta, [rw_callee]}, call_meta, rw_args}}
+    end
+  end
+
+  # Remote call `Mod.fun(args)` (resolving aliases from `ctx.env`) or map field
+  # access `expr.field` (0-arg with `no_parens: true`).
+  defp classify_ast({{:., dot_meta, [target, fun]}, call_meta, args}, ctx, extra_arity)
+       when is_atom(fun) and is_list(args) do
+    case resolve_module_alias(target, ctx.env) do
+      {:ok, mod} ->
+        total_arity = length(args) + extra_arity
+
+        case classify_remote_call(mod, fun, total_arity) do
+          :read_only ->
+            with {:ok, m, d, a, rw_args} <- classify_ast_list(args, ctx) do
+              {:ok, m, d, a, {{:., dot_meta, [target, fun]}, call_meta, rw_args}}
+            end
+
+          {:controlled_write, cw_fun} ->
+            with {:ok, _m, d, a, rw_args} <- classify_ast_list(args, ctx) do
+              {:ok, :controlled_writes, d, a,
+               {{:., dot_meta, [ControlledWrite, cw_fun]}, call_meta, rw_args}}
+            end
+
+          :unsafe ->
+            :unsafe
+        end
+
+      :error ->
+        if extra_arity == 0 and args == [] and
+             (Keyword.get(call_meta, :no_parens, false) or
+                Keyword.get(dot_meta, :no_parens, false)) do
+          with {:ok, m, _d, a, rw_target} <- classify_ast(target, ctx, 0) do
+            {:ok, m, true, a, {{:., dot_meta, [rw_target, fun]}, call_meta, []}}
+          end
+        else
+          :unsafe
+        end
     end
   end
 
   # Local call or special form `name(args)`
-  defp safe_ast?({name, _meta, args}) when is_atom(name) and is_list(args) do
-    MapSet.member?(@safe_local_funs, name) and safe_ast_list?(args)
+  defp classify_ast({name, meta, args}, ctx, extra_arity)
+       when is_atom(name) and is_list(args) do
+    total_arity = length(args) + extra_arity
+
+    cond do
+      imported_non_kernel?(ctx.env, name, total_arity) ->
+        :unsafe
+
+      MapSet.member?(@safe_local_funs, name) ->
+        with {:ok, m, d, a, rw_args} <- classify_ast_list(args, ctx) do
+          {:ok, m, d, a, {name, meta, rw_args}}
+        end
+
+      true ->
+        :unsafe
+    end
   end
 
-  # Local variable reference `{var, meta, context}`
-  defp safe_ast?({var, _meta, ctx}) when is_atom(var) and is_atom(ctx), do: true
+  # Variable reference `{var, meta, context}` — only fail closed if THIS
+  # variable is in `ctx.unsafe_bindings` or matches a 0-arity non-Kernel import.
+  defp classify_ast({var, _meta, var_ctx} = ast, ctx, 0)
+       when is_atom(var) and is_atom(var_ctx) do
+    if MapSet.member?(ctx.unsafe_bindings, var) or imported_non_kernel?(ctx.env, var, 0) do
+      :unsafe
+    else
+      {:ok, :read_only, false, false, ast}
+    end
+  end
 
   # 2-tuple (e.g. keyword pair or map entry in AST)
-  defp safe_ast?({a, b}), do: safe_ast?(a) and safe_ast?(b)
+  defp classify_ast({a, b}, ctx, 0) do
+    with {:ok, m1, d1, a1, rw_a} <- classify_ast(a, ctx, 0),
+         {:ok, m2, d2, a2, rw_b} <- classify_ast(b, ctx, 0) do
+      {:ok, merge_mode(m1, m2), d1 or d2, a1 or a2, {rw_a, rw_b}}
+    end
+  end
 
   # Proper or improper list in AST
-  defp safe_ast?(list) when is_list(list), do: safe_ast_list?(list)
+  defp classify_ast(list, ctx, 0) when is_list(list), do: classify_ast_list(list, ctx)
 
-  # Literals: reject standalone module atoms (e.g. `:init`, `:file`, `:"Elixir.File"`)
-  # so a module atom cannot be bound and invoked via `x.fun` map-field syntax.
-  defp safe_ast?(lit) when is_atom(lit), do: not module_atom?(lit)
-  defp safe_ast?(lit) when is_number(lit) or is_binary(lit), do: true
-  defp safe_ast?(_), do: false
+  # Literals: allow module-named atoms (like `:c`, `:file`, `:code`) when the
+  # expression has no dynamic dot access; top-level fails closed if both appear.
+  defp classify_ast(lit, _ctx, 0) when is_atom(lit),
+    do: {:ok, :read_only, false, module_atom?(lit), lit}
+
+  defp classify_ast(lit, _ctx, 0) when is_number(lit) or is_binary(lit),
+    do: {:ok, :read_only, false, false, lit}
+
+  defp classify_ast(_other, _ctx, _extra_arity), do: :unsafe
+
+  defp classify_ast_list([], _ctx), do: {:ok, :read_only, false, false, []}
+
+  defp classify_ast_list([h | t], ctx) do
+    with {:ok, m1, d1, a1, rw_h} <- classify_ast(h, ctx, 0),
+         {:ok, m2, d2, a2, rw_t} <- classify_ast_list(t, ctx) do
+      {:ok, merge_mode(m1, m2), d1 or d2, a1 or a2, [rw_h | rw_t]}
+    end
+  end
+
+  defp classify_ast_list(improper, ctx), do: classify_ast(improper, ctx, 0)
+
+  defp merge_mode(:controlled_writes, _), do: :controlled_writes
+  defp merge_mode(_, :controlled_writes), do: :controlled_writes
+  defp merge_mode(:read_only, :read_only), do: :read_only
+
+  defp imported_non_kernel?(%Macro.Env{functions: fns, macros: macros}, name, arity) do
+    macro_conflict? =
+      Enum.any?(macros, fn
+        {mod, _} when mod in [Kernel, Kernel.SpecialForms] ->
+          false
+
+        {_mod, list} ->
+          Enum.any?(list, fn {m_name, _m_arity} -> m_name == name end)
+      end)
+
+    macro_conflict? or
+      Enum.any?(fns, fn
+        {Kernel, _} -> false
+        {_mod, list} -> {name, arity} in list
+      end)
+  end
+
+  defp imported_non_kernel?(_, _name, _arity), do: true
 
   defp has_struct_key?(kvs) do
     Enum.any?(kvs, fn
@@ -541,83 +722,244 @@ defmodule Brood.Server.AgentRepl do
     :erlang.module_loaded(atom) or :code.which(atom) != :non_existing
   end
 
-  defp safe_ast_list?([]), do: true
-  defp safe_ast_list?([h | t]), do: safe_ast?(h) and safe_ast_list?(t)
-  defp safe_ast_list?(improper), do: safe_ast?(improper)
-
-  defp resolve_module_alias({:__aliases__, _, parts}) when is_list(parts) do
+  defp resolve_module_alias({:__aliases__, _, parts}, env) when is_list(parts) and parts != [] do
     if Enum.all?(parts, &is_atom/1) do
-      {:ok, Module.concat(parts)}
+      case parts do
+        [:"Elixir" | rest] when rest != [] ->
+          {:ok, Module.concat(rest)}
+
+        [first | rest] ->
+          first_mod = Module.concat([first])
+          aliases = if match?(%Macro.Env{}, env), do: env.aliases, else: []
+
+          case List.keyfind(aliases, first_mod, 0) do
+            {^first_mod, target} -> {:ok, Module.concat([target | rest])}
+            nil -> {:ok, Module.concat(parts)}
+          end
+      end
     else
       :error
     end
   end
 
-  defp resolve_module_alias(mod) when is_atom(mod) and not is_nil(mod), do: {:ok, mod}
-  defp resolve_module_alias(_), do: :error
+  defp resolve_module_alias(mod, _env) when is_atom(mod) and not is_nil(mod), do: {:ok, mod}
+  defp resolve_module_alias(_, _env), do: :error
 
-  defp safe_remote_call?(Brood, :mcp, 0), do: true
-  defp safe_remote_call?(Brood, fun, _arity), do: MapSet.member?(@safe_read_brood_funs, fun)
-  defp safe_remote_call?(File, fun, _arity), do: MapSet.member?(@safe_read_file_funs, fun)
-  defp safe_remote_call?(Enum, :into, _arity), do: false
-  defp safe_remote_call?(Enum, _fun, _arity), do: true
-  defp safe_remote_call?(Stream, fun, _arity), do: fun not in [:into, :run]
-  defp safe_remote_call?(IO, :puts, 1), do: true
-  defp safe_remote_call?(IO, :write, 1), do: true
-  defp safe_remote_call?(IO, :inspect, arity) when arity in [1, 2], do: true
-  defp safe_remote_call?(Kernel, fun, _arity), do: MapSet.member?(@safe_kernel_remote_funs, fun)
-  defp safe_remote_call?(String, fun, _arity) when fun in [:to_atom, :to_existing_atom], do: false
-  defp safe_remote_call?(List, fun, _arity) when fun in [:to_atom, :to_existing_atom], do: false
-  defp safe_remote_call?(Jason, fun, arity) when fun in [:decode, :decode!], do: arity == 1
-  defp safe_remote_call?(Access, :get, 2), do: true
-  defp safe_remote_call?(mod, _fun, _arity), do: MapSet.member?(@safe_pure_modules, mod)
+  # Controlled write calls (intercepted by ControlledWrite without `git status`).
+  defp classify_remote_call(Brood, :edit, arity) when arity in [3, 4],
+    do: {:controlled_write, :brood_edit}
 
-  defp next_unsafe_fun_bindings(prev_unsafe?, read_only?, binding) do
-    has_unsafe? =
-      try do
-        Enum.any?(binding, fn {_k, v} -> contains_unsafe_val?(v, 0) end)
-      rescue
-        _ -> true
+  defp classify_remote_call(File, :write, arity) when arity in [2, 3],
+    do: {:controlled_write, :file_write}
+
+  defp classify_remote_call(File, :write!, arity) when arity in [2, 3],
+    do: {:controlled_write, :file_write!}
+
+  defp classify_remote_call(File, :rm, 1), do: {:controlled_write, :file_rm}
+  defp classify_remote_call(File, :rm!, 1), do: {:controlled_write, :file_rm!}
+  defp classify_remote_call(File, :mkdir_p, 1), do: {:controlled_write, :file_mkdir_p}
+  defp classify_remote_call(File, :mkdir_p!, 1), do: {:controlled_write, :file_mkdir_p!}
+
+  # Read-only allowlisted remote calls.
+  defp classify_remote_call(Brood, :mcp, 0), do: :read_only
+
+  defp classify_remote_call(Brood, fun, _arity) do
+    if MapSet.member?(@safe_read_brood_funs, fun), do: :read_only, else: :unsafe
+  end
+
+  defp classify_remote_call(File, fun, _arity) do
+    if MapSet.member?(@safe_read_file_funs, fun), do: :read_only, else: :unsafe
+  end
+
+  defp classify_remote_call(System, fun, arity) do
+    if safe_system_call?(fun, arity), do: :read_only, else: :unsafe
+  end
+
+  defp classify_remote_call(:erlang, fun, arity) do
+    if safe_erlang_call?(fun, arity), do: :read_only, else: :unsafe
+  end
+
+  defp classify_remote_call(:crypto, :hash, 2), do: :read_only
+  defp classify_remote_call(:crypto, :strong_rand_bytes, 1), do: :read_only
+  defp classify_remote_call(Atom, fun, 1) when fun in [:to_string, :to_charlist], do: :read_only
+  defp classify_remote_call(Calendar, :strftime, arity) when arity in [2, 3], do: :read_only
+  defp classify_remote_call(Enum, :into, _arity), do: :unsafe
+  defp classify_remote_call(Enum, _fun, _arity), do: :read_only
+
+  defp classify_remote_call(Stream, fun, _arity) do
+    if fun in [:into, :run], do: :unsafe, else: :read_only
+  end
+
+  defp classify_remote_call(IO, :puts, 1), do: :read_only
+  defp classify_remote_call(IO, :write, 1), do: :read_only
+  defp classify_remote_call(IO, :inspect, arity) when arity in [1, 2], do: :read_only
+
+  defp classify_remote_call(Kernel, fun, _arity) do
+    if MapSet.member?(@safe_kernel_remote_funs, fun), do: :read_only, else: :unsafe
+  end
+
+  defp classify_remote_call(String, fun, _arity) when fun in [:to_atom, :to_existing_atom],
+    do: :unsafe
+
+  defp classify_remote_call(List, fun, _arity) when fun in [:to_atom, :to_existing_atom],
+    do: :unsafe
+
+  defp classify_remote_call(Jason, fun, arity) when fun in [:decode, :decode!] do
+    if arity == 1, do: :read_only, else: :unsafe
+  end
+
+  defp classify_remote_call(Access, :get, 2), do: :read_only
+
+  defp classify_remote_call(mod, _fun, _arity) do
+    if MapSet.member?(@safe_pure_modules, mod), do: :read_only, else: :unsafe
+  end
+
+  defp safe_system_call?(fun, arity)
+       when fun in [:monotonic_time, :system_time, :os_time, :time_offset, :unique_integer] and
+              arity in [0, 1],
+       do: true
+
+  defp safe_system_call?(:convert_time_unit, 3), do: true
+  defp safe_system_call?(:get_env, arity) when arity in [0, 1, 2], do: true
+  defp safe_system_call?(fun, 1) when fun in [:fetch_env, :fetch_env!], do: true
+
+  defp safe_system_call?(fun, 0)
+       when fun in [
+              :version,
+              :otp_release,
+              :schedulers_online,
+              :schedulers,
+              :endianness,
+              :tmp_dir,
+              :tmp_dir!,
+              :user_home,
+              :user_home!
+            ],
+       do: true
+
+  defp safe_system_call?(_fun, _arity), do: false
+
+  defp safe_erlang_call?(fun, arity)
+       when fun in [:monotonic_time, :system_time] and arity in [0, 1],
+       do: true
+
+  defp safe_erlang_call?(fun, arity)
+       when fun in [:phash2, :term_to_binary] and arity in [1, 2],
+       do: true
+
+  defp safe_erlang_call?(fun, 1) when fun in [:external_size, :byte_size, :bit_size], do: true
+  defp safe_erlang_call?(_fun, _arity), do: false
+
+  defp initial_unsafe_bindings(binding) do
+    Enum.reduce(binding, MapSet.new(), fn {k, v}, acc ->
+      if is_atom(k) and safe_check(&contains_unsafe_val?/2, v) do
+        MapSet.put(acc, k)
+      else
+        acc
       end
+    end)
+  end
 
-    cond do
-      not has_unsafe? -> false
-      not read_only? -> true
-      true -> prev_unsafe?
+  # Incremental per-binding safety update: inspects ONLY keys actually created
+  # or rebound during this eval, never re-walking unchanged session bindings.
+  defp next_unsafe_bindings(prev_unsafe, eval_mode, changed, removed) do
+    unsafe = Enum.reduce(removed, prev_unsafe, &MapSet.delete(&2, &1))
+
+    Enum.reduce(changed, unsafe, fn {k, v}, acc ->
+      checker =
+        if eval_mode == :read_only,
+          do: &contains_module_atom_or_unsafe_struct?/2,
+          else: &contains_unsafe_val?/2
+
+      if safe_check(checker, v) do
+        MapSet.put(acc, k)
+      else
+        MapSet.delete(acc, k)
+      end
+    end)
+  end
+
+  defp safe_check(fun, val) do
+    fun.(val, 0)
+  rescue
+    _ -> true
+  end
+
+  # For read-only evals, closures created inside the eval are already verified
+  # read-only; only module atoms and non-allowlisted structs need flagging.
+  defp contains_module_atom_or_unsafe_struct?(val, _depth) when is_atom(val),
+    do: module_atom?(val)
+
+  defp contains_module_atom_or_unsafe_struct?(%mod{} = struct, depth) do
+    if MapSet.member?(@safe_data_structs, mod) do
+      if depth >= 6,
+        do: true,
+        else:
+          struct
+          |> Map.from_struct()
+          |> Map.to_list()
+          |> list_check(&contains_module_atom_or_unsafe_struct?/2, depth + 1)
+    else
+      true
     end
   end
 
-  # Flag closures, live IO devices/ports, module atoms, and File.Stream handles;
-  # fail closed on depth limit.
+  defp contains_module_atom_or_unsafe_struct?(_val, depth) when depth >= 6, do: true
+
+  defp contains_module_atom_or_unsafe_struct?(list, depth) when is_list(list),
+    do: list_check(list, &contains_module_atom_or_unsafe_struct?/2, depth + 1)
+
+  defp contains_module_atom_or_unsafe_struct?(tuple, depth) when is_tuple(tuple),
+    do:
+      tuple |> Tuple.to_list() |> list_check(&contains_module_atom_or_unsafe_struct?/2, depth + 1)
+
+  defp contains_module_atom_or_unsafe_struct?(map, depth) when is_map(map),
+    do: map |> Map.to_list() |> list_check(&contains_module_atom_or_unsafe_struct?/2, depth + 1)
+
+  defp contains_module_atom_or_unsafe_struct?(_val, _depth), do: false
+
+  # Flag closures, live IO devices/ports, module atoms, and non-allowlisted
+  # structs (including File.Stream); fail closed on depth limit.
   defp contains_unsafe_val?(val, _depth)
        when is_function(val) or is_pid(val) or is_port(val),
        do: true
 
-  defp contains_unsafe_val?(%File.Stream{}, _depth), do: true
   defp contains_unsafe_val?(val, _depth) when is_atom(val), do: module_atom?(val)
+
+  defp contains_unsafe_val?(%mod{} = struct, depth) do
+    if MapSet.member?(@safe_data_structs, mod) do
+      if depth >= 6,
+        do: true,
+        else:
+          struct
+          |> Map.from_struct()
+          |> Map.to_list()
+          |> list_check(&contains_unsafe_val?/2, depth + 1)
+    else
+      true
+    end
+  end
+
   defp contains_unsafe_val?(_val, depth) when depth >= 6, do: true
 
   defp contains_unsafe_val?(list, depth) when is_list(list),
-    do: list_contains_unsafe_val?(list, depth + 1)
+    do: list_check(list, &contains_unsafe_val?/2, depth + 1)
 
   defp contains_unsafe_val?(tuple, depth) when is_tuple(tuple),
-    do: tuple |> Tuple.to_list() |> list_contains_unsafe_val?(depth + 1)
-
-  defp contains_unsafe_val?(%_{} = struct, depth),
-    do: struct |> Map.from_struct() |> Map.to_list() |> list_contains_unsafe_val?(depth + 1)
+    do: tuple |> Tuple.to_list() |> list_check(&contains_unsafe_val?/2, depth + 1)
 
   defp contains_unsafe_val?(map, depth) when is_map(map),
-    do: map |> Map.to_list() |> list_contains_unsafe_val?(depth + 1)
+    do: map |> Map.to_list() |> list_check(&contains_unsafe_val?/2, depth + 1)
 
   defp contains_unsafe_val?(_val, _depth), do: false
 
-  defp list_contains_unsafe_val?([], _depth), do: false
+  defp list_check([], _fun, _depth), do: false
 
-  defp list_contains_unsafe_val?([head | tail], depth),
-    do: contains_unsafe_val?(head, depth) or list_contains_unsafe_val?(tail, depth)
+  defp list_check([head | tail], fun, depth),
+    do: fun.(head, depth) or list_check(tail, fun, depth)
 
-  defp list_contains_unsafe_val?(improper_tail, depth),
-    do: contains_unsafe_val?(improper_tail, depth)
+  defp list_check(improper_tail, fun, depth),
+    do: fun.(improper_tail, depth)
 
   defp permission_mode(options, agent_id) do
     cond do
@@ -906,10 +1248,26 @@ defmodule Brood.Server.AgentRepl do
     parent = self()
     ref = make_ref()
     agent_id = Process.get(:brood_agent_id)
-    read_only? = read_only_eval?(source, state)
+    classification = classify_eval(source, state)
+    eval_mode = elem(classification, 0)
     hops = Process.get(:brood_hops)
-    binding = refresh_kernel_bindings(state.binding, agent_id)
+    refreshed_binding = refresh_kernel_bindings(state.binding, agent_id)
     env = state.env
+
+    engine_opts =
+      case classification do
+        {:read_only, quoted} ->
+          [quoted: quoted]
+
+        {:controlled_writes, quoted, rewritten} ->
+          [quoted: quoted, transform_ast: fn _ -> rewritten end]
+
+        {:full_tracking, nil} ->
+          []
+
+        {:full_tracking, quoted} ->
+          [quoted: quoted]
+      end
 
     permission = %{
       mode: state.permission_mode,
@@ -930,15 +1288,21 @@ defmodule Brood.Server.AgentRepl do
         # Brood.eval_file/1 runs inside this worker: it needs the live session
         # context to evaluate a file exactly as a fresh eval would, including
         # the permission mode the session enforces.
-        Process.put(:brood_repl_binding, binding)
+        Process.put(:brood_repl_binding, refreshed_binding)
         Process.put(:brood_repl_env, env)
         Process.put(:brood_repl_permission, permission)
         Process.group_leader(self(), capture)
 
         run = fn ->
-          case Engine.run(source, binding, env) do
+          case Engine.run(source, refreshed_binding, env, engine_opts) do
             {:ok, value, evaluated, evaluated_env, declarations, _diagnostics} ->
-              Engine.merge_eval_file_session({:ok, value, evaluated, evaluated_env, declarations})
+              {:ok, final_value, final_binding, final_env, final_declarations} =
+                Engine.merge_eval_file_session(
+                  {:ok, value, evaluated, evaluated_env, declarations}
+                )
+
+              delta = diff_bindings(refreshed_binding, final_binding)
+              {:ok, final_value, delta, final_env, final_declarations}
 
             {:error, kind, message, diagnostics, _stacktrace} ->
               # Diagnostics are folded in only on failure, so a successful
@@ -949,37 +1313,52 @@ defmodule Brood.Server.AgentRepl do
           end
         end
 
-        # Every REPL eval serializes its capture window per project root so
-        # concurrent agents never see each other's changes in their diffs; the
-        # stats are stashed for the tool.completed event and recorded in the
-        # mutations index.
+        # Every mutating REPL eval serializes its window per project root so
+        # concurrent agents never pollute each other's diffs. Read-only evals
+        # bypass WorktreeLock completely; controlled-write evals skip repo-wide
+        # git status scans and compute diffs directly on touched paths.
         root = Brood.Server.Paths.agent_project_root(agent_id)
         eval_id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
         result =
-          if read_only? do
-            send(parent, {:lock_acquired, ref})
-            result = run.()
-            WorktreeLock.put_stats(agent_id, %{files_changed: 0, lines_changed: 0, diff: []})
-            result
-          else
-            WorktreeLock.with_lock(root, fn ->
-              # Restarts the caller's timeout budget: everything before this
-              # point was queueing, not evaluating.
+          case eval_mode do
+            :read_only ->
               send(parent, {:lock_acquired, ref})
-              before = Brood.Server.WorktreeStats.capture(root)
               result = run.()
-
-              stats =
-                Brood.Server.WorktreeStats.changes(
-                  before,
-                  Brood.Server.WorktreeStats.capture(root)
-                )
-
-              WorktreeLock.put_stats(agent_id, stats)
-              Brood.Server.WorktreeStats.attribute_changes(root, stats, eval_id)
+              WorktreeLock.put_stats(agent_id, %{files_changed: 0, lines_changed: 0, diff: []})
               result
-            end)
+
+            :controlled_writes ->
+              WorktreeLock.with_lock(root, fn ->
+                send(parent, {:lock_acquired, ref})
+                {result, stats} = ControlledWrite.track(root, run)
+                WorktreeLock.put_stats(agent_id, stats)
+                Brood.Server.WorktreeStats.attribute_changes(root, stats, eval_id)
+                result
+              end)
+
+            :full_tracking ->
+              WorktreeLock.with_lock(root, fn ->
+                # Restarts the caller's timeout budget: everything before this
+                # point was queueing, not evaluating.
+                send(parent, {:lock_acquired, ref})
+                before = Brood.Server.WorktreeStats.capture(root)
+                result = run.()
+
+                stats =
+                  if Map.get(before, :timed_out, false) do
+                    Brood.Server.WorktreeStats.changes(before, before)
+                  else
+                    Brood.Server.WorktreeStats.changes(
+                      before,
+                      Brood.Server.WorktreeStats.capture(root, previous: before)
+                    )
+                  end
+
+                WorktreeLock.put_stats(agent_id, stats)
+                Brood.Server.WorktreeStats.attribute_changes(root, stats, eval_id)
+                result
+              end)
           end
 
         send(parent, {ref, result, Process.get(:brood_eval_attachments, [])})
@@ -1015,7 +1394,7 @@ defmodule Brood.Server.AgentRepl do
 
     reply =
       case outcome do
-        {:done, {:ok, value, binding, env, new_declarations}} ->
+        {:done, {:ok, value, {changed_bindings, removed_keys}, env, new_declarations}} ->
           output = read_and_close(capture)
           # Inspect limits sit above @max_output_chars so the spill path (with
           # its recovery file) governs truncation, not inspect's silent elision.
@@ -1026,23 +1405,36 @@ defmodule Brood.Server.AgentRepl do
               do: inspected,
               else: output <> inspected
 
+          binding = apply_binding_delta(refreshed_binding, changed_bindings, removed_keys)
           declarations = Map.get(state, :declarations, []) ++ new_declarations
 
           checkpoint_agent_id = if Map.get(state, :checkpoint?, false), do: agent_id, else: nil
+          checkpoint_cache = Map.get(state, :checkpoint_cache, ReplCheckpoint.new_cache())
+          changed_keys = Enum.map(changed_bindings, &elem(&1, 0))
 
-          case persist_checkpoint(checkpoint_agent_id, binding, declarations) do
-            :ok ->
-              :ok
+          checkpoint_cache =
+            case persist_checkpoint(
+                   checkpoint_agent_id,
+                   binding,
+                   declarations,
+                   changed_keys,
+                   removed_keys,
+                   checkpoint_cache
+                 ) do
+              {:ok, next_cache} ->
+                next_cache
 
-            {:error, reason} ->
-              Logger.warning("could not checkpoint agent REPL: #{inspect(reason)}")
-          end
+              {:error, reason, next_cache} ->
+                Logger.warning("could not checkpoint agent REPL: #{inspect(reason)}")
+                next_cache
+            end
 
-          unsafe_fun_bindings =
-            next_unsafe_fun_bindings(
-              Map.get(state, :unsafe_fun_bindings, false),
-              read_only?,
-              binding
+          unsafe_bindings =
+            next_unsafe_bindings(
+              Map.get(state, :unsafe_bindings, MapSet.new()),
+              eval_mode,
+              changed_bindings,
+              removed_keys
             )
 
           {:reply, {:ok, bound_output(rendered)},
@@ -1051,7 +1443,8 @@ defmodule Brood.Server.AgentRepl do
              binding: binding,
              env: env,
              declarations: declarations,
-             unsafe_fun_bindings: unsafe_fun_bindings
+             checkpoint_cache: checkpoint_cache,
+             unsafe_bindings: unsafe_bindings
            })}
 
         {:done, {:error, _kind, reason}} ->
@@ -1416,20 +1809,66 @@ defmodule Brood.Server.AgentRepl do
   # reply is assembled. Reporting it there keeps the warning out of the eval
   # reply path itself and preserves this function's :ok | {:error, reason}
   # contract for its caller.
-  defp persist_checkpoint(agent_id, binding, declarations) do
-    case ReplCheckpoint.save(agent_id, binding, declarations) do
-      {:ok, %{dropped: dropped}} ->
-        Process.put(:brood_checkpoint_gap, dropped)
-        :ok
+  defp diff_bindings(initial_binding, next_binding) do
+    initial_map = Map.new(initial_binding)
 
-      {:error, reason} ->
+    changed =
+      Enum.filter(next_binding, fn {k, v} ->
+        case Map.fetch(initial_map, k) do
+          {:ok, prev} -> not :erts_debug.same(prev, v)
+          :error -> true
+        end
+      end)
+
+    next_keys = MapSet.new(next_binding, &elem(&1, 0))
+
+    removed =
+      initial_map
+      |> Map.keys()
+      |> Enum.reject(&MapSet.member?(next_keys, &1))
+
+    {changed, removed}
+  end
+
+  defp apply_binding_delta(binding, [], []), do: binding
+
+  defp apply_binding_delta(binding, changed, removed) do
+    binding =
+      if removed == [] do
+        binding
+      else
+        removed_set = MapSet.new(removed)
+        Enum.reject(binding, fn {k, _} -> MapSet.member?(removed_set, k) end)
+      end
+
+    if changed == [] do
+      binding
+    else
+      Keyword.merge(binding, changed)
+    end
+  end
+
+  defp persist_checkpoint(agent_id, binding, declarations, changed_keys, removed_keys, cache) do
+    case ReplCheckpoint.save_incremental(
+           agent_id,
+           binding,
+           declarations,
+           changed_keys,
+           removed_keys,
+           cache
+         ) do
+      {:ok, %{dropped: dropped}, next_cache} ->
+        Process.put(:brood_checkpoint_gap, dropped)
+        {:ok, next_cache}
+
+      {:error, reason, next_cache} ->
         Process.put(:brood_checkpoint_gap, {:error, reason})
-        {:error, reason}
+        {:error, reason, next_cache}
     end
   rescue
-    error -> {:error, {:exception, Exception.message(error)}}
+    error -> {:error, {:exception, Exception.message(error)}, cache}
   catch
-    kind, reason -> {:error, {kind, reason}}
+    kind, reason -> {:error, {kind, reason}, cache}
   end
 
   # A brand-new agent has no manifest, so this is empty and the session stays

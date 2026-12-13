@@ -22,6 +22,7 @@ defmodule Brood.Server.WorktreeLock do
 
   @name __MODULE__
   @stash :brood_eval_stats
+  @project_files_cache :brood_project_files_cache
 
   # The lock is process-global per root and is held across a whole eval, so a
   # wedged eval used to stall every other agent on the same worktree with no
@@ -281,6 +282,16 @@ defmodule Brood.Server.WorktreeLock do
     # Secondary instances (tests) share the stash owned by the first.
     if :ets.whereis(@stash) == :undefined do
       :ets.new(@stash, [:named_table, :public, :set, write_concurrency: true])
+    end
+
+    if :ets.whereis(@project_files_cache) == :undefined do
+      :ets.new(@project_files_cache, [
+        :named_table,
+        :public,
+        :set,
+        read_concurrency: true,
+        write_concurrency: true
+      ])
     end
 
     {:ok, %{locks: %{}}}

@@ -85,6 +85,16 @@ defmodule Brood.Server.Mutations do
   end
 
   @doc """
+  Record multiple file mutations for `project_root` in a single SQLite
+  transaction.
+  """
+  def record_batch(_project_root, []), do: :ok
+
+  def record_batch(project_root, events) when is_binary(project_root) and is_list(events) do
+    GenServer.call(for_project(project_root), {:record_batch, events})
+  end
+
+  @doc """
   Mutation events for `path` in `project_root`, ordered by `ts_us` ascending.
 
   Actor kinds are `agent`, `gateway`, `daemon`, and `mcp`.
@@ -126,7 +136,7 @@ defmodule Brood.Server.Mutations do
     :ok = Sqlite3.execute(conn, "PRAGMA synchronous=NORMAL")
     :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys=ON")
 
-    {:ok, %{conn: conn}}
+    {:ok, %{conn: conn, schema_ready?: user_version(conn) > 0}}
   end
 
   @impl true
@@ -137,42 +147,68 @@ defmodule Brood.Server.Mutations do
 
   @impl true
   def handle_call({:record, event}, _from, %{conn: conn} = state) do
-    ensure_schema(conn)
+    state = ensure_schema_state(state)
     insert_event(conn, event)
     {:reply, :ok, state}
   end
 
-  def handle_call({:attribution, path}, _from, %{conn: conn} = state) do
+  def handle_call({:record_batch, []}, _from, state), do: {:reply, :ok, state}
+
+  def handle_call({:record_batch, events}, _from, %{conn: conn} = state) do
+    state = ensure_schema_state(state)
+    insert_events_batch(conn, events)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:attribution, path}, _from, %{conn: conn, schema_ready?: ready?} = state) do
     events =
-      query(conn, "SELECT #{@select_columns} FROM mutations WHERE path = ? ORDER BY ts_us ASC", [
-        path
-      ])
+      if ready? do
+        query(
+          conn,
+          "SELECT #{@select_columns} FROM mutations WHERE path = ? ORDER BY ts_us ASC",
+          [path]
+        )
+      else
+        []
+      end
 
     {:reply, events, state}
   end
 
   def handle_call({:who_touched, []}, _from, state), do: {:reply, %{}, state}
 
-  def handle_call({:who_touched, paths}, _from, %{conn: conn} = state) do
-    placeholders = Enum.map_join(paths, ", ", fn _ -> "?" end)
-
+  def handle_call({:who_touched, paths}, _from, %{conn: conn, schema_ready?: ready?} = state) do
     events =
-      query(
-        conn,
-        "SELECT #{@select_columns} FROM mutations WHERE path IN (#{placeholders}) ORDER BY ts_us ASC",
-        paths
-      )
+      if ready? do
+        placeholders = Enum.map_join(paths, ", ", fn _ -> "?" end)
+
+        query(
+          conn,
+          "SELECT #{@select_columns} FROM mutations WHERE path IN (#{placeholders}) ORDER BY ts_us ASC",
+          paths
+        )
+      else
+        []
+      end
 
     {:reply, Enum.group_by(events, & &1.path), state}
   end
 
-  def handle_call({:mutations_since, actor_id, since_ts_us}, _from, %{conn: conn} = state) do
+  def handle_call(
+        {:mutations_since, actor_id, since_ts_us},
+        _from,
+        %{conn: conn, schema_ready?: ready?} = state
+      ) do
     events =
-      query(
-        conn,
-        "SELECT #{@select_columns} FROM mutations WHERE actor_id = ? AND ts_us >= ? ORDER BY ts_us ASC",
-        [actor_id, since_ts_us]
-      )
+      if ready? do
+        query(
+          conn,
+          "SELECT #{@select_columns} FROM mutations WHERE actor_id = ? AND ts_us >= ? ORDER BY ts_us ASC",
+          [actor_id, since_ts_us]
+        )
+      else
+        []
+      end
 
     {:reply, events, state}
   end
@@ -198,13 +234,15 @@ defmodule Brood.Server.Mutations do
     Path.join([Paths.state_dir(), "projects", project_id(project_root), "mutations.db"])
   end
 
-  defp ensure_schema(conn) do
+  defp ensure_schema_state(%{schema_ready?: true} = state), do: state
+
+  defp ensure_schema_state(%{conn: conn} = state) do
     if user_version(conn) == 0 do
       :ok = Sqlite3.execute(conn, @schema)
       :ok = Sqlite3.execute(conn, "PRAGMA user_version = #{@schema_version}")
     end
 
-    :ok
+    %{state | schema_ready?: true}
   end
 
   defp user_version(conn) do
@@ -245,19 +283,66 @@ defmodule Brood.Server.Mutations do
     :ok = Sqlite3.release(conn, stmt)
   end
 
+  defp insert_events_batch(conn, events) do
+    :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
+
+    try do
+      {:ok, stmt} =
+        Sqlite3.prepare(conn, """
+        INSERT INTO mutations (
+          ts_us, actor_kind, actor_id, parent_id, eval_id, path, op,
+          old_path, lines_added, lines_removed, patch, worktree_root
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """)
+
+      try do
+        Enum.each(events, fn event ->
+          ts_us = Map.get(event, :ts_us) || System.system_time(:microsecond)
+
+          :ok =
+            Sqlite3.bind(stmt, [
+              ts_us,
+              Map.fetch!(event, :actor_kind),
+              Map.fetch!(event, :actor_id),
+              Map.get(event, :parent_id),
+              Map.get(event, :eval_id),
+              Map.fetch!(event, :path),
+              Map.fetch!(event, :op),
+              Map.get(event, :old_path),
+              Map.get(event, :lines_added, 0),
+              Map.get(event, :lines_removed, 0),
+              blob(Map.get(event, :patch)),
+              Map.get(event, :worktree_root)
+            ])
+
+          :done = Sqlite3.step(conn, stmt)
+          :ok = Sqlite3.reset(stmt)
+        end)
+      after
+        _ = Sqlite3.release(conn, stmt)
+      end
+
+      :ok = Sqlite3.execute(conn, "COMMIT")
+    rescue
+      error ->
+        _ = Sqlite3.execute(conn, "ROLLBACK")
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        _ = Sqlite3.execute(conn, "ROLLBACK")
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
   defp blob(nil), do: nil
   defp blob(value) when is_binary(value), do: {:blob, value}
 
   defp query(conn, sql, args) do
-    if user_version(conn) == 0 do
-      []
-    else
-      {:ok, stmt} = Sqlite3.prepare(conn, sql)
-      :ok = Sqlite3.bind(stmt, args)
-      {:ok, rows} = Sqlite3.fetch_all(conn, stmt)
-      :ok = Sqlite3.release(conn, stmt)
-      Enum.map(rows, &row_to_event/1)
-    end
+    {:ok, stmt} = Sqlite3.prepare(conn, sql)
+    :ok = Sqlite3.bind(stmt, args)
+    {:ok, rows} = Sqlite3.fetch_all(conn, stmt)
+    :ok = Sqlite3.release(conn, stmt)
+    Enum.map(rows, &row_to_event/1)
   end
 
   defp row_to_event([

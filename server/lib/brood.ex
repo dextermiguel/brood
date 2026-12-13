@@ -742,6 +742,13 @@ defmodule Brood do
   @spec gather(keyword(gather_operation())) ::
           %{optional(atom()) => {:ok, term()} | {:error, term()}}
   def gather(operations) when is_list(operations) do
+    read_paths =
+      for {_name, {:read, path}} <- operations, is_binary(path), do: path
+
+    if match?([_, _ | _], read_paths) do
+      Runtime.warm_reads(read_paths)
+    end
+
     Enum.reduce(operations, %{}, fn {name, operation}, results when is_atom(name) ->
       Map.put(results, name, gather_one(operation))
     end)

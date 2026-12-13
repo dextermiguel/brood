@@ -16,14 +16,23 @@ defmodule Brood.Server.Evaluator.Engine do
   `{:error, kind, message, diagnostics, stacktrace}`, where `kind` is
   `:compile_error` or `:runtime_error`.
   """
-  def run(source, binding, env) when is_binary(source) do
+  def run(source, binding, env, opts \\ []) when is_binary(source) and is_list(opts) do
+    transform_ast = Keyword.get(opts, :transform_ast)
+
     {outcome, diagnostics} =
       Code.with_diagnostics(fn ->
         try do
-          quoted = Code.string_to_quoted!(source, file: @eval_file)
+          quoted =
+            case Keyword.get(opts, :quoted) do
+              nil -> Code.string_to_quoted!(source, file: @eval_file)
+              pre_quoted -> pre_quoted
+            end
+
+          eval_quoted =
+            if is_function(transform_ast, 1), do: transform_ast.(quoted), else: quoted
 
           {value, next_binding, next_env} =
-            Code.eval_quoted_with_env(quoted, binding, env, file: @eval_file)
+            Code.eval_quoted_with_env(eval_quoted, binding, env, file: @eval_file)
 
           {:ok, value, next_binding, next_env, environment_declarations(quoted)}
         rescue
