@@ -95,8 +95,16 @@ defmodule Brood.Server.Conversation.Handlers do
             {:reply, {:error, "nothing to compact yet"}, state}
 
           true ->
-            state = start_compaction(state, focus: focus, resume: false, automatic?: false)
-            {:reply, {:ok, conversation(state)}, state}
+            case reload_strict_settings(state) do
+              {:ok, state} ->
+                state =
+                  start_compaction(state, focus: focus, resume: false, automatic?: false)
+
+                {:reply, {:ok, conversation(state)}, state}
+
+              {:error, reason} ->
+                {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+            end
         end
       end
 
@@ -114,8 +122,16 @@ defmodule Brood.Server.Conversation.Handlers do
 
           is_nil(state.task) ->
             if Compaction.needed?(state.messages) do
-              state = start_compaction(state, focus: focus, resume: false, automatic?: false)
-              {:reply, {:ok, %{accepted: true, deferred: false}}, state}
+              case reload_strict_settings(state) do
+                {:ok, state} ->
+                  state =
+                    start_compaction(state, focus: focus, resume: false, automatic?: false)
+
+                  {:reply, {:ok, %{accepted: true, deferred: false}}, state}
+
+                {:error, reason} ->
+                  {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+              end
             else
               {:reply, {:error, "nothing to compact yet"}, state}
             end
@@ -329,90 +345,123 @@ defmodule Brood.Server.Conversation.Handlers do
       end
 
       def handle_call({:set_goal, text}, _from, state) do
-        case Goal.normalize_text(text) do
-          {:ok, goal} ->
-            state = clear_goal_wait(state)
+        with {:ok, goal} <- Goal.normalize_text(text),
+             :ok <-
+               AgentMetadata.update(state.agent_id, %{
+                 goal: goal,
+                 goal_status: "active",
+                 goal_turns: 0
+               }) do
+          state = clear_goal_wait(state)
+          state = refresh_settings(state)
+          broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
 
-            :ok =
-              AgentMetadata.update(state.agent_id, %{
-                goal: goal,
-                goal_status: "active",
-                goal_turns: 0
-              })
+          # Kick the loop if idle; if busy, the active goal applies on the next settle.
+          state =
+            if state.task do
+              state
+            else
+              {_, state} =
+                commit_inbox(state, [
+                  %{
+                    sender: "user",
+                    text: "Standing goal activated:\n#{goal}\n\nBegin working toward it.",
+                    hops: 8
+                  }
+                ])
 
-            state = refresh_settings(state)
-            broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
+              start_inference(state)
+            end
 
-            # Kick the loop if idle; if busy, the active goal applies on the next settle.
-            state =
-              if state.task do
-                state
-              else
-                {_, state} =
-                  commit_inbox(state, [
-                    %{
-                      sender: "user",
-                      text: "Standing goal activated:\n#{goal}\n\nBegin working toward it.",
-                      hops: 8
-                    }
-                  ])
-
-                start_inference(state)
-              end
-
-            {:reply, {:ok, conversation(state)}, state}
-
+          {:reply, {:ok, conversation(state)}, state}
+        else
           {:error, reason} ->
-            {:reply, {:error, reason}, state}
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
         end
       end
 
       def handle_call(:clear_goal, _from, state) do
-        state = clear_goal_wait(state)
+        case AgentMetadata.update(state.agent_id, %{
+               goal: "",
+               goal_status: "none",
+               goal_turns: 0
+             }) do
+          :ok ->
+            state = state |> clear_goal_wait() |> refresh_settings()
+            broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
+            {:reply, {:ok, conversation(state)}, state}
 
-        :ok =
-          AgentMetadata.update(state.agent_id, %{goal: "", goal_status: "none", goal_turns: 0})
-
-        state = refresh_settings(state)
-        broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
-        {:reply, {:ok, conversation(state)}, state}
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+        end
       end
 
       def handle_call(:resume_goal, _from, state) do
-        # Drop any parked wait first: otherwise the resume turn would count as
-        # a woken goal turn and the reset budget would start at one.
-        state = clear_goal_wait(state)
-        settings = AgentMetadata.load(state.agent_id)
+        case reload_strict_settings(state) do
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
 
-        cond do
-          not is_binary(settings.goal) or settings.goal == "" ->
-            {:reply, {:error, "no goal to resume"}, state}
+          {:ok, reloaded_state} ->
+            settings = reloaded_state.settings
 
-          settings.goal_status == "complete" ->
-            {:reply, {:error, "goal is already complete; set a new one with /goal"}, state}
+            cond do
+              not is_binary(settings.goal) or settings.goal == "" ->
+                {:reply, {:error, "no goal to resume"}, state}
 
-          state.task != nil ->
-            :ok = AgentMetadata.update(state.agent_id, %{goal_status: "active", goal_turns: 0})
-            state = refresh_settings(state)
-            broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
-            {:reply, {:ok, conversation(state)}, state}
+              settings.goal_status == "complete" ->
+                {:reply, {:error, "goal is already complete; set a new one with /goal"}, state}
 
-          true ->
-            :ok = AgentMetadata.update(state.agent_id, %{goal_status: "active", goal_turns: 0})
-            state = refresh_settings(state)
-            broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
+              state.task != nil ->
+                case AgentMetadata.update(state.agent_id, %{
+                       goal_status: "active",
+                       goal_turns: 0
+                     }) do
+                  :ok ->
+                    # Drop any parked wait only after persistence succeeds.
+                    state = reloaded_state |> clear_goal_wait() |> refresh_settings()
 
-            {_, state} =
-              commit_inbox(state, [
-                %{
-                  sender: "user",
-                  text: "Resume standing goal:\n#{state.settings.goal}",
-                  hops: 8
-                }
-              ])
+                    broadcast(state, %{
+                      event: "goal.updated",
+                      goal: goal_snapshot(state.settings)
+                    })
 
-            state = start_inference(state)
-            {:reply, {:ok, conversation(state)}, state}
+                    {:reply, {:ok, conversation(state)}, state}
+
+                  {:error, reason} ->
+                    {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+                end
+
+              true ->
+                case AgentMetadata.update(state.agent_id, %{
+                       goal_status: "active",
+                       goal_turns: 0
+                     }) do
+                  :ok ->
+                    # Drop any parked wait only after persistence succeeds so
+                    # the resume turn does not count as a woken goal turn.
+                    state = reloaded_state |> clear_goal_wait() |> refresh_settings()
+
+                    broadcast(state, %{
+                      event: "goal.updated",
+                      goal: goal_snapshot(state.settings)
+                    })
+
+                    {_, state} =
+                      commit_inbox(state, [
+                        %{
+                          sender: "user",
+                          text: "Resume standing goal:\n#{state.settings.goal}",
+                          hops: 8
+                        }
+                      ])
+
+                    state = start_inference(state)
+                    {:reply, {:ok, conversation(state)}, state}
+
+                  {:error, reason} ->
+                    {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+                end
+            end
         end
       end
 
@@ -420,21 +469,36 @@ defmodule Brood.Server.Conversation.Handlers do
           when is_list(messages) do
         # A rewind index addresses visible history. Recreate its boundaries so
         # that only the segment containing the fork point becomes model input.
-        active =
-          Enum.reduce(messages, [], fn message, rows ->
-            rows =
-              if rows != [] and message[:kind] == "summary" do
-                if state.store?, do: :ok = ConversationStore.append_compact(state.agent_id, 0)
-                []
+        result =
+          Enum.reduce_while(messages, {:ok, []}, fn message, {:ok, rows} ->
+            compact_res =
+              if rows != [] and message[:kind] == "summary" and state.store? do
+                ConversationStore.append_compact(state.agent_id, 0)
               else
-                rows
+                :ok
               end
 
-            if state.store?, do: :ok = ConversationStore.append_message(message, state.agent_id)
-            [message | rows]
+            rows = if rows != [] and message[:kind] == "summary", do: [], else: rows
+
+            with :ok <- compact_res,
+                 :ok <-
+                   if(state.store?,
+                     do: ConversationStore.append_message(message, state.agent_id),
+                     else: :ok
+                   ) do
+              {:cont, {:ok, [message | rows]}}
+            else
+              {:error, reason} -> {:halt, {:error, reason}}
+            end
           end)
 
-        {:reply, :ok, %{state | messages: Enum.reverse(active), input: []}}
+        case result do
+          {:ok, active} ->
+            {:reply, :ok, %{state | messages: Enum.reverse(active), input: []}}
+
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+        end
       end
 
       def handle_call({:seed_transcript, _messages}, _from, state),
@@ -453,7 +517,14 @@ defmodule Brood.Server.Conversation.Handlers do
         text = Question.render(payload)
         now_iso = DateTime.utc_now() |> DateTime.to_iso8601()
         message = %{role: "assistant", text: text, at: now_iso}
-        if state.store?, do: :ok = ConversationStore.append_message(message, state.agent_id)
+
+        if state.store?,
+          do:
+            append_store_best_effort(
+              ConversationStore.append_message(message, state.agent_id),
+              state.agent_id,
+              "ask"
+            )
 
         metadata = Map.put(state.metadata, :pending_question, payload)
         if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
@@ -468,7 +539,7 @@ defmodule Brood.Server.Conversation.Handlers do
         # An idle ask is itself a finalized, question-halted turn. During an active
         # run, the normal assistant.completed path marks the agent unread instead.
         if state.store? and is_nil(state.task),
-          do: :ok = AgentMetadata.update(state.agent_id, %{unread: true})
+          do: update_metadata_best_effort(state.agent_id, %{unread: true}, "ask")
 
         broadcast(state, %{event: "message.created", message: message})
         broadcast(state, %{event: "question.pending", question: payload})
@@ -481,7 +552,14 @@ defmodule Brood.Server.Conversation.Handlers do
         text = SecretRequest.render(payload)
         now_iso = DateTime.utc_now() |> DateTime.to_iso8601()
         message = %{role: "assistant", text: text, at: now_iso}
-        if state.store?, do: :ok = ConversationStore.append_message(message, state.agent_id)
+
+        if state.store?,
+          do:
+            append_store_best_effort(
+              ConversationStore.append_message(message, state.agent_id),
+              state.agent_id,
+              "ask_secret"
+            )
 
         metadata = Map.put(state.metadata, :pending_secret, payload)
         if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
@@ -494,7 +572,7 @@ defmodule Brood.Server.Conversation.Handlers do
         }
 
         if state.store? and is_nil(state.task),
-          do: :ok = AgentMetadata.update(state.agent_id, %{unread: true})
+          do: update_metadata_best_effort(state.agent_id, %{unread: true}, "ask_secret")
 
         broadcast(state, %{event: "message.created", message: message})
         broadcast(state, %{event: "secret.pending", secret: payload})
@@ -1279,7 +1357,14 @@ defmodule Brood.Server.Conversation.Handlers do
           else
             # Unread is an agent-level finalized-turn state, not a count of transcript
             # messages. Intermediate durable messages and streamed output never set it.
-            if state.store?, do: :ok = AgentMetadata.update(state.agent_id, %{unread: true})
+            if state.store?,
+              do:
+                update_metadata_best_effort(
+                  state.agent_id,
+                  %{unread: true},
+                  "assistant.completed"
+                )
+
             completed_message = if commit_message?, do: message, else: nil
 
             broadcast(state, %{

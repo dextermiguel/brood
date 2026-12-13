@@ -72,6 +72,12 @@ defmodule Brood.Server.Gateway.Session do
 
   def handle_info(:authentication_timeout, state), do: {:ok, state}
 
+  def handle_info({:response, id, %{error: reason} = result}, state)
+      when not is_binary(reason) and not is_atom(reason) do
+    sanitized = %{result | error: Brood.Server.AgentMetadata.format_error(reason)}
+    {:push, encode(%{type: "response", id: id, result: sanitized}), state}
+  end
+
   def handle_info({:response, id, result}, state) do
     {:push, encode(%{type: "response", id: id, result: result}), state}
   end

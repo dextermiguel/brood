@@ -17,6 +17,8 @@ defmodule Brood.Server.AgentWorker do
 
   use Supervisor
 
+  require Logger
+
   alias Brood.Server.{AgentMetadata, AgentRepl, Conversation}
 
   @registry Brood.Server.AgentRegistry
@@ -79,43 +81,62 @@ defmodule Brood.Server.AgentWorker do
   def init(options) do
     agent_id = Keyword.fetch!(options, :agent_id)
     store? = Keyword.get(options, :store, true)
-    settings = AgentMetadata.load(agent_id)
-    permission_mode = Map.get(settings, :permission_mode, Brood.Server.Permission.default_mode())
 
-    children = [
-      %{
-        id: AgentRepl,
-        start:
-          {AgentRepl, :start_link,
-           [
-             [
-               agent_id: agent_id,
-               permission_mode: permission_mode,
-               checkpoint?: store?,
-               name: repl_name(agent_id)
-             ]
-           ]},
-        restart: :permanent,
-        type: :worker,
-        shutdown: 5_000
-      },
-      %{
-        id: Conversation,
-        start:
-          {Conversation, :start_link,
-           [
-             conversation_opts(options, agent_id, store?)
-           ]},
-        restart: :permanent,
-        type: :worker,
-        shutdown: 10_000
-      }
-    ]
+    case load_worker_settings(agent_id, store?) do
+      {:ok, settings} ->
+        permission_mode =
+          Map.get(settings, :permission_mode, Brood.Server.Permission.default_mode())
 
-    # REPL first, Conversation second: a REPL crash restarts Conversation with
-    # a fresh sibling handle (clean rebind via init). Intensity stays local to
-    # this worker so peers under AgentSupervisor are unaffected.
-    Supervisor.init(children, strategy: :rest_for_one)
+        children = [
+          %{
+            id: AgentRepl,
+            start:
+              {AgentRepl, :start_link,
+               [
+                 [
+                   agent_id: agent_id,
+                   permission_mode: permission_mode,
+                   checkpoint?: store?,
+                   name: repl_name(agent_id)
+                 ]
+               ]},
+            restart: :permanent,
+            type: :worker,
+            shutdown: 5_000
+          },
+          %{
+            id: Conversation,
+            start:
+              {Conversation, :start_link,
+               [
+                 conversation_opts(options, agent_id, store?)
+               ]},
+            restart: :permanent,
+            type: :worker,
+            shutdown: 10_000
+          }
+        ]
+
+        # REPL first, Conversation second: a REPL crash restarts Conversation with
+        # a fresh sibling handle (clean rebind via init). Intensity stays local to
+        # this worker so peers under AgentSupervisor are unaffected.
+        Supervisor.init(children, strategy: :rest_for_one)
+
+      {:error, reason} ->
+        Logger.warning(
+          "AgentWorker refusing to start for #{agent_id}: #{AgentMetadata.format_error(reason)}"
+        )
+
+        :ignore
+    end
+  end
+
+  defp load_worker_settings(agent_id, store?) do
+    case AgentMetadata.load_strict(agent_id) do
+      {:ok, settings} -> {:ok, settings}
+      {:error, :enoent} when not store? -> {:ok, AgentMetadata.load(agent_id)}
+      {:error, _} = error -> error
+    end
   end
 
   defp conversation_opts(options, agent_id, store?) do

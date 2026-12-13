@@ -297,26 +297,21 @@ defmodule Brood.Server.Template do
   def builtin_descriptions, do: @builtin_descriptions
 
   def materialize(id, agent_id) do
-    case load(id) do
-      {:ok, template} ->
-        :ok = AgentMetadata.create(agent_id)
-        from_template? = is_binary(template[:description]) and template[:description] != ""
-
-        :ok =
-          AgentMetadata.update(
-            agent_id,
-            template
-            |> Map.take([:name, :description, :service_tier, :orchestrator])
-            |> Map.put(:template, template.id)
-            |> Map.put(:description_from_template, from_template?)
-          )
-
-        :ok = pin_template_model(agent_id, template)
-
-        {:ok, template}
-
-      error ->
-        error
+    with {:ok, template} <- load(id),
+         :ok <- AgentMetadata.create(agent_id),
+         from_template? = is_binary(template[:description]) and template[:description] != "",
+         :ok <-
+           AgentMetadata.update(
+             agent_id,
+             template
+             |> Map.take([:name, :description, :service_tier, :orchestrator])
+             |> Map.put(:template, template.id)
+             |> Map.put(:description_from_template, from_template?)
+           ),
+         :ok <- pin_template_model(agent_id, template) do
+      {:ok, template}
+    else
+      {:error, reason} -> {:error, AgentMetadata.format_error(reason)}
     end
   end
 

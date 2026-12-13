@@ -1,6 +1,8 @@
 defmodule Brood.Server.ConversationStore do
   @moduledoc false
 
+  require Logger
+
   @default_agent "agent-1"
 
   def load(agent_id \\ @default_agent) do
@@ -913,22 +915,47 @@ defmodule Brood.Server.ConversationStore do
   defp write_jsonl(path, event) do
     :ok = File.mkdir_p(Path.dirname(path))
     event = event |> Map.put_new(:pid, inspect(self())) |> Map.put_new(:at, now())
+    encoded = Jason.encode!(event) <> "\n"
 
-    case File.write(path, Jason.encode!(event) <> "\n", [:append]) do
-      :ok ->
-        :ok = apply_roster_summary(path, event)
-        :ok
+    if roster_event?(event) do
+      id = Path.basename(Path.dirname(path))
 
-      error ->
-        error
+      Brood.Server.AgentMetadata.with_agent_lock(id, fn ->
+        case File.write(path, encoded, [:append]) do
+          :ok ->
+            :ok = apply_roster_summary(id, event)
+            :ok
+
+          error ->
+            error
+        end
+      end)
+    else
+      File.write(path, encoded, [:append])
     end
   end
 
-  defp apply_roster_summary(path, event) do
-    id = Path.basename(Path.dirname(path))
-    metadata = Brood.Server.AgentMetadata.load(id)
-    Brood.Server.AgentMetadata.update(id, roster_changes(metadata, event))
+  defp apply_roster_summary(id, event) do
+    case Brood.Server.AgentMetadata.update(id, fn metadata ->
+           roster_changes(metadata, event)
+         end) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "ConversationStore skipped roster summary update for #{id}: #{inspect(reason)}"
+        )
+
+        :ok
+    end
   end
+
+  defp roster_event?(%{event: event})
+       when event in ["conversation.reset", "conversation.compact", "message"],
+       do: true
+
+  defp roster_event?(event), do: meaningful_activity_at(event) != nil
 
   defp roster_changes(metadata, event) do
     case meaningful_activity_at(event) do
@@ -944,20 +971,25 @@ defmodule Brood.Server.ConversationStore do
 
   defp roster_count_preview(metadata, %{event: "message", role: role})
        when role in ["tool", "reasoning"] do
-    %{message_count: metadata.message_count + 1}
+    %{message_count: current_message_count(metadata) + 1}
   end
 
   defp roster_count_preview(metadata, %{event: "message", text: text})
        when is_binary(text) do
-    count = metadata.message_count + 1
+    count = current_message_count(metadata) + 1
     %{message_count: count, preview: format_preview(count, text)}
   end
 
   defp roster_count_preview(metadata, %{event: "message"}) do
-    %{message_count: metadata.message_count + 1}
+    %{message_count: current_message_count(metadata) + 1}
   end
 
   defp roster_count_preview(_metadata, _event), do: %{}
+
+  defp current_message_count(%{message_count: count}) when is_integer(count) and count >= 0,
+    do: count
+
+  defp current_message_count(_), do: 0
 
   defp agent_name(agent_id, transcript_path) do
     meta = Path.join(Path.dirname(transcript_path), "metadata.json")

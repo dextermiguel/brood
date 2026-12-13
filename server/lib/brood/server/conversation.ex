@@ -429,9 +429,22 @@ defmodule Brood.Server.Conversation do
   @impl true
   def init(options) do
     agent_id = Keyword.get(options, :agent_id, "agent-1")
-    settings = agent_settings(agent_id, options)
     store? = Keyword.get(options, :store, true)
 
+    case load_initial_settings(agent_id, options) do
+      {:ok, settings} ->
+        init_with_settings(agent_id, settings, store?, options)
+
+      {:error, reason} ->
+        Logger.warning(
+          "Conversation refusing to start for #{agent_id}: #{AgentMetadata.format_error(reason)}"
+        )
+
+        {:stop, {:metadata_error, agent_id, reason}}
+    end
+  end
+
+  defp init_with_settings(agent_id, settings, store?, options) do
     # Production path: AgentWorker starts the REPL as a sibling and passes its
     # via-tuple here. Standalone/test path: own a linked REPL as before.
     # Providers guard on is_pid(repl), so always store a concrete pid.
@@ -650,61 +663,82 @@ defmodule Brood.Server.Conversation do
   end
 
   defp enqueue_user_lane(state, sender, text, hops, attachments, lane, submitted_at) do
-    state = clear_pending_question(state, text)
+    # Validate strict metadata BEFORE clearing pending questions or writing
+    # inbox.enqueued to the durable journal so a rejected submission leaves
+    # no ghost item behind.
+    case reload_strict_settings(state) do
+      {:error, reason} ->
+        {:reply, {:error, AgentMetadata.format_error(reason)}, state}
 
-    # Receipt is durable so the idle reaper makes the same decision after a
-    # restart. This covers both terminal submits and inter-process sends,
-    # including messages queued behind an active run.
-    now_iso = DateTime.utc_now() |> DateTime.to_iso8601()
+      {:ok, state} ->
+        now_iso = DateTime.utc_now() |> DateTime.to_iso8601()
 
-    :ok =
-      AgentMetadata.update(state.agent_id, %{
-        last_received_at: now_iso
-      })
+        {text, mention_context, attachments} =
+          resolve_user_mentions(state, sender, text, attachments)
 
-    {text, mention_context, attachments} =
-      resolve_user_mentions(state, sender, text, attachments)
+        item =
+          case Brood.Server.Attachments.normalize(attachments) do
+            [] ->
+              %{id: inbox_id(), sender: sender, text: text, hops: hops}
 
-    item =
-      case Brood.Server.Attachments.normalize(attachments) do
-        [] ->
-          %{id: inbox_id(), sender: sender, text: text, hops: hops}
+            normalized ->
+              %{id: inbox_id(), sender: sender, text: text, hops: hops, attachments: normalized}
+          end
 
-        normalized ->
-          %{id: inbox_id(), sender: sender, text: text, hops: hops, attachments: normalized}
-      end
+        item = put_mention_context(item, %{mention_context: mention_context})
+        item = Map.put(item, :lane, lane)
+        item = Map.put_new(item, :at, now_iso)
 
-    item = put_mention_context(item, %{mention_context: mention_context})
-    item = Map.put(item, :lane, lane)
-    item = Map.put_new(item, :at, now_iso)
+        item =
+          if is_integer(submitted_at),
+            do: Map.put(item, :telemetry_submitted_at, submitted_at),
+            else: item
 
-    item =
-      if is_integer(submitted_at),
-        do: Map.put(item, :telemetry_submitted_at, submitted_at),
-        else: item
+        inbox_result =
+          if state.store? do
+            ConversationStore.append_inbox(
+              Map.delete(item, :telemetry_submitted_at),
+              state.agent_id
+            )
+          else
+            :ok
+          end
 
-    if state.store? do
-      :ok =
-        ConversationStore.append_inbox(Map.delete(item, :telemetry_submitted_at), state.agent_id)
-    end
+        case inbox_result do
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
 
-    cond do
-      # A live turn or active compaction queues new work durably.
-      state.compact_task || state.task ->
-        state = %{state | inbox: state.inbox ++ [item]}
+          :ok ->
+            state = clear_pending_question(state, text)
 
-        broadcast(state, %{
-          event: "inbox.queued",
-          queue_count: length(state.inbox),
-          message: inbox_message(item)
-        })
+            # Receipt is durable so the idle reaper makes the same decision after a
+            # restart. This covers both terminal submits and inter-process sends,
+            # including messages queued behind an active run.
+            update_metadata_best_effort(
+              state.agent_id,
+              %{last_received_at: now_iso},
+              "enqueue"
+            )
 
-        {:reply, {:ok, conversation(state)}, state}
+            cond do
+              # A live turn or active compaction queues new work durably.
+              state.compact_task || state.task ->
+                state = %{state | inbox: state.inbox ++ [item]}
 
-      true ->
-        {_, state} = commit_inbox(state, [item])
-        state = start_inference(state)
-        {:reply, {:ok, conversation(state)}, state}
+                broadcast(state, %{
+                  event: "inbox.queued",
+                  queue_count: length(state.inbox),
+                  message: inbox_message(item)
+                })
+
+                {:reply, {:ok, conversation(state)}, state}
+
+              true ->
+                {_, state} = commit_inbox(state, [item])
+                state = start_inference(state)
+                {:reply, {:ok, conversation(state)}, state}
+            end
+        end
     end
   end
 
@@ -721,7 +755,13 @@ defmodule Brood.Server.Conversation do
       end)
 
     Enum.each(items, fn item ->
-      if state.store?, do: :ok = ConversationStore.append_inbox(item, state.agent_id)
+      if state.store?,
+        do:
+          append_store_best_effort(
+            ConversationStore.append_inbox(item, state.agent_id),
+            state.agent_id,
+            "enqueue_daemon.completions"
+          )
     end)
 
     state = put_daemon_inbox(state, daemon_inbox(state) ++ items)
@@ -735,10 +775,11 @@ defmodule Brood.Server.Conversation do
   end
 
   defp enqueue_daemon(state, sender, text, hops, attachments) do
-    :ok =
-      AgentMetadata.update(state.agent_id, %{
-        last_received_at: DateTime.utc_now() |> DateTime.to_iso8601()
-      })
+    update_metadata_best_effort(
+      state.agent_id,
+      %{last_received_at: DateTime.utc_now() |> DateTime.to_iso8601()},
+      "enqueue_daemon"
+    )
 
     item =
       case Brood.Server.Attachments.normalize(attachments) do
@@ -750,7 +791,14 @@ defmodule Brood.Server.Conversation do
       end
 
     item = Map.put(item, :lane, "daemon")
-    if state.store?, do: :ok = ConversationStore.append_inbox(item, state.agent_id)
+
+    if state.store?,
+      do:
+        append_store_best_effort(
+          ConversationStore.append_inbox(item, state.agent_id),
+          state.agent_id,
+          "enqueue_daemon"
+        )
 
     if state.compact_task || state.task do
       state = put_daemon_inbox(state, daemon_inbox(state) ++ [item])
@@ -768,10 +816,11 @@ defmodule Brood.Server.Conversation do
     # Steered messages are control input, not user inbox entries. Keep them
     # out of `inbox` so queue counts, editing, and queued-message UI remain
     # exclusively about messages waiting behind the active run.
-    :ok =
-      AgentMetadata.update(state.agent_id, %{
-        last_received_at: DateTime.utc_now() |> DateTime.to_iso8601()
-      })
+    update_metadata_best_effort(
+      state.agent_id,
+      %{last_received_at: DateTime.utc_now() |> DateTime.to_iso8601()},
+      "steer"
+    )
 
     # Slice 2 (card 3695): a steer item is journaled on arrival with a durable
     # id, exactly like a queued message, BEFORE it mutates live state. Delivery
@@ -791,7 +840,14 @@ defmodule Brood.Server.Conversation do
       end
 
     item = Map.put(item, :lane, "steer")
-    if state.store?, do: :ok = ConversationStore.append_inbox(item, state.agent_id)
+
+    if state.store?,
+      do:
+        append_store_best_effort(
+          ConversationStore.append_inbox(item, state.agent_id),
+          state.agent_id,
+          "steer"
+        )
 
     if state.compact_task || state.task do
       state = %{state | steer_queue: state.steer_queue ++ [item]}
@@ -837,22 +893,38 @@ defmodule Brood.Server.Conversation do
     recovery? = Keyword.get(opts, :recovery, false)
     skip_auto_compact? = Keyword.get(opts, :skip_auto_compact, false)
 
-    state =
-      state
-      |> count_woken_goal_turn()
-      |> clear_goal_wait()
-      |> refresh_settings()
-      |> Map.put(:recovery_attempt, recovery?)
-      |> Map.put(:compact_request, if(recovery?, do: state.compact_request))
-      |> Map.put(:overflow_compacted, if(recovery?, do: state.overflow_compacted, else: false))
-      |> maybe_clear_completed_todos(recovery?)
+    case reload_strict_settings(state) do
+      {:ok, state} ->
+        state =
+          state
+          |> count_woken_goal_turn()
+          |> clear_goal_wait()
+          |> Map.put(:recovery_attempt, recovery?)
+          |> Map.put(:compact_request, if(recovery?, do: state.compact_request))
+          |> Map.put(
+            :overflow_compacted,
+            if(recovery?, do: state.overflow_compacted, else: false)
+          )
+          |> maybe_clear_completed_todos(recovery?)
 
-    if not skip_auto_compact? and auto_compact_needed?(state) and
-         Compaction.needed?(state.messages) do
-      start_compaction(state, resume: true, automatic?: true)
-    else
-      start_inference_task(state)
+        if not skip_auto_compact? and auto_compact_needed?(state) and
+             Compaction.needed?(state.messages) do
+          start_compaction(state, resume: true, automatic?: true)
+        else
+          start_inference_task(state)
+        end
+
+      {:error, reason} ->
+        fail_closed_metadata_error(state, reason)
     end
+  end
+
+  defp fail_closed_metadata_error(state, reason) do
+    error = "refusing to run turn: #{AgentMetadata.format_error(reason)}"
+    Logger.warning("Conversation #{state.agent_id} #{error}")
+    publish_live_status(state.agent_id, state.settings, "idle")
+    broadcast(state, %{event: "assistant.failed", error: error})
+    %{state | task: nil}
   end
 
   defp start_inference_task(state) do
@@ -1075,11 +1147,14 @@ defmodule Brood.Server.Conversation do
   defp stale_nudge_message_suffix(stale?), do: Messages.stale_nudge_message_suffix(stale?)
 
   defp settle_goal(state, :complete) do
-    :ok =
-      AgentMetadata.update(state.agent_id, %{
+    update_metadata_best_effort(
+      state.agent_id,
+      %{
         goal_status: "complete",
         goal_turns: state.settings.goal_turns
-      })
+      },
+      "settle_goal.complete"
+    )
 
     state = refresh_settings(state)
     broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
@@ -1112,7 +1187,7 @@ defmodule Brood.Server.Conversation do
   end
 
   defp settle_goal(state, :missing) do
-    :ok = AgentMetadata.update(state.agent_id, %{goal_status: "paused"})
+    update_metadata_best_effort(state.agent_id, %{goal_status: "paused"}, "settle_goal.missing")
     state = refresh_settings(state)
     broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
 
@@ -1201,7 +1276,7 @@ defmodule Brood.Server.Conversation do
   defp count_woken_goal_turn(state) do
     if Map.get(state, :goal_waiting_children?, false) and Goal.active?(state.settings) do
       turns = (state.settings.goal_turns || 0) + 1
-      :ok = AgentMetadata.update(state.agent_id, %{goal_turns: turns})
+      update_metadata_best_effort(state.agent_id, %{goal_turns: turns}, "woken_goal_turn")
       state = refresh_settings(state)
       broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
       state
@@ -1352,8 +1427,11 @@ defmodule Brood.Server.Conversation do
     turns = (state.settings.goal_turns || 0) + 1
 
     if turns >= Goal.max_turns() do
-      :ok =
-        AgentMetadata.update(state.agent_id, %{goal_status: "paused", goal_turns: turns})
+      update_metadata_best_effort(
+        state.agent_id,
+        %{goal_status: "paused", goal_turns: turns},
+        "continue_goal.budget"
+      )
 
       state = refresh_settings(state)
       broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
@@ -1366,7 +1444,7 @@ defmodule Brood.Server.Conversation do
 
       persist_system(state, note)
     else
-      :ok = AgentMetadata.update(state.agent_id, %{goal_turns: turns})
+      update_metadata_best_effort(state.agent_id, %{goal_turns: turns}, "continue_goal")
       state = refresh_settings(state)
       broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
 
@@ -1380,21 +1458,24 @@ defmodule Brood.Server.Conversation do
   end
 
   defp pause_goal(state, reason) do
-    state = clear_goal_wait(state)
-
     if Goal.active?(state.settings) do
-      :ok = AgentMetadata.update(state.agent_id, %{goal_status: "paused"})
-      state = refresh_settings(state)
-      broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
+      case update_metadata_best_effort(state.agent_id, %{goal_status: "paused"}, "pause_goal") do
+        :ok ->
+          state = state |> clear_goal_wait() |> refresh_settings()
+          broadcast(state, %{event: "goal.updated", goal: goal_snapshot(state.settings)})
 
-      note = %{
-        role: "system",
-        text: "Standing goal paused (#{reason}). Use /goal resume to continue."
-      }
+          note = %{
+            role: "system",
+            text: "Standing goal paused (#{reason}). Use /goal resume to continue."
+          }
 
-      persist_system(state, note)
+          persist_system(state, note)
+
+        :error ->
+          state
+      end
     else
-      state
+      clear_goal_wait(state)
     end
   end
 
@@ -2563,6 +2644,16 @@ defmodule Brood.Server.Conversation do
   end
 
   defp start_compaction(state, opts) do
+    case reload_strict_settings(state) do
+      {:ok, state} ->
+        do_start_compaction(state, opts)
+
+      {:error, reason} ->
+        fail_closed_metadata_error(state, reason)
+    end
+  end
+
+  defp do_start_compaction(state, opts) do
     resume? = Keyword.get(opts, :resume, false)
     mid_turn? = Keyword.get(opts, :mid_turn?, false)
     automatic? = Keyword.get(opts, :automatic?, false)
@@ -2578,7 +2669,7 @@ defmodule Brood.Server.Conversation do
         Compaction.partition(state.messages, resume: resume?)
       end
 
-    settings = refresh_settings(state).settings
+    settings = state.settings
     limit = AgentMetadata.context_limit(settings.provider, settings.model)
     before_tokens = Usage.deciding_tokens(state)
     projection = Map.get(state.metadata, :projection)
@@ -2771,16 +2862,37 @@ defmodule Brood.Server.Conversation do
           |> Map.put(:input_tokens_source, :estimated)
 
         if state.store? do
-          :ok =
+          append_store_best_effort(
             ConversationStore.append_compact(
               state.agent_id,
               length(compact.kept) + length(suffix)
-            )
+            ),
+            state.agent_id,
+            "apply_compact"
+          )
 
-          Enum.each(messages, &ConversationStore.append_message(&1, state.agent_id))
+          Enum.each(
+            messages,
+            &append_store_best_effort(
+              ConversationStore.append_message(&1, state.agent_id),
+              state.agent_id,
+              "apply_compact.message"
+            )
+          )
+
           rejournal_pending_inbox(state)
-          :ok = ConversationStore.append_metadata(metadata, state.agent_id)
-          :ok = ConversationStore.clear_provider_session(state.agent_id)
+
+          append_store_best_effort(
+            ConversationStore.append_metadata(metadata, state.agent_id),
+            state.agent_id,
+            "apply_compact.metadata"
+          )
+
+          append_store_best_effort(
+            ConversationStore.clear_provider_session(state.agent_id),
+            state.agent_id,
+            "apply_compact.clear_session"
+          )
         end
 
         state = %{
@@ -2918,9 +3030,64 @@ defmodule Brood.Server.Conversation do
 
   defp context_fits(state, provider, model), do: Usage.context_fits(state, provider, model)
 
-  defp agent_settings(agent_id, _options), do: AgentMetadata.load(agent_id)
+  defp load_initial_settings(agent_id, _options) do
+    case AgentMetadata.load_strict(agent_id) do
+      {:ok, settings} -> {:ok, settings}
+      {:error, :enoent} -> {:ok, AgentMetadata.load(agent_id)}
+      {:error, _} = error -> error
+    end
+  end
 
-  defp refresh_settings(state), do: %{state | settings: AgentMetadata.load(state.agent_id)}
+  defp reload_strict_settings(state) do
+    case AgentMetadata.load_strict(state.agent_id) do
+      {:ok, settings} ->
+        {:ok, %{state | settings: settings}}
+
+      {:error, :enoent} when not state.store? ->
+        {:ok, %{state | settings: AgentMetadata.load(state.agent_id)}}
+
+      {:error, :enoent} ->
+        {:ok, state}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Conversation refused to reload metadata for #{state.agent_id}: #{AgentMetadata.format_error(reason)}"
+        )
+
+        {:error, reason}
+    end
+  end
+
+  defp refresh_settings(state) do
+    case reload_strict_settings(state) do
+      {:ok, updated} -> updated
+      {:error, _reason} -> state
+    end
+  end
+
+  defp update_metadata_best_effort(agent_id, changes, context) do
+    case AgentMetadata.update(agent_id, changes) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "Conversation skipped metadata update (#{context}) for #{agent_id}: #{AgentMetadata.format_error(reason)}"
+        )
+
+        :error
+    end
+  end
+
+  defp append_store_best_effort(:ok, _agent_id, _context), do: :ok
+
+  defp append_store_best_effort({:error, reason}, agent_id, context) do
+    Logger.warning(
+      "Conversation skipped store append (#{context}) for #{agent_id}: #{AgentMetadata.format_error(reason)}"
+    )
+
+    :error
+  end
 
   defp maybe_clear_completed_todos(state, true), do: state
 

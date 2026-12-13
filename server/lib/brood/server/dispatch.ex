@@ -1,6 +1,8 @@
 defmodule Brood.Server.Dispatch do
   @moduledoc false
 
+  require Logger
+
   alias Brood.Server.AgentMetadata
   alias Brood.Server.Agents
   alias Brood.Server.Attachments
@@ -41,6 +43,10 @@ defmodule Brood.Server.Dispatch do
           | conversation:
               conversation |> ConversationRead.for_display() |> ConversationRead.transport()
         }
+
+      {:response, ^id, %{error: reason} = result}
+      when not is_binary(reason) and not is_atom(reason) ->
+        %{result | error: AgentMetadata.format_error(reason)}
 
       {:response, ^id, result} ->
         result
@@ -475,8 +481,11 @@ defmodule Brood.Server.Dispatch do
           # agent update succeeds, so a context-limit rejection cannot change
           # the default behind the user's back.
           case AgentMetadata.update_defaults(%{provider: agent.provider, model: agent.model}) do
-            {:ok, defaults} -> send(server, {:response, id, %{agent: agent, defaults: defaults}})
-            {:error, reason} -> send(server, {:response, id, %{error: reason}})
+            {:ok, defaults} ->
+              send(server, {:response, id, %{agent: agent, defaults: defaults}})
+
+            {:error, reason} ->
+              send(server, {:response, id, %{error: reason}})
           end
         else
           send(server, {:response, id, %{agent: agent}})
@@ -620,7 +629,16 @@ defmodule Brood.Server.Dispatch do
     result =
       case result do
         {:ok, conversation} ->
-          :ok = AgentMetadata.mark_read(agent)
+          case AgentMetadata.mark_read(agent) do
+            :ok ->
+              :ok
+
+            {:error, reason} ->
+              Logger.warning(
+                "Dispatch conversation.get could not mark #{agent} read: #{AgentMetadata.format_error(reason)}"
+              )
+          end
+
           Agents.broadcast_agent_updated(agent)
 
           :telemetry.execute(

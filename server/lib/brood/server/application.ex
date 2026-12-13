@@ -1,3 +1,20 @@
+defmodule Brood.Server.Supervisor do
+  @moduledoc false
+  use Supervisor
+
+  def start_link(children) do
+    Supervisor.start_link(__MODULE__, children, name: __MODULE__)
+  end
+
+  @impl true
+  def init(children) do
+    # Owned directly by the top-level Supervisor process so no killable
+    # :one_for_one worker can wipe active metadata-lock ownership.
+    :ok = Brood.Server.AgentMetadata.Lock.ensure_table()
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+end
+
 defmodule Brood.Server.Application do
   use Application
 
@@ -11,6 +28,7 @@ defmodule Brood.Server.Application do
         Brood.Server.LiveStatus,
         {Task.Supervisor, name: Brood.Server.TaskSupervisor},
         Brood.Server.Metrics,
+        Brood.Server.AgentMetadata.Lock,
         Brood.Server.WorktreeLock,
         Brood.Server.Tinfoil.Proxy,
         Brood.Server.BackgroundJobs.Supervisor,
@@ -26,7 +44,7 @@ defmodule Brood.Server.Application do
       ] ++
         update_check_children() ++ gateway_children() ++ mesh_children()
 
-    Supervisor.start_link(children, strategy: :one_for_one, name: Brood.Server.Supervisor)
+    Brood.Server.Supervisor.start_link(children)
   end
 
   # A development daemon runs from source: the CDN channel is meaningless for

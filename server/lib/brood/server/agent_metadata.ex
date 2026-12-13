@@ -1,5 +1,10 @@
 defmodule Brood.Server.AgentMetadata do
   @moduledoc false
+
+  require Logger
+
+  alias Brood.Server.AgentMetadata.Lock
+
   @defaults %{
     provider: "codex",
     model: "gpt-5.6-luna",
@@ -45,35 +50,44 @@ defmodule Brood.Server.AgentMetadata do
   @min_compact_ratio 0.50
   @max_compact_ratio 0.99
 
-  def load(id) do
-    case File.read(path(id)) do
-      {:ok, contents} ->
-        case Jason.decode(contents) do
-          {:ok, metadata} ->
-            atomized = atomize(metadata) |> strip_global_keys()
+  @doc """
+  Strictly reads and decodes an agent's persisted metadata without falling back
+  to synthetic defaults or mutating disk.
+  """
+  def load_strict(id) when is_binary(id) do
+    case read_raw(id) do
+      {:ok, raw} ->
+        {_atomized, migrated} = normalize_loaded(raw, id)
+        {:ok, migrated}
 
-            migrated =
-              defaults()
-              |> Map.merge(atomized)
-              |> migrate_permission_mode(atomized)
-              |> migrate_antigravity_model(atomized)
-              |> Map.update(:allow_outside_workdir, false, &(&1 == true))
-              |> Map.update(:orchestrator, false, &(&1 == true))
+      {:error, _} = error ->
+        error
+    end
+  end
 
-            if migrated.permission_mode != atomized[:permission_mode] or
-                 migrated.model != atomized[:model] or
-                 Map.has_key?(atomized, :restrictive_repl) do
-              :ok = save(id, migrated)
-            end
+  def load(id) when is_binary(id) do
+    case read_raw(id) do
+      {:ok, raw} ->
+        {atomized, migrated} = normalize_loaded(raw, id)
 
-            migrated
-
-          _ ->
-            defaults() |> Map.put(:id, id) |> Map.put(:name, id)
+        if needs_load_migration?(atomized, migrated) do
+          case maybe_persist_load_migration(id) do
+            {:error, :lock_unavailable} -> migrated
+            result -> result
+          end
+        else
+          migrated
         end
 
-      _ ->
-        defaults() |> Map.put(:id, id) |> Map.put(:name, id)
+      {:error, :enoent} ->
+        fallback_metadata(id)
+
+      {:error, reason} ->
+        Logger.warning(
+          "AgentMetadata.load/1 failed to read #{path(id)}: #{inspect(reason)}; returning fallback without writing"
+        )
+
+        fallback_metadata(id)
     end
   end
 
@@ -81,18 +95,67 @@ defmodule Brood.Server.AgentMetadata do
   # agent must earn it by declaring its lane via Brood.identify/2 on its first turn.
   # A generated placeholder would read as meaningful in the registry when it
   # is not.
-  def create(id, initial \\ %{}) when is_map(initial),
-    do:
-      save(
-        id,
-        defaults()
-        |> Map.merge(%{
-          id: id,
-          name: "",
-          created_at: DateTime.utc_now() |> DateTime.to_iso8601()
-        })
-        |> Map.merge(initial)
-      )
+  def create(id, initial \\ %{}) when is_binary(id) and is_map(initial) do
+    with_agent_lock(id, fn ->
+      write_metadata(id, Map.merge(new_record(id), initial))
+    end)
+  end
+
+  @doc """
+  Creates metadata for `id` only when no file exists yet (`:enoent`),
+  serialized under the per-agent lock. Returns `:ok` if the file already
+  exists and decodes cleanly or was freshly created; returns `{:error, reason}`
+  without overwriting if the existing file is corrupt or unreadable.
+  """
+  def create_if_missing(id, initial \\ %{}) when is_binary(id) and is_map(initial) do
+    with_agent_lock(id, fn ->
+      case read_raw(id) do
+        {:ok, _stored} ->
+          :ok
+
+        {:error, :enoent} ->
+          write_metadata(id, Map.merge(new_record(id), initial))
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata.create_if_missing/2 refused to overwrite #{path(id)} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
+  end
+
+  @doc "Formats an AgentMetadata error reason into a JSON-safe string."
+  def format_error({:corrupt_metadata, id, reason}),
+    do: "corrupt metadata for agent #{id}: #{format_error(reason)}"
+
+  def format_error({:metadata_error, id, reason}),
+    do: "metadata error for agent #{id}: #{format_error(reason)}"
+
+  def format_error({:corrupt, {:invalid_id, _}}),
+    do: "corrupt metadata: missing or mismatched agent id"
+
+  def format_error({:corrupt, :not_a_map}),
+    do: "corrupt metadata: expected a JSON object"
+
+  def format_error({:corrupt, %Jason.DecodeError{} = error}),
+    do: "corrupt metadata: #{Exception.message(error)}"
+
+  def format_error({:corrupt, reason}),
+    do: "corrupt metadata: #{inspect(reason)}"
+
+  def format_error(reason) when is_binary(reason), do: reason
+
+  def format_error(reason) when is_atom(reason) do
+    formatted = reason |> :file.format_error() |> List.to_string()
+
+    if String.starts_with?(formatted, "unknown POSIX error"),
+      do: Atom.to_string(reason),
+      else: formatted
+  end
+
+  def format_error(reason), do: inspect(reason)
 
   @doc """
   The agent's effective role: "agent" or "subagent". The subagent flag is
@@ -104,16 +167,64 @@ defmodule Brood.Server.AgentMetadata do
 
   def role(id) when is_binary(id), do: role(load(id))
 
-  def save(id, metadata) do
-    :ok = File.mkdir_p(Path.dirname(path(id)))
-    File.write(path(id), Jason.encode!(strip_global_keys(metadata)) <> "\n")
+  def save(id, metadata) when is_binary(id) and is_map(metadata) do
+    with_agent_lock(id, fn ->
+      write_metadata(id, metadata)
+    end)
   end
 
   defp strip_global_keys(metadata) when is_map(metadata) do
     Map.drop(metadata, @removed_public_keys ++ Enum.map(@removed_public_keys, &Atom.to_string/1))
   end
 
-  def update(id, changes) do
+  def update(id, changes) when is_binary(id) and is_map(changes) do
+    update(id, fn _current -> changes end)
+  end
+
+  def update(id, fun) when is_binary(id) and is_function(fun, 1) do
+    with_agent_lock(id, fn ->
+      case read_for_mutation(id) do
+        {:ok, current, existed?} ->
+          raw_changes = fun.(current)
+
+          if not is_map(raw_changes) do
+            {:error, :invalid_changes}
+          else
+            {changes, prefs} = prepare_update_changes(raw_changes)
+
+            cond do
+              map_size(changes) == 0 and prefs.context_limit == :absent and
+                  prefs.compact_ratio == :absent ->
+                :ok
+
+              existed? and map_size(changes) == 0 ->
+                persist_update_preferences(current, changes, prefs)
+
+              true ->
+                model_changed? =
+                  Map.has_key?(changes, :provider) or Map.has_key?(changes, :model)
+
+                metadata =
+                  current
+                  |> Map.merge(changes)
+                  |> apply_fast_mode_default(model_changed?, changes)
+                  |> apply_effort_default(model_changed?, changes)
+
+                commit_metadata_and_preferences(id, current, existed?, metadata, changes, prefs)
+            end
+          end
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata.update/2 refused to overwrite #{path(id)} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
+  end
+
+  defp prepare_update_changes(changes) do
     changes =
       if Map.has_key?(changes, :description) and
            not Map.has_key?(changes, :description_from_template) do
@@ -124,39 +235,94 @@ defmodule Brood.Server.AgentMetadata do
 
     {context_limit, changes} = Map.pop(changes, :context_limit, :absent)
     {compact_ratio, changes} = pop_compact_ratio(changes)
-    model_changed? = Map.has_key?(changes, :provider) or Map.has_key?(changes, :model)
+    {changes, %{context_limit: context_limit, compact_ratio: compact_ratio}}
+  end
 
-    metadata =
-      load(id)
-      |> Map.merge(changes)
-      |> apply_fast_mode_default(model_changed?, changes)
-      |> apply_effort_default(model_changed?, changes)
+  defp has_preference_writes?(changes, prefs) do
+    Map.has_key?(changes, :fast_mode) or
+      Map.has_key?(changes, :effort) or
+      prefs.context_limit != :absent or
+      prefs.compact_ratio != :absent
+  end
 
-    :ok = save(id, metadata)
+  defp commit_metadata_and_preferences(id, current, existed?, metadata, changes, prefs) do
+    if has_preference_writes?(changes, prefs) do
+      # Hold defaults_lock inside agent_lock (strict agent -> defaults order):
+      # strictly validate defaults.json BEFORE writing metadata.json, then
+      # write metadata.json first so a metadata write failure never leaves
+      # defaults.json half-committed, and roll back metadata.json if saving
+      # defaults.json fails unexpectedly.
+      with_defaults_lock(fn ->
+        case read_defaults_for_mutation() do
+          {:ok, existing_defaults} ->
+            updated_defaults =
+              apply_update_preferences(existing_defaults, metadata, changes, prefs)
 
-    # Fast Mode is a model preference, not a global switch. Record an explicit
-    # /fast choice against the selected provider/model for later switches and
-    # future agents. Seed defaults for new conversations are owned by
-    # update_defaults/1 (settings), not by per-agent switches.
-    if Map.has_key?(changes, :fast_mode) do
-      :ok = save_fast_mode_preference(metadata, metadata.fast_mode)
+            with :ok <- write_metadata(id, metadata) do
+              case save_defaults(updated_defaults) do
+                :ok ->
+                  :ok
+
+                {:error, _} = error ->
+                  if existed?, do: _ = write_metadata(id, current)
+                  error
+              end
+            end
+
+          {:error, _} = error ->
+            error
+        end
+      end)
+    else
+      write_metadata(id, metadata)
     end
+  end
 
-    # Effort follows the same shape: an explicit /effort choice is a preference
-    # for the selected model, restored whenever that model is chosen again.
-    if Map.has_key?(changes, :effort) do
-      :ok = save_effort_preference(metadata, metadata.effort)
+  defp persist_update_preferences(metadata, changes, prefs) do
+    if has_preference_writes?(changes, prefs) do
+      update_defaults_file(&apply_update_preferences(&1, metadata, changes, prefs))
+    else
+      :ok
     end
+  end
 
-    if context_limit != :absent do
-      :ok = save_context_limit_preference(metadata, context_limit)
+  defp apply_update_preferences(defaults, metadata, changes, prefs) do
+    defaults
+    |> maybe_put_fast_mode_preference(changes, metadata)
+    |> maybe_put_effort_preference(changes, metadata)
+    |> then(fn acc ->
+      if prefs.context_limit != :absent,
+        do:
+          put_context_limit_preference(
+            acc,
+            metadata.provider,
+            metadata.model,
+            prefs.context_limit
+          ),
+        else: acc
+    end)
+    |> then(fn acc ->
+      if prefs.compact_ratio != :absent,
+        do: put_compact_ratio(acc, prefs.compact_ratio),
+        else: acc
+    end)
+  end
+
+  defp read_defaults_for_mutation do
+    case read_defaults_strict() do
+      {:ok, settings} ->
+        {:ok, settings}
+
+      {:error, :enoent} ->
+        {:ok, %{}}
+
+      {:error, reason} = error ->
+        Logger.warning(
+          "AgentMetadata refused to overwrite #{defaults_path()} after read error: #{inspect(reason)}"
+        )
+
+        error
     end
-
-    if compact_ratio != :absent do
-      :ok = save_compact_ratio(compact_ratio)
-    end
-
-    :ok
   end
 
   @doc """
@@ -188,38 +354,44 @@ defmodule Brood.Server.AgentMetadata do
         {:error, "invalid defaults"}
 
       true ->
-        current = defaults()
-        merged = Map.merge(current, allowed)
+        with_defaults_lock(fn ->
+          case read_defaults_strict() do
+            {:ok, existing} ->
+              do_update_defaults(existing, allowed, existing)
 
-        seed =
-          defaults_file()
-          |> Map.merge(stringify_seed(Map.take(merged, @seed_defaults)))
+            {:error, :enoent} ->
+              do_update_defaults(%{}, allowed, nil)
 
-        :ok = save_defaults(seed)
+            {:error, reason} ->
+              Logger.warning(
+                "AgentMetadata.update_defaults/1 refused to overwrite #{defaults_path()} after read error: #{inspect(reason)}"
+              )
 
-        # Only an explicit effort choice records a per-model preference. A bare
-        # model default change must not clobber a previously remembered effort.
-        if Map.has_key?(allowed, :effort) do
-          :ok = save_effort_preference(merged, merged.effort)
-        end
-
-        if Map.has_key?(allowed, :fast_mode) do
-          :ok = save_fast_mode_preference(merged, merged.fast_mode)
-        end
-
-        if Map.has_key?(allowed, :context_limit) do
-          :ok = save_context_limit_preference(merged, allowed.context_limit)
-        end
-
-        if Map.has_key?(allowed, :compact_ratio) do
-          :ok = save_compact_ratio(allowed.compact_ratio)
-        end
-
-        {:ok, payload()}
+              {:error, reason}
+          end
+        end)
     end
   end
 
   def update_defaults(_), do: {:error, "invalid defaults"}
+
+  defp do_update_defaults(existing, allowed, seed_source) do
+    current = defaults_from(seed_source)
+    merged = Map.merge(current, allowed)
+
+    updated =
+      existing
+      |> Map.merge(stringify_seed(Map.take(merged, @seed_defaults)))
+      |> maybe_put_effort_preference(allowed, merged)
+      |> maybe_put_fast_mode_preference(allowed, merged)
+      |> maybe_put_context_limit_preference(allowed, merged)
+      |> maybe_put_compact_ratio(allowed)
+
+    case save_defaults(updated) do
+      :ok -> {:ok, payload()}
+      {:error, _} = error -> error
+    end
+  end
 
   @doc "Whether new conversations are funneled to the durable orchestrator."
   def funnel? do
@@ -228,7 +400,7 @@ defmodule Brood.Server.AgentMetadata do
 
   @doc "Elect or decline install-wide funneling of new conversations."
   def set_funnel(enabled) when is_boolean(enabled) do
-    save_defaults(Map.put(defaults_file(), "funnel", enabled))
+    update_defaults_file(&Map.put(&1, "funnel", enabled))
   end
 
   @doc "New-conversation defaults for the settings page."
@@ -254,21 +426,44 @@ defmodule Brood.Server.AgentMetadata do
   preferences still apply, exactly as a /model switch would restore them.
   """
   def pin_model(id, %{provider: provider, model: model} = settings)
-      when is_binary(provider) and is_binary(model) do
-    metadata =
-      load(id)
-      |> Map.merge(settings)
-      |> apply_fast_mode_default(true, settings)
-      |> apply_effort_default(true, settings)
+      when is_binary(id) and is_binary(provider) and is_binary(model) do
+    with_agent_lock(id, fn ->
+      case read_for_mutation(id) do
+        {:ok, current, _existed?} ->
+          metadata =
+            current
+            |> Map.merge(settings)
+            |> apply_fast_mode_default(true, settings)
+            |> apply_effort_default(true, settings)
 
-    save(id, metadata)
+          write_metadata(id, metadata)
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata.pin_model/2 refused to overwrite #{path(id)} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
   end
 
   def pin_model(id, %{effort: effort} = settings)
-      when is_binary(effort) and not is_map_key(settings, :provider) and
+      when is_binary(id) and is_binary(effort) and not is_map_key(settings, :provider) and
              not is_map_key(settings, :model) do
-    metadata = load(id) |> Map.put(:effort, effort)
-    save(id, metadata)
+    with_agent_lock(id, fn ->
+      case read_for_mutation(id) do
+        {:ok, current, _existed?} ->
+          write_metadata(id, Map.put(current, :effort, effort))
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata.pin_model/2 refused to overwrite #{path(id)} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
   end
 
   @doc "Whether this agent has a finalized turn the terminal user has not opened."
@@ -281,9 +476,28 @@ defmodule Brood.Server.AgentMetadata do
   def mark_read(id), do: update(id, %{unread: false})
 
   @doc "Legacy metadata predates per-agent unread state and therefore starts read."
-  def ensure_read_marker(id) do
-    metadata = load(id)
-    if Map.has_key?(metadata, :unread), do: :ok, else: update(id, %{unread: false})
+  def ensure_read_marker(id) when is_binary(id) do
+    with_agent_lock(id, fn ->
+      case read_raw(id) do
+        {:ok, stored} ->
+          if Map.has_key?(stored, "unread") do
+            :ok
+          else
+            {_atomized, current} = normalize_loaded(stored, id)
+            write_metadata(id, Map.put(current, :unread, false))
+          end
+
+        {:error, :enoent} ->
+          :ok
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata.ensure_read_marker/1 skipped #{path(id)} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
   end
 
   @doc """
@@ -293,22 +507,52 @@ defmodule Brood.Server.AgentMetadata do
   at creation - keeping project-scope isolation a plain equality on concrete
   roots with no permissive nil.
   """
-  def ensure_project_root_marker(id) do
-    with {:ok, contents} <- File.read(path(id)),
-         {:ok, stored} when is_map(stored) <- Jason.decode(contents),
-         false <- is_binary(stored["project_root"]) and stored["project_root"] != "" do
-      update(id, %{project_root: Brood.Server.Paths.project_root()})
-    else
-      _ -> :ok
-    end
+  def ensure_project_root_marker(id) when is_binary(id) do
+    with_agent_lock(id, fn ->
+      case read_raw(id) do
+        {:ok, stored} ->
+          if is_binary(stored["project_root"]) and stored["project_root"] != "" do
+            :ok
+          else
+            {_atomized, current} = normalize_loaded(stored, id)
+
+            write_metadata(
+              id,
+              Map.put(current, :project_root, Brood.Server.Paths.project_root())
+            )
+          end
+
+        {:error, :enoent} ->
+          :ok
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata.ensure_project_root_marker/1 skipped #{path(id)} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
   end
 
   def defaults do
-    settings =
-      case read_defaults() do
-        {:ok, metadata} -> Map.merge(@defaults, Map.take(atomize(metadata), @seed_defaults))
-        :error -> environment_defaults()
-      end
+    case read_defaults() do
+      {:ok, metadata} -> defaults_from(metadata)
+      :error -> defaults_from(nil)
+    end
+  end
+
+  defp defaults_from(nil) do
+    settings = environment_defaults()
+
+    settings
+    |> Map.put(:effort, effective_effort(settings))
+    |> Map.put(:fast_mode, effective_fast_mode(settings))
+    |> migrate_permission_mode(settings)
+  end
+
+  defp defaults_from(metadata) when is_map(metadata) do
+    settings = Map.merge(@defaults, Map.take(atomize(metadata), @seed_defaults))
 
     settings
     |> Map.put(:effort, effective_effort(settings))
@@ -379,18 +623,23 @@ defmodule Brood.Server.AgentMetadata do
     end
   end
 
-  defp save_effort_preference(metadata, effort) do
-    defaults = defaults_file()
+  defp put_effort_preference(defaults, metadata, effort) do
     preferences = Map.get(defaults, @effort_preferences, %{})
     preferences = if is_map(preferences), do: preferences, else: %{}
 
-    save_defaults(
-      Map.put(
-        defaults,
-        @effort_preferences,
-        Map.put(preferences, model_key(metadata.provider, metadata.model), effort)
-      )
+    Map.put(
+      defaults,
+      @effort_preferences,
+      Map.put(preferences, model_key(metadata.provider, metadata.model), effort)
     )
+  end
+
+  defp maybe_put_effort_preference(defaults, allowed, merged) do
+    # Only an explicit effort choice records a per-model preference. A bare
+    # model default change must not clobber a previously remembered effort.
+    if Map.has_key?(allowed, :effort),
+      do: put_effort_preference(defaults, merged, merged.effort),
+      else: defaults
   end
 
   # nil means unset; false is an explicit user choice to leave Fast Mode off.
@@ -413,18 +662,21 @@ defmodule Brood.Server.AgentMetadata do
     end
   end
 
-  defp save_fast_mode_preference(metadata, fast_mode) do
-    defaults = defaults_file()
+  defp put_fast_mode_preference(defaults, metadata, fast_mode) do
     preferences = Map.get(defaults, @fast_mode_preferences, %{})
     preferences = if is_map(preferences), do: preferences, else: %{}
 
-    save_defaults(
-      Map.put(
-        defaults,
-        @fast_mode_preferences,
-        Map.put(preferences, model_key(metadata.provider, metadata.model), fast_mode)
-      )
+    Map.put(
+      defaults,
+      @fast_mode_preferences,
+      Map.put(preferences, model_key(metadata.provider, metadata.model), fast_mode)
     )
+  end
+
+  defp maybe_put_fast_mode_preference(defaults, allowed, merged) do
+    if Map.has_key?(allowed, :fast_mode),
+      do: put_fast_mode_preference(defaults, merged, merged.fast_mode),
+      else: defaults
   end
 
   @doc """
@@ -444,15 +696,15 @@ defmodule Brood.Server.AgentMetadata do
         {:error, "invalid context limit"}
 
       true ->
-        :ok = save_context_limit_preference(provider, model, limit)
-
-        {:ok,
-         %{
-           provider: provider,
-           model: model,
-           context_limit: context_limit(provider, model),
-           catalog_context_limit: Brood.Server.Provider.Router.context_limit(provider, model)
-         }}
+        with :ok <- save_context_limit_preference(provider, model, limit) do
+          {:ok,
+           %{
+             provider: provider,
+             model: model,
+             context_limit: context_limit(provider, model),
+             catalog_context_limit: Brood.Server.Provider.Router.context_limit(provider, model)
+           }}
+        end
     end
   end
 
@@ -504,12 +756,24 @@ defmodule Brood.Server.AgentMetadata do
           :error ->
             case coerce_compact_ratio(Map.get(settings, @legacy_compact_ratio_key)) do
               {:ok, ratio} ->
-                :ok =
-                  save_defaults(
-                    settings
-                    |> Map.delete(@legacy_compact_ratio_key)
-                    |> Map.put(@compact_ratio_key, ratio)
-                  )
+                _ =
+                  update_defaults_file(fn current ->
+                    case coerce_compact_ratio(Map.get(current, @compact_ratio_key)) do
+                      {:ok, _} ->
+                        current
+
+                      :error ->
+                        case coerce_compact_ratio(Map.get(current, @legacy_compact_ratio_key)) do
+                          {:ok, legacy_ratio} ->
+                            current
+                            |> Map.delete(@legacy_compact_ratio_key)
+                            |> Map.put(@compact_ratio_key, legacy_ratio)
+
+                          :error ->
+                            current
+                        end
+                    end
+                  end)
 
                 ratio
 
@@ -553,61 +817,81 @@ defmodule Brood.Server.AgentMetadata do
     end
   end
 
-  defp save_context_limit_preference(%{provider: provider, model: model}, value) do
-    save_context_limit_preference(provider, model, value)
-  end
-
   defp save_context_limit_preference(provider, model, nil)
        when is_binary(provider) and is_binary(model) do
-    defaults = defaults_file()
-    preferences = Map.get(defaults, @context_limit_preferences, %{})
-    preferences = if is_map(preferences), do: preferences, else: %{}
-    key = model_key(provider, model)
-
-    save_defaults(Map.put(defaults, @context_limit_preferences, Map.delete(preferences, key)))
+    update_defaults_file(&put_context_limit_preference(&1, provider, model, nil))
   end
 
   defp save_context_limit_preference(provider, model, value)
        when is_binary(provider) and is_binary(model) do
     case coerce_context_limit(value) do
       {:ok, limit} ->
-        defaults = defaults_file()
+        update_defaults_file(&put_context_limit_preference(&1, provider, model, limit))
+
+      :error ->
+        :ok
+    end
+  end
+
+  defp put_context_limit_preference(defaults, provider, model, nil) do
+    preferences = Map.get(defaults, @context_limit_preferences, %{})
+    preferences = if is_map(preferences), do: preferences, else: %{}
+    key = model_key(provider, model)
+
+    Map.put(defaults, @context_limit_preferences, Map.delete(preferences, key))
+  end
+
+  defp put_context_limit_preference(defaults, provider, model, value) do
+    case coerce_context_limit(value) do
+      {:ok, limit} ->
         preferences = Map.get(defaults, @context_limit_preferences, %{})
         preferences = if is_map(preferences), do: preferences, else: %{}
 
-        save_defaults(
-          Map.put(
-            defaults,
-            @context_limit_preferences,
-            Map.put(preferences, model_key(provider, model), limit)
-          )
+        Map.put(
+          defaults,
+          @context_limit_preferences,
+          Map.put(preferences, model_key(provider, model), limit)
         )
 
       :error ->
-        :ok
+        defaults
     end
   end
 
-  defp save_compact_ratio(nil) do
-    save_defaults(
-      defaults_file()
-      |> Map.delete(@compact_ratio_key)
-      |> Map.delete(@legacy_compact_ratio_key)
-    )
+  defp maybe_put_context_limit_preference(defaults, allowed, merged) do
+    if Map.has_key?(allowed, :context_limit),
+      do:
+        put_context_limit_preference(
+          defaults,
+          merged.provider,
+          merged.model,
+          allowed.context_limit
+        ),
+      else: defaults
   end
 
-  defp save_compact_ratio(value) do
+  defp put_compact_ratio(defaults, nil) do
+    defaults
+    |> Map.delete(@compact_ratio_key)
+    |> Map.delete(@legacy_compact_ratio_key)
+  end
+
+  defp put_compact_ratio(defaults, value) do
     case coerce_compact_ratio(value) do
       {:ok, ratio} ->
-        save_defaults(
-          defaults_file()
-          |> Map.delete(@legacy_compact_ratio_key)
-          |> Map.put(@compact_ratio_key, ratio)
-        )
+        defaults
+        |> Map.delete(@legacy_compact_ratio_key)
+        |> Map.put(@compact_ratio_key, ratio)
 
       :error ->
-        :ok
+        defaults
     end
+  end
+
+  defp maybe_put_compact_ratio(defaults, allowed) do
+    if Map.has_key?(allowed, :compact_ratio),
+      do: put_compact_ratio(defaults, allowed.compact_ratio),
+      else: defaults
   end
 
   defp coerce_context_limit(n)
@@ -668,6 +952,216 @@ defmodule Brood.Server.AgentMetadata do
     Map.new(map, fn {key, value} -> {Atom.to_string(key), value} end)
   end
 
+  defp read_raw(id) do
+    case read_json_map(path(id)) do
+      {:ok, raw} ->
+        case Map.get(raw, "id") do
+          ^id -> {:ok, raw}
+          invalid -> {:error, {:corrupt, {:invalid_id, invalid}}}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp read_for_mutation(id) do
+    case read_raw(id) do
+      {:ok, raw} ->
+        {_atomized, migrated} = normalize_loaded(raw, id)
+        {:ok, migrated, true}
+
+      {:error, :enoent} ->
+        {:ok, new_record(id), false}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp normalize_loaded(raw, id) when is_map(raw) do
+    atomized = atomize(raw) |> strip_global_keys()
+
+    migrated =
+      defaults()
+      |> Map.merge(atomized)
+      |> Map.put_new(:id, id)
+      |> Map.put_new(:name, "")
+      |> migrate_permission_mode(atomized)
+      |> migrate_antigravity_model(atomized)
+      |> Map.update(:allow_outside_workdir, false, &(&1 == true))
+      |> Map.update(:orchestrator, false, &(&1 == true))
+
+    {atomized, migrated}
+  end
+
+  defp needs_load_migration?(atomized, migrated) do
+    migrated.permission_mode != atomized[:permission_mode] or
+      migrated.model != atomized[:model] or
+      Map.has_key?(atomized, :restrictive_repl)
+  end
+
+  defp maybe_persist_load_migration(id) do
+    with_agent_lock(id, fn ->
+      case read_raw(id) do
+        {:ok, raw} ->
+          {atomized, migrated} = normalize_loaded(raw, id)
+
+          if needs_load_migration?(atomized, migrated) do
+            case write_metadata(id, migrated) do
+              :ok ->
+                migrated
+
+              {:error, reason} ->
+                Logger.warning(
+                  "AgentMetadata.load/1 failed to persist migration for #{id}: #{inspect(reason)}"
+                )
+
+                migrated
+            end
+          else
+            migrated
+          end
+
+        {:error, :enoent} ->
+          fallback_metadata(id)
+
+        {:error, reason} ->
+          Logger.warning(
+            "AgentMetadata.load/1 skipped migration for #{id} after read error: #{inspect(reason)}"
+          )
+
+          fallback_metadata(id)
+      end
+    end)
+  end
+
+  defp new_record(id) do
+    defaults()
+    |> Map.merge(%{
+      id: id,
+      name: "",
+      created_at: DateTime.utc_now() |> DateTime.to_iso8601()
+    })
+  end
+
+  defp fallback_metadata(id) do
+    defaults() |> Map.put(:id, id) |> Map.put(:name, id)
+  end
+
+  defp write_metadata(id, metadata) do
+    metadata =
+      metadata
+      |> strip_global_keys()
+      |> ensure_persisted_id(id)
+
+    atomic_write(path(id), Jason.encode!(metadata) <> "\n")
+  end
+
+  defp ensure_persisted_id(metadata, id) do
+    metadata
+    |> Map.delete("id")
+    |> Map.put(:id, id)
+  end
+
+  @doc """
+  Serializes `fun` under the per-agent FIFO metadata lock.
+
+  Used by `ConversationStore` so roster-affecting journal appends and their
+  corresponding `metadata.json` count/preview updates execute in the same
+  serialized order.
+  """
+  def with_agent_lock(id, fun) when is_binary(id) and is_function(fun, 0) do
+    with_lock({__MODULE__, Path.expand(root()), id}, fun)
+  end
+
+  defp with_defaults_lock(fun) when is_function(fun, 0) do
+    with_lock({__MODULE__, Path.expand(root()), :defaults}, fun)
+  end
+
+  defp with_lock(lock_key, fun) do
+    Lock.with_lock(lock_key, fun)
+  end
+
+  defp atomic_write(destination, content) do
+    dir = Path.dirname(destination)
+    target_mode = existing_file_mode(destination) || 0o600
+
+    with :ok <- File.mkdir_p(dir),
+         {:ok, tmp} <- write_exclusive_temp(destination, content, target_mode),
+         :ok <- rename_temp(tmp, destination) do
+      :ok
+    end
+  end
+
+  defp existing_file_mode(file_path) do
+    case File.stat(file_path) do
+      {:ok, %File.Stat{type: :regular, mode: mode}} -> Bitwise.band(mode, 0o7777)
+      _ -> nil
+    end
+  end
+
+  defp write_exclusive_temp(destination, content, mode) do
+    tmp =
+      "#{destination}.tmp.#{System.pid()}.#{System.unique_integer([:positive, :monotonic])}"
+
+    case :file.open(tmp, [:write, :binary, :exclusive]) do
+      {:ok, io} ->
+        # Apply restrictive permissions BEFORE writing any JSON contents.
+        result =
+          with :ok <- File.chmod(tmp, mode),
+               :ok <- :file.write(io, content) do
+            :ok
+          end
+
+        close_result = :file.close(io)
+
+        case {result, close_result} do
+          {:ok, :ok} ->
+            {:ok, tmp}
+
+          {{:error, _} = error, _} ->
+            File.rm(tmp)
+            error
+
+          {:ok, {:error, _} = error} ->
+            File.rm(tmp)
+            error
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp rename_temp(tmp, destination) do
+    case File.rename(tmp, destination) do
+      :ok ->
+        :ok
+
+      {:error, _} = error ->
+        File.rm(tmp)
+        error
+    end
+  end
+
+  defp read_json_map(file_path) do
+    case File.read(file_path) do
+      {:ok, contents} ->
+        case Jason.decode(contents) do
+          {:ok, data} when is_map(data) -> {:ok, data}
+          {:ok, _non_map} -> {:error, {:corrupt, :not_a_map}}
+          {:error, reason} -> {:error, {:corrupt, reason}}
+        end
+
+      {:error, :enoent} ->
+        {:error, :enoent}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
   defp defaults_file do
     case read_defaults() do
       {:ok, settings} -> settings
@@ -676,18 +1170,38 @@ defmodule Brood.Server.AgentMetadata do
   end
 
   defp read_defaults do
-    with {:ok, contents} <- File.read(defaults_path()),
-         {:ok, metadata} when is_map(metadata) <- Jason.decode(contents) do
-      {:ok, metadata}
-    else
-      _ -> :error
+    case read_defaults_strict() do
+      {:ok, metadata} -> {:ok, metadata}
+      {:error, _} -> :error
     end
+  end
+
+  defp read_defaults_strict do
+    read_json_map(defaults_path())
+  end
+
+  defp update_defaults_file(fun) when is_function(fun, 1) do
+    with_defaults_lock(fn ->
+      case read_defaults_strict() do
+        {:ok, settings} ->
+          save_defaults(fun.(settings))
+
+        {:error, :enoent} ->
+          save_defaults(fun.(%{}))
+
+        {:error, reason} = error ->
+          Logger.warning(
+            "AgentMetadata refused to overwrite #{defaults_path()} after read error: #{inspect(reason)}"
+          )
+
+          error
+      end
+    end)
   end
 
   defp save_defaults(settings) do
     settings = Map.drop(settings, Enum.map(@removed_public_keys, &Atom.to_string/1))
-    :ok = File.mkdir_p(Path.dirname(defaults_path()))
-    File.write(defaults_path(), Jason.encode!(settings) <> "\n")
+    atomic_write(defaults_path(), Jason.encode!(settings) <> "\n")
   end
 
   def path(id), do: Path.join([root(), "agents", id, "metadata.json"])

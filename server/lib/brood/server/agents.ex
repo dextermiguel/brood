@@ -680,38 +680,59 @@ defmodule Brood.Server.Agents do
         proposed = Map.merge(current, allowed)
         previous = {current.provider, current.model}
         applied = {proposed.provider, proposed.model}
-        :ok = AgentMetadata.update(id, allowed)
 
-        case pid do
-          nil ->
-            if applied != previous do
-              :ok = ConversationStore.append_message(model_change_note(previous, applied), id)
+        case AgentMetadata.update(id, allowed) do
+          :ok ->
+            case pid do
+              nil ->
+                if applied != previous do
+                  case ConversationStore.append_message(
+                         model_change_note(previous, applied),
+                         id
+                       ) do
+                    :ok ->
+                      :ok
+
+                    {:error, reason} ->
+                      Logger.warning(
+                        "update_metadata could not append model change note for #{id}: #{AgentMetadata.format_error(reason)}"
+                      )
+                  end
+                end
+
+              pid ->
+                :ok = Conversation.reload_settings(pid)
+
+                if applied != previous do
+                  :ok = Conversation.note_model_change(previous, applied, pid)
+                end
             end
 
-          pid ->
-            :ok = Conversation.reload_settings(pid)
+            agent = summary(id, pid)
+            broadcast_agents(state)
+            {:reply, {:ok, agent}, state}
 
-            if applied != previous do
-              :ok = Conversation.note_model_change(previous, applied, pid)
-            end
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
         end
-
-        agent = summary(id, pid)
-        broadcast_agents(state)
-        {:reply, {:ok, agent}, state}
 
       true ->
-        if allowed[:archived] == true, do: :ok = BackgroundJobs.cancel_all(id)
-        :ok = AgentMetadata.update(id, allowed)
+        case AgentMetadata.update(id, allowed) do
+          :ok ->
+            if allowed[:archived] == true, do: :ok = BackgroundJobs.cancel_all(id)
 
-        case Map.get(state.agents, id) do
-          pid when is_pid(pid) -> :ok = Conversation.reload_settings(pid)
-          _ -> :ok
+            case Map.get(state.agents, id) do
+              pid when is_pid(pid) -> :ok = Conversation.reload_settings(pid)
+              _ -> :ok
+            end
+
+            agent = summary(id, Map.get(state.agents, id))
+            broadcast_agents(state)
+            {:reply, {:ok, agent}, state}
+
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
         end
-
-        agent = summary(id, Map.get(state.agents, id))
-        broadcast_agents(state)
-        {:reply, {:ok, agent}, state}
     end
   end
 
@@ -739,7 +760,15 @@ defmodule Brood.Server.Agents do
              )}
         end
 
-      :ok = AgentMetadata.mark_read(id)
+      case AgentMetadata.mark_read(id) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning(
+            "snapshot_and_mark_read could not mark #{id} read: #{AgentMetadata.format_error(reason)}"
+          )
+      end
 
       Enum.each(
         state.subscribers,
@@ -760,12 +789,13 @@ defmodule Brood.Server.Agents do
   end
 
   def handle_call({:mark_read, id}, _from, state) do
-    with :ok <- valid_id(id), true <- Map.has_key?(state.agents, id) do
-      {agent, state} = mark_read(state, id)
+    with :ok <- valid_id(id),
+         true <- Map.has_key?(state.agents, id),
+         {:ok, agent, state} <- mark_read(state, id) do
       {:reply, {:ok, agent}, state}
     else
       false -> {:reply, {:error, "unknown agent"}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:error, reason} -> {:reply, {:error, AgentMetadata.format_error(reason)}, state}
     end
   end
 
@@ -798,12 +828,16 @@ defmodule Brood.Server.Agents do
             metadata
         end
 
-      :ok = AgentMetadata.create(id, metadata)
+      case AgentMetadata.create(id, metadata) do
+        :ok ->
+          state = %{state | agents: Map.put(state.agents, id, nil)}
+          agent = Map.put(summary(id, nil), :status, "idle")
+          broadcast_agents(state)
+          {:reply, {:ok, agent}, state}
 
-      state = %{state | agents: Map.put(state.agents, id, nil)}
-      agent = Map.put(summary(id, nil), :status, "idle")
-      broadcast_agents(state)
-      {:reply, {:ok, agent}, state}
+        {:error, reason} ->
+          {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+      end
     end
   end
 
@@ -824,20 +858,16 @@ defmodule Brood.Server.Agents do
         project_root = AgentMetadata.load(from_id)[:project_root]
         id = next_id(state.agents)
 
-        :ok =
-          AgentMetadata.create(id, fork_metadata(from_id, project_root))
-
-        state = start_agent(state, id)
-
-        case Conversation.seed_transcript(prefix, state.agents[id]) do
-          :ok ->
-            agent = summary(id, state.agents[id])
-            broadcast_agents(state)
-            conversation = Conversation.snapshot(state.agents[id])
-            {:reply, {:ok, %{agent: agent, conversation: conversation}}, state}
-
+        with :ok <- AgentMetadata.create(id, fork_metadata(from_id, project_root)),
+             {:ok, state} <- start_agent(state, id),
+             :ok <- Conversation.seed_transcript(prefix, state.agents[id]) do
+          agent = summary(id, state.agents[id])
+          broadcast_agents(state)
+          conversation = Conversation.snapshot(state.agents[id])
+          {:reply, {:ok, %{agent: agent, conversation: conversation}}, state}
+        else
           {:error, reason} ->
-            {:reply, {:error, reason}, state}
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
         end
     end
   end
@@ -849,18 +879,21 @@ defmodule Brood.Server.Agents do
       id = next_id(state.agents)
       name = next_available_name(state, "telegram")
 
-      :ok =
-        AgentMetadata.create(id, %{
-          channel_owner: "telegram",
-          name: name,
-          description: "Telegram channel conversation",
-          project_root: Paths.project_root()
-        })
-
-      state = start_agent(state, id)
-      agent = summary(id, state.agents[id])
-      broadcast_agents(state)
-      {:reply, {:ok, agent}, state}
+      with :ok <-
+             AgentMetadata.create(id, %{
+               channel_owner: "telegram",
+               name: name,
+               description: "Telegram channel conversation",
+               project_root: Paths.project_root()
+             }),
+           {:ok, state} <- start_agent(state, id) do
+        agent = summary(id, state.agents[id])
+        broadcast_agents(state)
+        {:reply, {:ok, agent}, state}
+      else
+        {:error, reason} ->
+          {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+      end
     end
   end
 
@@ -870,17 +903,16 @@ defmodule Brood.Server.Agents do
     else
       id = next_id(state.agents)
 
-      case Template.materialize(template, id) do
-        {:ok, %{prompt: prompt}} ->
-          :ok = AgentMetadata.update(id, %{project_root: Paths.project_root()})
-          if String.trim(prompt) != "", do: :ok = Soul.write(id, prompt)
-          state = start_agent(state, id)
-          agent = summary(id, state.agents[id])
-          broadcast_agents(state)
-          {:reply, {:ok, agent}, state}
-
+      with {:ok, %{prompt: prompt}} <- Template.materialize(template, id),
+           :ok <- AgentMetadata.update(id, %{project_root: Paths.project_root()}),
+           :ok <- if(String.trim(prompt) != "", do: Soul.write(id, prompt), else: :ok),
+           {:ok, state} <- start_agent(state, id) do
+        agent = summary(id, state.agents[id])
+        broadcast_agents(state)
+        {:reply, {:ok, agent}, state}
+      else
         {:error, reason} ->
-          {:reply, {:error, reason}, state}
+          {:reply, {:error, AgentMetadata.format_error(reason)}, state}
       end
     end
   end
@@ -890,7 +922,7 @@ defmodule Brood.Server.Agents do
          {:ok, target} <- resolve_id(state, recipient),
          true <- source != target || {:error, "cannot hand off to self"},
          :ok <- reject_archived(target),
-         {source_pid, state} <- ensure_agent(state, source) do
+         {:ok, source_pid, state} <- ensure_agent(state, source) do
       token = Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
 
       timer =
@@ -914,7 +946,7 @@ defmodule Brood.Server.Agents do
 
       {:reply, :ok, state}
     else
-      {:error, _} = error -> {:reply, error, state}
+      {:error, reason} -> {:reply, {:error, format_agent_error(reason)}, state}
     end
   end
 
@@ -922,10 +954,10 @@ defmodule Brood.Server.Agents do
     with {:ok, source} <- resolve_source(state, from),
          {:ok, id} <- resolve_id(state, recipient),
          :ok <- reject_archived(id),
-         {pid, state} <- ensure_agent(state, id) do
+         {:ok, pid, state} <- ensure_agent(state, id) do
       deliver_from_source(state, source, id, text, hops, pid)
     else
-      {:error, _} = error -> {:reply, error, state}
+      {:error, reason} -> {:reply, {:error, format_agent_error(reason)}, state}
     end
   end
 
@@ -988,7 +1020,10 @@ defmodule Brood.Server.Agents do
 
         case template do
           "default" ->
-            :ok = AgentMetadata.create(id)
+            case AgentMetadata.create(id) do
+              :ok -> :ok
+              {:error, reason} -> throw({:spawn_error, AgentMetadata.format_error(reason)})
+            end
 
           _ ->
             case Template.materialize(template, id) do
@@ -1004,19 +1039,25 @@ defmodule Brood.Server.Agents do
             Map.merge(identity, %{subagent: true, parent_id: from})
           end
 
-        :ok =
-          AgentMetadata.update(
-            id,
-            lineage
-            |> Map.merge(%{
-              project_root: inherited_project_root(from),
-              work_root: work_root
-            })
-            |> Map.merge(orchestrator_override)
-          )
-
-        if settings != %{}, do: :ok = AgentMetadata.pin_model(id, settings)
-        state = start_agent(state, id)
+        state =
+          with :ok <-
+                 AgentMetadata.update(
+                   id,
+                   lineage
+                   |> Map.merge(%{
+                     project_root: inherited_project_root(from),
+                     work_root: work_root
+                   })
+                   |> Map.merge(orchestrator_override)
+                 ),
+               :ok <-
+                 if(settings != %{}, do: AgentMetadata.pin_model(id, settings), else: :ok),
+               {:ok, started_state} <- start_agent(state, id) do
+            started_state
+          else
+            {:error, reason} ->
+              throw({:spawn_error, AgentMetadata.format_error(reason)})
+          end
 
         state =
           if peer? do
@@ -1049,44 +1090,47 @@ defmodule Brood.Server.Agents do
       current = AgentMetadata.load(agent_id)
       same_parent? = current[:parent_id] == parent_id
 
-      :ok =
-        AgentMetadata.update(agent_id, %{
-          parent_id: parent_id,
-          subagent: is_binary(parent_id)
-        })
+      case AgentMetadata.update(agent_id, %{
+             parent_id: parent_id,
+             subagent: is_binary(parent_id)
+           }) do
+        :ok ->
+          case Map.get(state.agents, agent_id) do
+            pid when is_pid(pid) -> :ok = Conversation.reload_settings(pid)
+            _ -> :ok
+          end
 
-      case Map.get(state.agents, agent_id) do
-        pid when is_pid(pid) -> :ok = Conversation.reload_settings(pid)
-        _ -> :ok
+          # The former parent may be parked on this child; it will never hear
+          # this child settle now, so let it drop the child and re-decide.
+          with false <- same_parent?,
+               old when is_binary(old) <- current[:parent_id],
+               old_pid when is_pid(old_pid) <- Map.get(state.agents, old) do
+            GenServer.cast(old_pid, {:child_settled, agent_id})
+          end
+
+          state =
+            cond do
+              same_parent? ->
+                state
+
+              is_binary(parent_id) ->
+                state
+                |> Map.update!(:subagents, &MapSet.put(&1, agent_id))
+                |> disarm_monitor(agent_id)
+                |> arm_monitor(agent_id, parent_id)
+
+              true ->
+                state
+                |> Map.update!(:subagents, &MapSet.delete(&1, agent_id))
+                |> disarm_monitor(agent_id)
+            end
+
+          broadcast_agents(state)
+          {:reply, {:ok, summary(agent_id, Map.get(state.agents, agent_id))}, state}
+
+        {:error, reason} ->
+          {:reply, {:error, AgentMetadata.format_error(reason)}, state}
       end
-
-      # The former parent may be parked on this child; it will never hear
-      # this child settle now, so let it drop the child and re-decide.
-      with false <- same_parent?,
-           old when is_binary(old) <- current[:parent_id],
-           old_pid when is_pid(old_pid) <- Map.get(state.agents, old) do
-        GenServer.cast(old_pid, {:child_settled, agent_id})
-      end
-
-      state =
-        cond do
-          same_parent? ->
-            state
-
-          is_binary(parent_id) ->
-            state
-            |> Map.update!(:subagents, &MapSet.put(&1, agent_id))
-            |> disarm_monitor(agent_id)
-            |> arm_monitor(agent_id, parent_id)
-
-          true ->
-            state
-            |> Map.update!(:subagents, &MapSet.delete(&1, agent_id))
-            |> disarm_monitor(agent_id)
-        end
-
-      broadcast_agents(state)
-      {:reply, {:ok, summary(agent_id, Map.get(state.agents, agent_id))}, state}
     else
       {:error, _} = error -> {:reply, error, state}
     end
@@ -1149,8 +1193,13 @@ defmodule Brood.Server.Agents do
         {:reply, {:error, "unknown agent"}, state}
 
       true ->
-        {pid, state} = ensure_agent(state, id)
-        {:reply, Conversation.request_agent_compact(focus, pid), state}
+        case ensure_agent(state, id) do
+          {:ok, pid, state} ->
+            {:reply, Conversation.request_agent_compact(focus, pid), state}
+
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+        end
     end
   end
 
@@ -1167,16 +1216,21 @@ defmodule Brood.Server.Agents do
         {:reply, {:error, "focus must be a string"}, state}
 
       true ->
-        {pid, state} = ensure_agent(state, id)
-        {:reply, Conversation.compact(focus, pid), state}
+        case ensure_agent(state, id) do
+          {:ok, pid, state} ->
+            {:reply, Conversation.compact(focus, pid), state}
+
+          {:error, reason} ->
+            {:reply, {:error, AgentMetadata.format_error(reason)}, state}
+        end
     end
   end
 
   def handle_call({:agent, id, {:submit, text, attachments, submitted_at}}, _from, state) do
-    with :ok <- valid_id(id), true <- Map.has_key?(state.agents, id) do
-      {pid, state} = ensure_agent(state, id)
-      :ok = reactivate(id)
-
+    with :ok <- valid_id(id),
+         true <- Map.has_key?(state.agents, id),
+         {:ok, pid, state} <- ensure_agent(state, id),
+         :ok <- reactivate(id) do
       result =
         Conversation.submit(text, pid,
           attachments: attachments,
@@ -1186,7 +1240,7 @@ defmodule Brood.Server.Agents do
       {:reply, result, state}
     else
       false -> {:reply, {:error, "unknown agent"}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:error, reason} -> {:reply, {:error, AgentMetadata.format_error(reason)}, state}
     end
   end
 
@@ -1208,9 +1262,9 @@ defmodule Brood.Server.Agents do
   end
 
   def handle_call({:agent, id, operation}, _from, state) do
-    with :ok <- valid_id(id), true <- Map.has_key?(state.agents, id) do
-      {pid, state} = ensure_agent(state, id)
-
+    with :ok <- valid_id(id),
+         true <- Map.has_key?(state.agents, id),
+         {:ok, pid, state} <- ensure_agent(state, id) do
       result =
         case operation do
           :steer ->
@@ -1283,7 +1337,7 @@ defmodule Brood.Server.Agents do
       {:reply, result, state}
     else
       false -> {:reply, {:error, "unknown agent"}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:error, reason} -> {:reply, {:error, AgentMetadata.format_error(reason)}, state}
     end
   end
 
@@ -1291,8 +1345,8 @@ defmodule Brood.Server.Agents do
     case Map.get(state.handoffs, token) do
       %{source: ^source, target: target, text: text, hops: hops, timer: timer} ->
         with :ok <- reject_archived(target),
-             {pid, state} <- ensure_agent(state, target),
-             {source_pid, state} <- ensure_agent(state, source),
+             {:ok, pid, state} <- ensure_agent(state, target),
+             {:ok, source_pid, state} <- ensure_agent(state, source),
              {:ok, _conversation} <- deliver_message(state, target, source, text, hops, pid),
              :ok <- Conversation.record_sent(target, text, source_pid),
              :ok <- AgentMetadata.update(source, %{archived: true}) do
@@ -1307,7 +1361,7 @@ defmodule Brood.Server.Agents do
           broadcast_agents(state)
           {:ok, target, state}
         else
-          {:error, reason} -> {:error, reason, state}
+          {:error, reason} -> {:error, format_agent_error(reason), state}
         end
 
       _ ->
@@ -1355,7 +1409,7 @@ defmodule Brood.Server.Agents do
     with {:ok, id} <- resolve_id(state, agent_id),
          true <- File.exists?(AgentMetadata.path(id)),
          :ok <- reject_archived(id),
-         {pid, state} <- ensure_agent(state, id) do
+         {:ok, pid, state} <- ensure_agent(state, id) do
       # Delivery is wrapped because this registry is a single process every
       # agent depends on, and the notice arrives from a job that may outlive
       # the agent that started it: a completion for an agent whose metadata is
@@ -1570,10 +1624,28 @@ defmodule Brood.Server.Agents do
     state =
       Enum.reduce(ids, state, fn id, acc ->
         if Map.has_key?(acc.agents, id) and AgentMetadata.load(id)[:archived] != true do
-          {pid, acc} = ensure_agent(acc, id)
-          :ok = reactivate(id)
-          _ = Conversation.submit(@restart_resume_message, pid)
-          acc
+          case ensure_agent(acc, id) do
+            {:ok, pid, acc} ->
+              case reactivate(id) do
+                :ok ->
+                  _ = Conversation.submit(@restart_resume_message, pid)
+                  acc
+
+                {:error, reason} ->
+                  Logger.warning(
+                    "restart-resume skipped #{id}: #{AgentMetadata.format_error(reason)}"
+                  )
+
+                  acc
+              end
+
+            {:error, reason} ->
+              Logger.warning(
+                "restart-resume skipped #{id}: #{AgentMetadata.format_error(reason)}"
+              )
+
+              acc
+          end
         else
           acc
         end
@@ -1617,7 +1689,7 @@ defmodule Brood.Server.Agents do
          {:ok, id} <- resolve_id(state, parent_id),
          true <- File.exists?(AgentMetadata.path(id)),
          :ok <- reject_archived(id),
-         {_pid, state} <- ensure_agent(state, id) do
+         {:ok, _pid, state} <- ensure_agent(state, id) do
       state =
         try do
           # An accepted report is already in the parent's mailbox, ahead of
@@ -1718,10 +1790,10 @@ defmodule Brood.Server.Agents do
   # brings it back, while peers cannot reach it at all.
   defp reactivate(id) do
     if AgentMetadata.load(id).archived do
-      :ok = AgentMetadata.update(id, %{archived: false})
+      AgentMetadata.update(id, %{archived: false})
+    else
+      :ok
     end
-
-    :ok
   end
 
   defp reject_archived(id) do
@@ -1973,7 +2045,8 @@ defmodule Brood.Server.Agents do
   # sweep, so every path applies the same subagent-promotion cleanup.
   defp delete_agent(state, id) do
     with :ok <- valid_id(id),
-         true <- Map.has_key?(state.agents, id) do
+         true <- Map.has_key?(state.agents, id),
+         :ok <- check_deletable_metadata(id) do
       :ok = BackgroundJobs.cancel_all(id)
 
       case Map.get(state.agents, id) do
@@ -1991,38 +2064,58 @@ defmodule Brood.Server.Agents do
           _ -> nil
         end
 
-      :ok = AgentMetadata.update(id, %{deleted: true})
+      case AgentMetadata.update(id, %{deleted: true}) do
+        :ok ->
+          # Deleting a parent must not leave durable but unreachable children.
+          # Promote direct children to primary agents; deeper descendants retain
+          # their live parent relationship.
+          promoted_children =
+            state.agents
+            |> Map.keys()
+            |> Enum.filter(&(AgentMetadata.load(&1)[:parent_id] == id))
 
-      # Deleting a parent must not leave durable but unreachable children.
-      # Promote direct children to primary agents; deeper descendants retain
-      # their live parent relationship.
-      promoted_children =
-        state.agents
-        |> Map.keys()
-        |> Enum.filter(&(AgentMetadata.load(&1)[:parent_id] == id))
+          Enum.each(promoted_children, fn child_id ->
+            case AgentMetadata.update(child_id, %{subagent: false, parent_id: nil}) do
+              :ok ->
+                :ok
 
-      Enum.each(promoted_children, fn child_id ->
-        :ok = AgentMetadata.update(child_id, %{subagent: false, parent_id: nil})
-      end)
+              {:error, reason} ->
+                Logger.warning(
+                  "delete_agent failed to promote child #{child_id}: #{AgentMetadata.format_error(reason)}"
+                )
+            end
+          end)
 
-      deleted_names =
-        if is_binary(deleted_name),
-          do: Map.put(state.deleted_names, id, deleted_name),
-          else: state.deleted_names
+          deleted_names =
+            if is_binary(deleted_name),
+              do: Map.put(state.deleted_names, id, deleted_name),
+              else: state.deleted_names
 
-      state = %{
-        state
-        | agents: Map.delete(state.agents, id),
-          deleted_names: deleted_names,
-          subagents:
-            state.subagents
-            |> MapSet.delete(id)
-            |> MapSet.difference(MapSet.new(promoted_children))
-      }
+          state = %{
+            state
+            | agents: Map.delete(state.agents, id),
+              deleted_names: deleted_names,
+              subagents:
+                state.subagents
+                |> MapSet.delete(id)
+                |> MapSet.difference(MapSet.new(promoted_children))
+          }
 
-      {:ok, state}
+          {:ok, state}
+
+        {:error, reason} ->
+          {:error, AgentMetadata.format_error(reason)}
+      end
     else
       false -> {:error, "unknown, deleted, or protected agent"}
+      {:error, reason} -> {:error, AgentMetadata.format_error(reason)}
+    end
+  end
+
+  defp check_deletable_metadata(id) do
+    case AgentMetadata.load_strict(id) do
+      {:ok, _} -> :ok
+      {:error, :enoent} -> :ok
       {:error, reason} -> {:error, reason}
     end
   end
@@ -2040,12 +2133,12 @@ defmodule Brood.Server.Agents do
   # ensure, nothing to journal locally, and no settle monitor to clear - only
   # a sender label for the recipient's `[from: ...]` line.
   defp deliver_from_source(state, {:local, source}, id, text, hops, pid) do
-    with {source_pid, state} <- ensure_agent(state, source),
+    with {:ok, source_pid, state} <- ensure_agent(state, source),
          {:ok, _conversation} <- deliver_message(state, id, source, text, hops, pid),
          :ok <- Conversation.record_sent(id, text, source_pid) do
       {:reply, :ok, settle_monitor(state, source, id)}
     else
-      {:error, _} = error -> {:reply, error, state}
+      {:error, reason} -> {:reply, {:error, format_agent_error(reason)}, state}
     end
   end
 
@@ -2185,36 +2278,67 @@ defmodule Brood.Server.Agents do
     started_at = System.monotonic_time()
     lifecycle = if Map.has_key?(state.agents, id), do: :wake, else: :create
 
-    :ok = Soul.ensure(id)
-    if !File.exists?(AgentMetadata.path(id)), do: AgentMetadata.create(id)
-    :ok = AgentMetadata.ensure_read_marker(id)
-    :ok = AgentMetadata.ensure_project_root_marker(id)
+    with :ok <- prepare_agent_metadata(id),
+         :ok <- Soul.ensure(id),
+         {:ok, _worker} <- start_agent_worker(id) do
+      # Conversation still registers under the bare agent id; API callers keep
+      # talking to that pid. The DS child is the AgentWorker supervisor.
+      pid =
+        case Registry.lookup(Brood.Server.AgentRegistry, id) do
+          [{conversation, _}] -> conversation
+          [] -> raise "AgentWorker started without registering Conversation for " <> id
+        end
 
-    {:ok, _worker} =
-      DynamicSupervisor.start_child(
-        Brood.Server.AgentSupervisor,
-        {AgentWorker, [agent_id: id]}
+      Enum.each(state.subscribers, &attach_conversation_subscriber(&1, pid, state))
+      start_curator(id, pid)
+
+      :telemetry.execute(
+        [:brood, :agent, :start],
+        %{duration: System.monotonic_time() - started_at},
+        %{agent_id: id, lifecycle: lifecycle}
       )
 
-    # Conversation still registers under the bare agent id; API callers keep
-    # talking to that pid. The DS child is the AgentWorker supervisor.
-    pid =
-      case Registry.lookup(Brood.Server.AgentRegistry, id) do
-        [{conversation, _}] -> conversation
-        [] -> raise "AgentWorker started without registering Conversation for " <> id
-      end
-
-    Enum.each(state.subscribers, &attach_conversation_subscriber(&1, pid, state))
-    start_curator(id, pid)
-
-    :telemetry.execute(
-      [:brood, :agent, :start],
-      %{duration: System.monotonic_time() - started_at},
-      %{agent_id: id, lifecycle: lifecycle}
-    )
-
-    %{state | agents: Map.put(state.agents, id, pid)}
+      {:ok, %{state | agents: Map.put(state.agents, id, pid)}}
+    end
   end
+
+  defp start_agent_worker(id) do
+    case DynamicSupervisor.start_child(
+           Brood.Server.AgentSupervisor,
+           {AgentWorker, [agent_id: id]}
+         ) do
+      {:ok, _worker} = ok -> ok
+      :ignore -> {:error, {:metadata_error, id, :unavailable}}
+      {:error, {:shutdown, reason}} -> {:error, reason}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp prepare_agent_metadata(id) do
+    with :ok <- AgentMetadata.create_if_missing(id),
+         {:ok, _metadata} <- AgentMetadata.load_strict(id),
+         :ok <- AgentMetadata.ensure_read_marker(id),
+         :ok <- AgentMetadata.ensure_project_root_marker(id) do
+      :ok
+    else
+      {:error, {:corrupt, _} = reason} ->
+        Logger.warning(
+          "refusing to start/wake agent #{id}: #{AgentMetadata.format_error(reason)}"
+        )
+
+        {:error, {:corrupt_metadata, id, reason}}
+
+      {:error, reason} ->
+        Logger.warning(
+          "refusing to start/wake agent #{id}: #{AgentMetadata.format_error(reason)}"
+        )
+
+        {:error, {:metadata_error, id, reason}}
+    end
+  end
+
+  defp format_agent_error(reason) when is_binary(reason) or is_atom(reason), do: reason
+  defp format_agent_error(reason), do: AgentMetadata.format_error(reason)
 
   defp subscriber_kinds(state), do: Map.get(state, :subscriber_kinds, %{})
 
@@ -2403,11 +2527,13 @@ defmodule Brood.Server.Agents do
         # message.created and streaming events render without reopening the
         # agent from the list.
         Enum.each(state.subscribers, &attach_conversation_subscriber(&1, pid, state))
-        {pid, %{state | agents: Map.put(state.agents, id, pid)}}
+        {:ok, pid, %{state | agents: Map.put(state.agents, id, pid)}}
 
       [] ->
-        state = start_agent(state, id)
-        {state.agents[id], state}
+        case start_agent(state, id) do
+          {:ok, state} -> {:ok, state.agents[id], state}
+          {:error, _} = error -> error
+        end
     end
   end
 
@@ -2423,8 +2549,14 @@ defmodule Brood.Server.Agents do
   end
 
   defp mark_read(state, id) do
-    :ok = AgentMetadata.mark_read(id)
-    broadcast_agent_updated(state, id)
+    case AgentMetadata.mark_read(id) do
+      :ok ->
+        {agent, state} = broadcast_agent_updated(state, id)
+        {:ok, agent, state}
+
+      {:error, _} = error ->
+        error
+    end
   end
 
   defp broadcast_agent_updated(state, id) do
