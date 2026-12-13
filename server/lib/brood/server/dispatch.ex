@@ -366,6 +366,39 @@ defmodule Brood.Server.Dispatch do
     schedule_daemon_restart(daemon_restart_callback())
   end
 
+  defp dispatch(%{"id" => id, "method" => "daemon.restart_terminals"} = request, server) do
+    result =
+      case {request[:local_transport], get_in(request, ["params", "target"])} do
+        {true, target} when is_binary(target) and target != "" ->
+          expanded = Path.expand(target)
+
+          cond do
+            Path.type(target) != :absolute ->
+              %{error: "target must be an absolute path"}
+
+            not File.regular?(expanded) ->
+              %{error: "target binary not found"}
+
+            true ->
+              Agents.broadcast_sync(%{
+                event: "terminal_restart",
+                target: expanded,
+                source_connection_id: request["connection_id"]
+              })
+
+              %{broadcasted: true, target: expanded}
+          end
+
+        {true, _} ->
+          %{error: "target is required"}
+
+        _ ->
+          %{error: "local connection required"}
+      end
+
+    send(server, {:response, id, result})
+  end
+
   defp dispatch(%{"id" => id, "method" => "daemon.stop"}, server) do
     send(server, {:response, id, %{stopping: true, pid: System.pid()}})
 

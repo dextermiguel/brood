@@ -466,6 +466,49 @@ defmodule Brood.Server.UpdateTest do
            }
   end
 
+  test "restart_terminals true persists and broadcasts auto_restart true" do
+    state_dir = tmp_dir!("auto_restart_true")
+    terminal = write_terminal!(tmp_dir!("term_true"))
+    {fetch, _} = remote()
+
+    assert {:ok, :staged} =
+             Update.run(
+               %{"channel" => "latest", "terminal_path" => terminal, "restart_terminals" => true},
+               collect_events(),
+               opts(state_dir, terminal, fetch)
+             )
+
+    record = Update.installed_record(state_dir: state_dir)
+    assert record.terminal_version == @remote_version
+    assert record.auto_restart == true
+
+    assert_received {:broadcast, %{event: "terminal_installed", terminal_installed: announced}}
+    assert announced.auto_restart == true
+  end
+
+  test "restart_terminals false or omitted persists and broadcasts auto_restart false" do
+    state_dir = tmp_dir!("auto_restart_false")
+    terminal = write_terminal!(tmp_dir!("term_false"))
+    {fetch, _} = remote()
+
+    assert {:ok, :staged} =
+             Update.run(
+               %{
+                 "channel" => "latest",
+                 "terminal_path" => terminal,
+                 "restart_terminals" => false
+               },
+               collect_events(),
+               opts(state_dir, terminal, fetch)
+             )
+
+    record = Update.installed_record(state_dir: state_dir)
+    assert record.auto_restart == false
+
+    assert_received {:broadcast, %{event: "terminal_installed", terminal_installed: announced}}
+    assert announced.auto_restart == false
+  end
+
   defp collect_fetched, do: collect_fetched([])
 
   defp collect_fetched(acc) do

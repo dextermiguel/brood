@@ -272,6 +272,7 @@ type protocolMessage struct {
 	// disk. It rides both the ready handshake and the terminal_installed
 	// event, so a session learns either by reconnecting or in place.
 	TerminalInstalled *terminalInstalled `json:"terminal_installed"`
+	Target            string             `json:"target"`
 	ProtocolVersion   int                `json:"protocol_version"`
 	ServerVersion     string             `json:"server_version"`
 	Stage             string             `json:"stage"`

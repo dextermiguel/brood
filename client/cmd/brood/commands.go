@@ -38,8 +38,8 @@ var commandSuggestions = []commandSuggestion{
 	{"/answer", "Answer the pending question or secret form"},
 	{"/copy", "Copy the last response · code · url"},
 	{"/compact", "Compact conversation context with an optional focus"},
-	{"/daemon", "Status, restart, or stop the local daemon"},
-	{"/update", "Update Brood Agent to the latest release"},
+	{"/daemon", "Status, update, restart, or stop the local daemon"},
+	{"/update", "Update Brood Agent and restart all local terminals"},
 	{"/version", "Show terminal and server versions"},
 	{"/restart-terminal", "Restart the terminal on the newest build (dev: recompiles source)"},
 
@@ -136,6 +136,7 @@ func (m model) argumentSuggestions(command string) []commandSuggestion {
 			{"/daemon status", "Show the connected daemon"},
 			{"/daemon reconnect", "Reconnect this terminal without restarting BEAM"},
 			{"/daemon restart", "Restart BEAM and reconnect this terminal"},
+			{"/daemon update", "Update the daemon without restarting terminals"},
 			{"/daemon stop", "Stop BEAM; /daemon restart remains available"},
 		}
 	case "/goal":
@@ -408,7 +409,8 @@ func (m model) commandMenuHeight() int {
 // handleSubmit turns accepted composer text into either a slash command or a
 // message to the agent.
 func (m model) handleSubmit(text string) (model, tea.Cmd) {
-	localWhileDisconnected := text == "/exit" || text == "/daemon" || text == "/daemon status" || text == "/daemon reconnect" || text == "/daemon restart" || text == "/daemon stop" || text == "/restart-terminal"
+	devLocal := rebuildOnRestart && (m.backend == nil || !m.backend.remote)
+	localWhileDisconnected := text == "/exit" || text == "/daemon" || text == "/daemon status" || text == "/daemon reconnect" || text == "/daemon restart" || text == "/daemon stop" || text == "/restart-terminal" || (devLocal && (text == "/daemon update" || text == "/update"))
 	if m.backendStopped && !localWhileDisconnected {
 		m.resetComposer()
 		m.status = "BEAM disconnected · use /daemon restart"
@@ -473,7 +475,7 @@ func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
 			m.resetComposer()
 			m.status = "Remote gateway lifecycle is managed by its host; this command is unavailable in remote mode"
 			return m, nil, true
-		case "/update":
+		case "/update", "/daemon update":
 			m.resetComposer()
 			m.status = "Remote gateway updates are managed by its host; update the container image instead"
 			return m, nil, true
@@ -549,15 +551,39 @@ func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
 		m.resetComposer()
 		m.status = "Stopping daemon…"
 		return m, stopDaemonCmd(m.nextConnectionGen()), true
-	case "/update":
+	case "/daemon update":
 		m.resetComposer()
+		if rebuildOnRestart {
+			m.status = "Restarting daemon…"
+			return m, restartDaemonCmd(m.nextConnectionGen()), true
+		}
 		if m.updating {
 			m.status = "Update already in progress"
 			return m, nil, true
 		}
 		m.updating = true
 		m.status = "Checking for updates…"
-		return m, updateRequestCmd(m.backend, "latest"), true
+		return m, updateRequestCmd(m.backend, "latest", false), true
+	case "/update":
+		m.resetComposer()
+		if m.updating {
+			m.status = "Update already in progress"
+			return m, nil, true
+		}
+		if rebuildOnRestart {
+			clientDir, err := findClientDir()
+			if err != nil {
+				m.status = "Update failed: " + err.Error()
+				return m, nil, true
+			}
+			m.updating = true
+			m.devUpdating = true
+			m.status = "Rebuilding terminal…"
+			return m, rebuildTerminalForDevUpdateCmd(clientDir), true
+		}
+		m.updating = true
+		m.status = "Checking for updates…"
+		return m, updateRequestCmd(m.backend, "latest", true), true
 	case "/version":
 		m.resetComposer()
 		m.showVersion = true

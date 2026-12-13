@@ -372,6 +372,17 @@ type model struct {
 	// once it has been confirmed to be this process's own executable; "" when
 	// the offer came from the update-pending marker instead.
 	updateRestartPath string
+	// autoRestartTerminal triggers an immediate re-exec after a live
+	// terminal_installed (auto_restart: true) or dev terminal_restart event.
+	autoRestartTerminal bool
+	autoRestartTarget   string
+	// devUpdating tracks the multi-step source-build /update flow:
+	// rebuild binary -> broadcast terminal_restart -> restart daemon -> re-exec.
+	devUpdating                 bool
+	devUpdateTarget             string
+	devUpdateWarning            string
+	devUpdateNeedsDaemonRestart bool
+	devUpdateDaemonRestarting   bool
 	// updateAvailable holds a newer published version advertised by the
 	// server's periodic channel check; "" means none known.
 	updateAvailable string
