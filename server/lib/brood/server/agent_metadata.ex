@@ -41,6 +41,101 @@ defmodule Brood.Server.AgentMetadata do
   ]
   @fast_mode_preferences "fast_mode_by_model"
   @effort_preferences "effort_by_model"
+  @valid_efforts ["low", "medium", "high", "xhigh", "max", "persistent"]
+
+  @doc "Whether an effort level name is accepted by Brood Agent."
+  def valid_effort?(effort), do: effort in @valid_efforts
+
+  @doc "Validates an effort selection against the target `{provider, model}` pair."
+  def validate_effort(provider, model, effort),
+    do: do_validate_effort(provider, model, effort, true)
+
+  @doc false
+  def validate_effort_cached(provider, model, effort),
+    do: do_validate_effort(provider, model, effort, false)
+
+  defp do_validate_effort("codex", model, "persistent", allow_discover?)
+       when is_binary(model) and model != "" do
+    if allow_discover? do
+      Brood.Server.Codex.validate_persistent_effort(model)
+    else
+      case Brood.Server.Codex.supported_efforts(model) do
+        levels when is_list(levels) ->
+          if "persistent" in levels do
+            :ok
+          else
+            {:error,
+             "Codex model #{model} does not advertise persistent mode support; choose an ordinary effort"}
+          end
+
+        nil ->
+          if Brood.Server.Codex.discovered_models_loaded?() do
+            {:error,
+             "Codex model #{model} does not advertise persistent mode support; choose an ordinary effort"}
+          else
+            {:error,
+             "Codex model catalog is unavailable; cannot verify persistent mode support for #{model}"}
+          end
+      end
+    end
+  end
+
+  defp do_validate_effort(provider, model, "persistent", _allow_discover?) do
+    target =
+      cond do
+        is_binary(provider) and provider != "" and is_binary(model) and model != "" ->
+          "#{provider}/#{model}"
+
+        is_binary(provider) and provider != "" ->
+          provider
+
+        true ->
+          "this model"
+      end
+
+    {:error,
+     "persistent effort is only supported on Codex models that advertise it (got #{target})"}
+  end
+
+  defp do_validate_effort(_provider, _model, effort, _allow_discover?) do
+    if valid_effort?(effort), do: :ok, else: {:error, "invalid effort"}
+  end
+
+  @doc false
+  def warm_codex_for_agent(id, changes) when is_binary(id) and is_map(changes) do
+    if Map.get(changes, :effort) == "persistent" do
+      provider = Map.get(changes, :provider) || load(id).provider
+      maybe_warm_codex_catalog(changes, provider)
+    else
+      :ok
+    end
+  end
+
+  defp maybe_warm_codex_catalog(%{effort: "persistent"} = changes, fallback_provider) do
+    provider = Map.get(changes, :provider) || fallback_provider
+
+    if provider == "codex" do
+      _ = Brood.Server.Codex.ensure_discovered_models()
+    end
+
+    :ok
+  end
+
+  defp maybe_warm_codex_catalog(_changes, _fallback_provider), do: :ok
+
+  defp validate_routing_change?(changes) do
+    Map.has_key?(changes, :provider) or Map.has_key?(changes, :model) or
+      Map.has_key?(changes, :effort)
+  end
+
+  defp maybe_validate_merged_effort(metadata, changes) do
+    if validate_routing_change?(changes) do
+      validate_effort_cached(metadata[:provider], metadata[:model], metadata[:effort])
+    else
+      :ok
+    end
+  end
+
   @context_limit_preferences "context_limit_by_model"
   @compact_ratio_key "compact_ratio"
   @legacy_compact_ratio_key "handoff_ratio"
@@ -177,11 +272,17 @@ defmodule Brood.Server.AgentMetadata do
     Map.drop(metadata, @removed_public_keys ++ Enum.map(@removed_public_keys, &Atom.to_string/1))
   end
 
-  def update(id, changes) when is_binary(id) and is_map(changes) do
-    update(id, fn _current -> changes end)
+  def update(id, changes_or_fun, opts \\ [])
+
+  def update(id, changes, opts) when is_binary(id) and is_map(changes) and is_list(opts) do
+    if Keyword.get(opts, :discover?, true) do
+      warm_codex_for_agent(id, changes)
+    end
+
+    update(id, fn _current -> changes end, opts)
   end
 
-  def update(id, fun) when is_binary(id) and is_function(fun, 1) do
+  def update(id, fun, _opts) when is_binary(id) and is_function(fun, 1) do
     with_agent_lock(id, fn ->
       case read_for_mutation(id) do
         {:ok, current, existed?} ->
@@ -210,7 +311,16 @@ defmodule Brood.Server.AgentMetadata do
                   |> apply_fast_mode_default(model_changed?, changes)
                   |> apply_effort_default(model_changed?, changes)
 
-                commit_metadata_and_preferences(id, current, existed?, metadata, changes, prefs)
+                with :ok <- maybe_validate_merged_effort(metadata, changes) do
+                  commit_metadata_and_preferences(
+                    id,
+                    current,
+                    existed?,
+                    metadata,
+                    changes,
+                    prefs
+                  )
+                end
             end
           end
 
@@ -354,6 +464,8 @@ defmodule Brood.Server.AgentMetadata do
         {:error, "invalid defaults"}
 
       true ->
+        maybe_warm_codex_catalog(allowed, defaults().provider)
+
         with_defaults_lock(fn ->
           case read_defaults_strict() do
             {:ok, existing} ->
@@ -375,9 +487,18 @@ defmodule Brood.Server.AgentMetadata do
 
   def update_defaults(_), do: {:error, "invalid defaults"}
 
+  defp do_update_defaults(_existing, %{effort: "persistent"}, _seed_source) do
+    {:error, "persistent effort is per-agent only and cannot be saved as a global default"}
+  end
+
   defp do_update_defaults(existing, allowed, seed_source) do
     current = defaults_from(seed_source)
-    merged = Map.merge(current, allowed)
+    model_changed? = Map.has_key?(allowed, :provider) or Map.has_key?(allowed, :model)
+
+    merged =
+      current
+      |> Map.merge(allowed)
+      |> apply_effort_default(model_changed?, allowed)
 
     updated =
       existing
@@ -387,9 +508,9 @@ defmodule Brood.Server.AgentMetadata do
       |> maybe_put_context_limit_preference(allowed, merged)
       |> maybe_put_compact_ratio(allowed)
 
-    case save_defaults(updated) do
-      :ok -> {:ok, payload()}
-      {:error, _} = error -> error
+    with :ok <- maybe_validate_merged_effort(merged, allowed),
+         :ok <- save_defaults(updated) do
+      {:ok, payload()}
     end
   end
 
@@ -425,8 +546,14 @@ defmodule Brood.Server.AgentMetadata do
   global default for future agents. Model-scoped fast-mode and effort
   preferences still apply, exactly as a /model switch would restore them.
   """
-  def pin_model(id, %{provider: provider, model: model} = settings)
-      when is_binary(id) and is_binary(provider) and is_binary(model) do
+  def pin_model(id, settings, opts \\ [])
+
+  def pin_model(id, %{provider: provider, model: model} = settings, opts)
+      when is_binary(id) and is_binary(provider) and is_binary(model) and is_list(opts) do
+    if Keyword.get(opts, :discover?, true) do
+      maybe_warm_codex_catalog(settings, provider)
+    end
+
     with_agent_lock(id, fn ->
       case read_for_mutation(id) do
         {:ok, current, _existed?} ->
@@ -436,7 +563,10 @@ defmodule Brood.Server.AgentMetadata do
             |> apply_fast_mode_default(true, settings)
             |> apply_effort_default(true, settings)
 
-          write_metadata(id, metadata)
+          with :ok <-
+                 validate_effort_cached(metadata[:provider], metadata[:model], metadata[:effort]) do
+            write_metadata(id, metadata)
+          end
 
         {:error, reason} = error ->
           Logger.warning(
@@ -448,13 +578,19 @@ defmodule Brood.Server.AgentMetadata do
     end)
   end
 
-  def pin_model(id, %{effort: effort} = settings)
+  def pin_model(id, %{effort: effort} = settings, opts)
       when is_binary(id) and is_binary(effort) and not is_map_key(settings, :provider) and
-             not is_map_key(settings, :model) do
+             not is_map_key(settings, :model) and is_list(opts) do
+    if Keyword.get(opts, :discover?, true) do
+      warm_codex_for_agent(id, settings)
+    end
+
     with_agent_lock(id, fn ->
       case read_for_mutation(id) do
         {:ok, current, _existed?} ->
-          write_metadata(id, Map.put(current, :effort, effort))
+          with :ok <- validate_effort_cached(current[:provider], current[:model], effort) do
+            write_metadata(id, Map.put(current, :effort, effort))
+          end
 
         {:error, reason} = error ->
           Logger.warning(
@@ -554,8 +690,11 @@ defmodule Brood.Server.AgentMetadata do
   defp defaults_from(metadata) when is_map(metadata) do
     settings = Map.merge(@defaults, Map.take(atomize(metadata), @seed_defaults))
 
+    effort =
+      if settings[:effort] == "persistent", do: "persistent", else: effective_effort(settings)
+
     settings
-    |> Map.put(:effort, effective_effort(settings))
+    |> Map.put(:effort, effort)
     |> Map.put(:fast_mode, effective_fast_mode(settings))
     |> migrate_permission_mode(settings)
   end
@@ -610,7 +749,7 @@ defmodule Brood.Server.AgentMetadata do
         case Map.get(settings, @effort_preferences) do
           preferences when is_map(preferences) ->
             case Map.fetch(preferences, model_key(provider, model)) do
-              {:ok, effort} when effort in ["low", "medium", "high", "xhigh", "max"] -> effort
+              {:ok, effort} when effort in @valid_efforts and effort != "persistent" -> effort
               _ -> nil
             end
 
@@ -622,6 +761,8 @@ defmodule Brood.Server.AgentMetadata do
         nil
     end
   end
+
+  defp put_effort_preference(defaults, _metadata, "persistent"), do: defaults
 
   defp put_effort_preference(defaults, metadata, effort) do
     preferences = Map.get(defaults, @effort_preferences, %{})
@@ -929,7 +1070,7 @@ defmodule Brood.Server.AgentMetadata do
     model_ok = is_nil(model) or (is_binary(model) and model != "")
     pair_ok = not xor_present?(provider, model)
 
-    effort_ok = is_nil(effort) or effort in ["low", "medium", "high", "xhigh", "max"]
+    effort_ok = is_nil(effort) or valid_effort?(effort)
 
     mode_ok =
       is_nil(permission_mode) or Brood.Server.Permission.valid_mode?(permission_mode)

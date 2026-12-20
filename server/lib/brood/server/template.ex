@@ -16,7 +16,7 @@ defmodule Brood.Server.Template do
     "service_tier" => :service_tier
   }
 
-  @valid_efforts ["low", "medium", "high", "xhigh", "max"]
+  @valid_efforts ["low", "medium", "high", "xhigh", "max", "persistent"]
 
   @save_keys %{
     :name => :name,
@@ -262,6 +262,12 @@ defmodule Brood.Server.Template do
       has_provider? != has_model? ->
         {:error, "provider and model must be set together"}
 
+      merged["effort"] == "persistent" ->
+        case AgentMetadata.validate_effort(merged["provider"], merged["model"], "persistent") do
+          :ok -> {:ok, merged}
+          {:error, _} = err -> err
+        end
+
       true ->
         {:ok, merged}
     end
@@ -296,7 +302,7 @@ defmodule Brood.Server.Template do
   @doc "Compile-time list of built-in template descriptions (zero disk I/O) for legacy subagents."
   def builtin_descriptions, do: @builtin_descriptions
 
-  def materialize(id, agent_id) do
+  def materialize(id, agent_id, opts \\ []) do
     with {:ok, template} <- load(id),
          :ok <- AgentMetadata.create(agent_id),
          from_template? = is_binary(template[:description]) and template[:description] != "",
@@ -308,7 +314,7 @@ defmodule Brood.Server.Template do
              |> Map.put(:template, template.id)
              |> Map.put(:description_from_template, from_template?)
            ),
-         :ok <- pin_template_model(agent_id, template) do
+         :ok <- pin_template_model(agent_id, template, opts) do
       {:ok, template}
     else
       {:error, reason} -> {:error, AgentMetadata.format_error(reason)}
@@ -320,7 +326,7 @@ defmodule Brood.Server.Template do
   # template spawn cannot rewrite what future agents seed with. A partial
   # pair is completed from the agent's current metadata so pin_model always
   # receives a full provider/model.
-  defp pin_template_model(agent_id, template) do
+  defp pin_template_model(agent_id, template, opts) do
     settings = Map.take(template, [:provider, :model, :effort])
 
     if settings == %{} do
@@ -333,7 +339,7 @@ defmodule Brood.Server.Template do
         |> Map.put_new(:provider, current.provider)
         |> Map.put_new(:model, current.model)
 
-      AgentMetadata.pin_model(agent_id, settings)
+      AgentMetadata.pin_model(agent_id, settings, opts)
     end
   end
 

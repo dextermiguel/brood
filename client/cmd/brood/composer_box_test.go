@@ -102,3 +102,17 @@ func TestComposerBoxMetaUsesOffsetColor(t *testing.T) {
 		t.Fatalf("offset color must not hide the meta text: %q", bottom)
 	}
 }
+
+func TestComposerBoxRendersPersistentEffortAtNarrowWidth(t *testing.T) {
+	m := testModel()
+	m.width = 52
+	m.provider = "codex"
+	m.model = "gpt-6.2-sol"
+	m.effort = "persistent"
+	m.composer.SetWidth(46)
+
+	box := xansi.Strip(m.renderComposerBox())
+	if !strings.Contains(box, "persistent") {
+		t.Fatalf("expected composer meta to render persistent effort at narrow width, got:\n%s", box)
+	}
+}

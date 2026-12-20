@@ -887,6 +887,7 @@ defmodule Brood.Server.CodexTest do
         "models" => [
           %{
             "slug" => "gpt-6.2-sol",
+            "visibility" => "list",
             "display_name" => "GPT-6.2-Sol",
             "description" => "Fast coding model",
             "context_window" => 500_000,
@@ -2216,6 +2217,466 @@ defmodule Brood.Server.CodexTest do
       assert String.length(prompt) < 1_048_576
       assert byte_size(prompt) <= byte_size(Codex.render_messages(messages, []))
       assert String.ends_with?(prompt, "qqqq")
+    end
+  end
+
+  describe "persistent mode" do
+    test "supports_persistent?/1 refreshes cleanly on catalog updates and rejects fallback" do
+      Codex.clear_discovered_models()
+      refute Codex.supports_persistent?("gpt-6.2-sol")
+
+      with_persistent =
+        Jason.encode!(%{
+          "models" => [
+            %{
+              "slug" => "gpt-6.2-sol",
+              "visibility" => "list",
+              "display_name" => "GPT-6.2 Sol",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [
+                %{"effort" => "low"},
+                %{"effort" => "medium"},
+                %{"effort" => "high"},
+                %{"effort" => "persistent"}
+              ]
+            },
+            %{
+              "slug" => "gpt-6.2-luna",
+              "visibility" => "list",
+              "display_name" => "GPT-6.2 Luna",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [
+                %{"effort" => "low"},
+                %{"effort" => "medium"}
+              ]
+            }
+          ]
+        })
+
+      assert {:ok, _} =
+               Codex.list_models(
+                 codex_executable: "/fake/codex",
+                 models_runner: fn "/fake/codex" -> {:ok, with_persistent} end,
+                 remember_discovered: true
+               )
+
+      assert Codex.supports_persistent?("gpt-6.2-sol")
+      refute Codex.supports_persistent?("gpt-6.2-luna")
+
+      # Refreshing without gpt-6.2-sol drops stale persistent eligibility
+      without_sol =
+        Jason.encode!(%{
+          "models" => [
+            %{
+              "slug" => "gpt-6.2-luna",
+              "visibility" => "list",
+              "display_name" => "GPT-6.2 Luna",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [%{"effort" => "medium"}]
+            }
+          ]
+        })
+
+      assert {:ok, _} =
+               Codex.list_models(
+                 codex_executable: "/fake/codex",
+                 models_runner: fn "/fake/codex" -> {:ok, without_sol} end,
+                 remember_discovered: true
+               )
+
+      refute Codex.supports_persistent?("gpt-6.2-sol")
+      assert Codex.supported_efforts("gpt-6.2-sol") == nil
+
+      # Failed discovery never manufactures persistent support
+      Codex.clear_discovered_models()
+
+      assert {:ok, _} =
+               Codex.list_models(
+                 codex_executable: "/fake/codex",
+                 models_runner: fn "/fake/codex" -> {:error, :timeout} end
+               )
+
+      refute Codex.supports_persistent?("gpt-5.6-luna")
+      refute Codex.discovered_models_loaded?()
+    end
+
+    test "emits persistent effort on fresh and resumed invocations and rejects unsupported/unknown before run" do
+      Codex.clear_discovered_models()
+      parent = self()
+
+      # Unknown catalog rejects before launching runner
+      assert {:error, unknown_reason} =
+               Codex.complete(
+                 [%{role: "user", text: "hi"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: "/fake/codex",
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent",
+                 models_runner: fn "/fake/codex" -> {:error, :unavailable} end,
+                 run: fn _inv, _consume ->
+                   send(parent, :runner_called)
+                   {:ok, 0}
+                 end
+               )
+
+      assert unknown_reason =~ "catalog is unavailable"
+      refute_received :runner_called
+
+      catalog_json =
+        Jason.encode!(%{
+          "models" => [
+            %{
+              "slug" => "gpt-6.2-sol",
+              "visibility" => "list",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [
+                %{"effort" => "low"},
+                %{"effort" => "medium"},
+                %{"effort" => "persistent"}
+              ]
+            },
+            %{
+              "slug" => "gpt-6.2-luna",
+              "visibility" => "list",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [%{"effort" => "low"}, %{"effort" => "medium"}]
+            }
+          ]
+        })
+
+      assert {:ok, _} =
+               Codex.list_models(
+                 codex_executable: "/fake/codex",
+                 models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+                 remember_discovered: true
+               )
+
+      # Unsupported model rejects before launching runner
+      assert {:error, unsupported_reason} =
+               Codex.complete(
+                 [%{role: "user", text: "hi"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: "/fake/codex",
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-luna",
+                 effort: "persistent",
+                 run: fn _inv, _consume ->
+                   send(parent, :runner_called)
+                   {:ok, 0}
+                 end
+               )
+
+      assert unsupported_reason =~ "does not advertise persistent"
+      refute_received :runner_called
+
+      # Ordinary unknown effort never clamps to persistent
+      assert {:ok, _} =
+               Codex.complete(
+                 [%{role: "user", text: "hi"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: "/fake/codex",
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "totally-unknown",
+                 run: fn inv, consume ->
+                   send(parent, {:ordinary_args, inv.args})
+
+                   consume.(
+                     Jason.encode!(%{"type" => "thread.started", "thread_id" => "t-ord"}) <> "\n"
+                   )
+
+                   consume.(
+                     Jason.encode!(%{
+                       "type" => "item.completed",
+                       "item" => %{"type" => "agent_message", "text" => "ok"}
+                     }) <> "\n"
+                   )
+
+                   {:ok, 0}
+                 end
+               )
+
+      assert_received {:ordinary_args, ord_args}
+      refute Enum.any?(ord_args, &(&1 == ~s(model_reasoning_effort="persistent")))
+      assert Enum.any?(ord_args, &(&1 == ~s(model_reasoning_effort="medium")))
+
+      # Fresh persistent invocation
+      sandbox =
+        Path.join(System.tmp_dir!(), "codex-persist-sb-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf(sandbox) end)
+
+      assert {:ok, _} =
+               Codex.complete(
+                 [%{role: "user", text: "hi"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: "/fake/codex",
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent",
+                 sandbox_dir: sandbox,
+                 run: fn inv, consume ->
+                   send(parent, {:fresh_args, inv.args})
+
+                   consume.(
+                     Jason.encode!(%{"type" => "thread.started", "thread_id" => "t-1"}) <> "\n"
+                   )
+
+                   consume.(
+                     Jason.encode!(%{
+                       "type" => "item.completed",
+                       "item" => %{"type" => "agent_message", "text" => "done"}
+                     }) <> "\n"
+                   )
+
+                   {:ok, 0}
+                 end
+               )
+
+      assert_received {:fresh_args, fresh_args}
+      assert ~s(model_reasoning_effort="persistent") in fresh_args
+
+      # Resumed persistent invocation
+      session = %{
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        session_id: "t-1",
+        version: Codex.session_version(),
+        cwd: sandbox
+      }
+
+      assert {:ok, _} =
+               Codex.complete(
+                 [%{role: "user", text: "continue"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: "/fake/codex",
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent",
+                 sandbox_dir: sandbox,
+                 provider_session: session,
+                 run: fn inv, consume ->
+                   send(parent, {:resume_args, inv.args})
+
+                   consume.(
+                     Jason.encode!(%{
+                       "type" => "item.completed",
+                       "item" => %{"type" => "agent_message", "text" => "resumed"}
+                     }) <> "\n"
+                   )
+
+                   {:ok, 0}
+                 end
+               )
+
+      assert_received {:resume_args, resume_args}
+      assert ["exec", "resume" | _] = resume_args
+      assert ~s(model_reasoning_effort="persistent") in resume_args
+    end
+
+    test "fake CLI: trailing JSONL without newline, nonzero exit stderr, explicit idle_timeout, and cancellation kills subprocess" do
+      Codex.clear_discovered_models()
+
+      tmp =
+        Path.join(System.tmp_dir!(), "codex-persist-cli-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(tmp)
+      on_exit(fn -> File.rm_rf(tmp) end)
+
+      catalog_json =
+        Jason.encode!(%{
+          "models" => [
+            %{
+              "slug" => "gpt-6.2-sol",
+              "visibility" => "list",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [
+                %{"effort" => "medium"},
+                %{"effort" => "persistent"}
+              ]
+            }
+          ]
+        })
+
+      assert {:ok, _} =
+               Codex.list_models(
+                 codex_executable: "/fake/codex",
+                 models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+                 remember_discovered: true
+               )
+
+      # 1. Trailing JSONL without newline
+      tail_script = Path.join(tmp, "tail.sh")
+
+      File.write!(
+        tail_script,
+        "#!/bin/sh\nprintf '%s' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"tail-ok\"}}'\n"
+      )
+
+      File.chmod!(tail_script, 0o755)
+
+      assert {:ok, %{text: "tail-ok"}} =
+               Codex.complete(
+                 [%{role: "user", text: "go"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: tail_script,
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent",
+                 sandbox_dir: Path.join(tmp, "sb")
+               )
+
+      # 2. Nonzero exit with stderr
+      err_script = Path.join(tmp, "err.sh")
+      File.write!(err_script, "#!/bin/sh\necho 'boom stderr' >&2\nexit 7\n")
+      File.chmod!(err_script, 0o755)
+
+      assert {:error, err_msg} =
+               Codex.complete(
+                 [%{role: "user", text: "go"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: err_script,
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent",
+                 sandbox_dir: Path.join(tmp, "sb")
+               )
+
+      assert err_msg =~ "boom stderr"
+
+      # 3. Explicit idle_timeout override still fires for persistent turns
+      sleep_script = Path.join(tmp, "sleep.sh")
+      File.write!(sleep_script, "#!/bin/sh\nsleep 10\n")
+      File.chmod!(sleep_script, 0o755)
+
+      assert {:error, timeout_msg} =
+               Codex.complete(
+                 [%{role: "user", text: "go"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 codex_executable: sleep_script,
+                 brood_executable: "/fake/brood",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent",
+                 idle_timeout: 150,
+                 sandbox_dir: Path.join(tmp, "sb")
+               )
+
+      assert timeout_msg =~ "timed out"
+
+      # 4. Cancellation (Task.shutdown :brutal_kill) terminates the CLI OS subprocess and its child
+      pid_file = Path.join(tmp, "cli.pid")
+      child_pid_file = Path.join(tmp, "child.pid")
+      cancel_script = Path.join(tmp, "cancel.sh")
+
+      File.write!(
+        cancel_script,
+        "#!/bin/sh\necho $$ > #{pid_file}\nsleep 30 &\necho $! > #{child_pid_file}\nwait\n"
+      )
+
+      File.chmod!(cancel_script, 0o755)
+
+      task =
+        Task.async(fn ->
+          Codex.complete(
+            [%{role: "user", text: "go"}],
+            nil,
+            fn _ -> :ok end,
+            fn _ -> :ok end,
+            fn -> [] end,
+            codex_executable: cancel_script,
+            brood_executable: "/fake/brood",
+            model: "gpt-6.2-sol",
+            effort: "persistent",
+            sandbox_dir: Path.join(tmp, "sb")
+          )
+        end)
+
+      cli_pid =
+        Enum.reduce_while(1..50, nil, fn _, _ ->
+          case File.read(pid_file) do
+            {:ok, content} ->
+              trimmed = String.trim(content)
+
+              if trimmed != "",
+                do: {:halt, trimmed},
+                else:
+                  (
+                    Process.sleep(50)
+                    {:cont, nil}
+                  )
+
+            _ ->
+              Process.sleep(50)
+              {:cont, nil}
+          end
+        end)
+
+      assert is_binary(cli_pid)
+      assert {_, 0} = System.cmd("kill", ["-0", cli_pid], stderr_to_stdout: true)
+
+      Task.shutdown(task, :brutal_kill)
+
+      dead? =
+        Enum.reduce_while(1..40, false, fn _, _ ->
+          case System.cmd("kill", ["-0", cli_pid], stderr_to_stdout: true) do
+            {_, 0} ->
+              Process.sleep(100)
+              {:cont, false}
+
+            _ ->
+              {:halt, true}
+          end
+        end)
+
+      child_pid =
+        case File.read(child_pid_file) do
+          {:ok, content} -> String.trim(content)
+          _ -> nil
+        end
+
+      assert is_binary(child_pid) and child_pid != ""
+
+      child_dead? =
+        Enum.reduce_while(1..40, false, fn _, _ ->
+          case System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true) do
+            {_, 0} ->
+              Process.sleep(100)
+              {:cont, false}
+
+            _ ->
+              {:halt, true}
+          end
+        end)
+
+      assert dead?, "expected cancelled persistent CLI subprocess #{cli_pid} to be terminated"
+
+      assert child_dead?,
+             "expected cancelled persistent CLI child process #{child_pid} to be terminated"
     end
   end
 end

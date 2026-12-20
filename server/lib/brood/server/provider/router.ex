@@ -529,6 +529,15 @@ defmodule Brood.Server.Provider.Router do
   end
 
   def complete(id, messages, repl, on_delta, on_tool, on_inbox, opts) do
+    if id != "codex" and Keyword.get(opts, :effort) == "persistent" do
+      {:error,
+       "persistent effort is only supported on Codex models that advertise it (got #{id})"}
+    else
+      do_complete(id, messages, repl, on_delta, on_tool, on_inbox, opts)
+    end
+  end
+
+  defp do_complete(id, messages, repl, on_delta, on_tool, on_inbox, opts) do
     messages =
       if Keyword.get(opts, :inject_runtime_context, false),
         do: Brood.Server.Prompt.inject_runtime_context(messages, opts),

@@ -266,4 +266,142 @@ defmodule Brood.Server.AgentMetadataDefaultTest do
       refute Map.has_key?(migrated, "handoff_ratio")
     end)
   end
+
+  test "persistent effort survives reload and model switching, rejects invalid updates, and keeps unrelated edits unblocked" do
+    alias Brood.Server.Codex
+
+    with_state_dir("brood-persistent-metadata", fn ->
+      previous_probe = Application.get_env(:brood_server, :codex_auth_probe)
+
+      Application.put_env(:brood_server, :codex_auth_probe, fn _path ->
+        {:ok, "Logged in using ChatGPT\n"}
+      end)
+
+      Codex.clear_discovered_models()
+
+      on_exit(fn ->
+        Codex.clear_discovered_models()
+
+        if previous_probe,
+          do: Application.put_env(:brood_server, :codex_auth_probe, previous_probe),
+          else: Application.delete_env(:brood_server, :codex_auth_probe)
+      end)
+
+      catalog_json =
+        Jason.encode!(%{
+          "models" => [
+            %{
+              "slug" => "gpt-6.2-sol",
+              "visibility" => "list",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [
+                %{"effort" => "medium"},
+                %{"effort" => "persistent"}
+              ]
+            },
+            %{
+              "slug" => "gpt-6.2-luna",
+              "visibility" => "list",
+              "context_window" => 272_000,
+              "supported_reasoning_levels" => [%{"effort" => "low"}, %{"effort" => "medium"}]
+            }
+          ]
+        })
+
+      assert {:ok, _} =
+               Codex.list_models(
+                 codex_executable: "/fake/codex",
+                 models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+                 remember_discovered: true
+               )
+
+      assert :ok = AgentMetadata.create("p1")
+      defaults_path = Path.join(System.fetch_env!("BROOD_STATE_DIR"), "defaults.json")
+      defaults_before = if File.exists?(defaults_path), do: File.read!(defaults_path), else: nil
+
+      assert :ok =
+               AgentMetadata.pin_model("p1", %{
+                 provider: "codex",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent"
+               })
+
+      assert AgentMetadata.load("p1").effort == "persistent"
+
+      assert if(File.exists?(defaults_path), do: File.read!(defaults_path), else: nil) ==
+               defaults_before
+
+      # Invalid persistent update leaves metadata unchanged
+      assert {:error, msg} =
+               AgentMetadata.update("p1", %{
+                 provider: "codex",
+                 model: "gpt-6.2-luna",
+                 effort: "persistent"
+               })
+
+      assert msg =~ "does not advertise persistent"
+      loaded = AgentMetadata.load("p1")
+      assert loaded.model == "gpt-6.2-sol"
+      assert loaded.effort == "persistent"
+
+      # Record an ordinary effort preference first, then enable persistent on p1.
+      # Persistent MUST remain strictly per-agent and NOT overwrite global effort_by_model.
+      assert :ok =
+               AgentMetadata.update("p1", %{
+                 provider: "codex",
+                 model: "gpt-6.2-sol",
+                 effort: "high"
+               })
+
+      assert :ok =
+               AgentMetadata.update("p1", %{
+                 provider: "codex",
+                 model: "gpt-6.2-sol",
+                 effort: "persistent"
+               })
+
+      defaults_after_persist = defaults_path |> File.read!() |> Jason.decode!()
+      assert get_in(defaults_after_persist, ["effort_by_model", "codex/gpt-6.2-sol"]) == "high"
+
+      # Another agent switching to gpt-6.2-sol gets ordinary "high" (not "persistent"),
+      # even when the Codex catalog is cold/cleared.
+      assert :ok = AgentMetadata.create("p2")
+      Codex.clear_discovered_models()
+      assert :ok = AgentMetadata.update("p2", %{provider: "codex", model: "gpt-6.2-sol"})
+      assert AgentMetadata.load("p2").effort == "high"
+
+      # Defensive fallback: a legacy hand-edited "persistent" in effort_by_model is ignored
+      # on model switch so switching does not fail or silently inherit persistent.
+      legacy =
+        Map.put(defaults_after_persist, "effort_by_model", %{"codex/gpt-6.2-sol" => "persistent"})
+
+      File.write!(defaults_path, Jason.encode!(legacy))
+
+      assert :ok =
+               AgentMetadata.update("p2", %{provider: "anthropic", model: "claude-sonnet-4-6"})
+
+      assert :ok = AgentMetadata.update("p2", %{provider: "codex", model: "gpt-6.2-sol"})
+      refute AgentMetadata.load("p2").effort == "persistent"
+
+      # Unrelated metadata edits remain allowed even after catalog clears
+      Codex.clear_discovered_models()
+      assert :ok = AgentMetadata.update("p1", %{description: "still editable"})
+      assert AgentMetadata.load("p1").description == "still editable"
+
+      # Provider Router rejects persistent on non-codex callers bypassing AgentMetadata
+      assert {:error, router_msg} =
+               Brood.Server.Provider.Router.complete(
+                 "anthropic",
+                 [%{role: "user", text: "hi"}],
+                 nil,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 model: "claude-sonnet-4-6",
+                 effort: "persistent"
+               )
+
+      assert router_msg =~ "persistent effort is only supported on Codex"
+    end)
+  end
 end

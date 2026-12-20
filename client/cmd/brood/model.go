@@ -64,6 +64,17 @@ const (
 	dockDrawerOpen
 )
 
+type pendingPersistentUpdate struct {
+	requestID      string
+	agentID        string
+	provider       string
+	model          string
+	targetEffort   string
+	previousEffort string
+	restoreKey     string
+	enable         bool
+}
+
 type model struct {
 	conversation    viewport.Model
 	composer        textarea.Model
@@ -222,6 +233,8 @@ type model struct {
 	orchestrator               bool
 	pendingOrchestrator        *bool
 	orchestratorUpdateInFlight bool
+	savedOrdinaryEffort        map[string]string
+	pendingPersistent          *pendingPersistentUpdate
 	permissionMode             string
 	allowOutsideWorkdir        bool
 	runMode                    string

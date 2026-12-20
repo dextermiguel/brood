@@ -912,16 +912,36 @@ func appendCapped(buf *strings.Builder, line []byte, max int) {
 	buf.WriteByte('\n')
 }
 
+func (b *backend) reserveRequestID() string {
+	if b == nil {
+		return ""
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	b.nextID++
+	return fmt.Sprintf("%d", b.nextID)
+}
+
 func (b *backend) request(method string, params any) error {
+	return b.requestWithID("", method, params)
+}
+
+func (b *backend) requestWithID(id, method string, params any) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 	if b.closing || (b.socket == nil && b.stdin == nil) {
 		return fmt.Errorf("backend connection is closed")
 	}
-	b.nextID++
-	id := fmt.Sprintf("%d", b.nextID)
+	sequence := b.nextID
+	if id == "" {
+		b.nextID++
+		id = fmt.Sprintf("%d", b.nextID)
+		sequence = b.nextID
+	} else if parsed, err := fmt.Sscanf(id, "%d", &sequence); err != nil || parsed != 1 {
+		sequence = b.nextID
+	}
 	request := map[string]any{"type": "request", "id": id, "method": method}
-	context := requestContext{method: method, sequence: b.nextID}
+	context := requestContext{method: method, sequence: sequence}
 	switch values := params.(type) {
 	case map[string]string:
 		context.agentID = values["agent_id"]

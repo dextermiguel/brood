@@ -920,6 +920,73 @@ defmodule Brood.Server.CompactionTest do
     end
   end
 
+  test "a summary cut by max_tokens keeps its committed head when the recovery continues it" do
+    parent = self()
+    {:ok, repl} = AgentRepl.start_link([])
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+    on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+
+    previous_key = System.get_env("ANTHROPIC_API_KEY")
+    System.put_env("ANTHROPIC_API_KEY", "test-anth-key")
+
+    on_exit(fn ->
+      if previous_key,
+        do: System.put_env("ANTHROPIC_API_KEY", previous_key),
+        else: System.delete_env("ANTHROPIC_API_KEY")
+    end)
+
+    sse = fn text, stop_reason ->
+      start = %{type: "content_block_start", index: 0, content_block: %{type: "text", text: ""}}
+      delta = %{type: "content_block_delta", index: 0, delta: %{type: "text_delta", text: text}}
+
+      done = %{
+        type: "message_delta",
+        usage: %{input_tokens: 50, output_tokens: 10},
+        delta: %{stop_reason: stop_reason}
+      }
+
+      Enum.map_join([start, delta, done], "", fn event ->
+        "event: #{event.type}\ndata: #{Jason.encode!(event)}\n\n"
+      end)
+    end
+
+    transport = fn request ->
+      n = Agent.get_and_update(calls, &{&1 + 1, &1 + 1})
+      send(parent, {:summary_req, n, request})
+
+      body =
+        if n == 1,
+          do: sse.("### Goal\nShip the recovery ", "max_tokens"),
+          else: sse.("and keep the head.", "end_turn")
+
+      request[:into].({:data, body}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    assert {:ok, "### Goal\nShip the recovery and keep the head."} =
+             Compaction.summarize(
+               [%{role: "user", text: "hi"}, %{role: "assistant", text: "hello"}],
+               %{
+                 provider: "anthropic",
+                 model: "claude-sonnet-5",
+                 effort: "medium",
+                 service_tier: nil,
+                 fast_mode: false
+               },
+               [context_limit: 200_000, allow_fork?: false, request: transport],
+               "capped-summary-agent",
+               repl
+             )
+
+    assert_receive {:summary_req, 1, _}
+    assert_receive {:summary_req, 2, second}
+
+    assert %{"role" => "assistant", "content" => [%{"type" => "text", "text" => head}]} =
+             Enum.at(second[:json][:messages], -2)
+
+    assert head == "### Goal\nShip the recovery "
+  end
+
   defp anthropic_sse(text) do
     start =
       Jason.encode!(%{
@@ -959,6 +1026,58 @@ defmodule Brood.Server.CompactionTest do
       })
 
     "data: #{delta}\n\ndata: #{completed}\n\n"
+  end
+
+  test "summarize normalizes persistent effort to medium including inherited prompt_opts" do
+    prev_key = System.get_env("OPENAI_API_KEY")
+    System.put_env("OPENAI_API_KEY", "sk-test-compact")
+    parent = self()
+    {:ok, repl} = AgentRepl.start_link([])
+
+    on_exit(fn ->
+      if prev_key,
+        do: System.put_env("OPENAI_API_KEY", prev_key),
+        else: System.delete_env("OPENAI_API_KEY")
+
+      if Process.alive?(repl), do: GenServer.stop(repl)
+    end)
+
+    transport = fn request ->
+      send(parent, {:compact_req, request[:json]})
+      sse = openai_sse("### Goal\nNormalized")
+      request[:into].({:data, sse}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    settings = %{
+      provider: "openai",
+      model: "gpt-5",
+      effort: "persistent",
+      service_tier: nil,
+      fast_mode: false
+    }
+
+    assert {:ok, "### Goal\nNormalized"} =
+             Compaction.summarize(
+               [%{role: "user", text: "work"}, %{role: "assistant", text: "done"}],
+               settings,
+               [
+                 request: transport,
+                 prompt_opts: [effort: "persistent", role: "agent", agent_name: "p-agent"]
+               ],
+               "compact-persist-1",
+               repl
+             )
+
+    assert_received {:compact_req, body}
+
+    effort =
+      get_in(body, ["reasoning", "effort"]) || get_in(body, [:reasoning, :effort]) ||
+        body["reasoning_effort"] || body[:reasoning_effort]
+
+    assert effort == "medium", "expected reasoning effort medium, got: #{inspect(body)}"
+    # Caller's settings map is never mutated
+    assert settings.effort == "persistent"
   end
 
   defp drain_chunk_calls(acc) do

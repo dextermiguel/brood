@@ -213,6 +213,7 @@ defmodule Brood.Server.Agents do
   end
 
   def update_metadata(id, changes) do
+    if is_map(changes), do: AgentMetadata.warm_codex_for_agent(id, changes)
     result = GenServer.call(@name, {:update_metadata, id, changes}, :infinity)
 
     # /limit and /auto-compact remember install-wide preferences. Reload every
@@ -361,8 +362,10 @@ defmodule Brood.Server.Agents do
   def spawn(from, text, hops \\ 8),
     do: GenServer.call(@name, {:spawn, from, "default", text, hops, []})
 
-  def spawn(from, template, text, hops, opts \\ []),
-    do: GenServer.call(@name, {:spawn, from, template, text, hops, opts})
+  def spawn(from, template, text, hops, opts \\ []) do
+    maybe_warm_codex_for_spawn(template, opts)
+    GenServer.call(@name, {:spawn, from, template, text, hops, opts})
+  end
 
   def broadcast_event(event) when is_map(event),
     do: GenServer.cast(@name, {:broadcast_event, event})
@@ -681,7 +684,7 @@ defmodule Brood.Server.Agents do
         previous = {current.provider, current.model}
         applied = {proposed.provider, proposed.model}
 
-        case AgentMetadata.update(id, allowed) do
+        case AgentMetadata.update(id, allowed, discover?: false) do
           :ok ->
             case pid do
               nil ->
@@ -717,7 +720,7 @@ defmodule Brood.Server.Agents do
         end
 
       true ->
-        case AgentMetadata.update(id, allowed) do
+        case AgentMetadata.update(id, allowed, discover?: false) do
           :ok ->
             if allowed[:archived] == true, do: :ok = BackgroundJobs.cancel_all(id)
 
@@ -903,7 +906,7 @@ defmodule Brood.Server.Agents do
     else
       id = next_id(state.agents)
 
-      with {:ok, %{prompt: prompt}} <- Template.materialize(template, id),
+      with {:ok, %{prompt: prompt}} <- Template.materialize(template, id, discover?: false),
            :ok <- AgentMetadata.update(id, %{project_root: Paths.project_root()}),
            :ok <- if(String.trim(prompt) != "", do: Soul.write(id, prompt), else: :ok),
            {:ok, state} <- start_agent(state, id) do
@@ -983,7 +986,7 @@ defmodule Brood.Server.Agents do
     peer? = Keyword.get(opts, :peer, false) == true
 
     settings =
-      case model_settings(opts) do
+      case model_settings(opts, template) do
         {:ok, settings} -> settings
         {:error, reason} -> throw({:spawn_error, reason})
       end
@@ -1026,7 +1029,7 @@ defmodule Brood.Server.Agents do
             end
 
           _ ->
-            case Template.materialize(template, id) do
+            case Template.materialize(template, id, discover?: false) do
               {:ok, %{prompt: prompt}} -> :ok = Soul.write(id, prompt)
               {:error, reason} -> throw({:template_error, reason})
             end
@@ -3031,7 +3034,35 @@ defmodule Brood.Server.Agents do
   # Per-spawn provider/model options: both must be given together and pass
   # the same validity rules as the update_metadata path. Never persisted as
   # global defaults.
-  defp model_settings(opts) when is_list(opts) do
+  defp maybe_warm_codex_for_spawn(template, opts) do
+    explicit_effort = Keyword.get(opts, :effort)
+
+    template_meta =
+      if is_binary(template) and template != "default" do
+        case Template.load(template) do
+          {:ok, meta} -> meta
+          _ -> %{}
+        end
+      else
+        %{}
+      end
+
+    effective_effort = explicit_effort || template_meta[:effort]
+
+    if effective_effort == "persistent" do
+      effective_provider =
+        Keyword.get(opts, :provider) || template_meta[:provider] ||
+          AgentMetadata.defaults().provider
+
+      if effective_provider == "codex" do
+        _ = Brood.Server.Codex.ensure_discovered_models()
+      end
+    end
+
+    :ok
+  end
+
+  defp model_settings(opts, template) when is_list(opts) do
     provider = Keyword.get(opts, :provider)
     model = Keyword.get(opts, :model)
     effort = Keyword.get(opts, :effort)
@@ -3058,12 +3089,42 @@ defmodule Brood.Server.Agents do
       settings = if is_nil(effort), do: settings, else: Map.put(settings, :effort, effort)
 
       if valid_settings?(settings) do
-        {:ok, settings}
+        validate_spawn_effort(settings, template)
       else
         if not is_nil(effort) and not valid_settings?(%{effort: effort}),
           do: {:error, "invalid effort"},
           else: {:error, "invalid provider or model"}
       end
+    end
+  end
+
+  defp validate_spawn_effort(%{effort: "persistent"} = settings, template) do
+    {eff_provider, eff_model} = effective_spawn_model(settings, template)
+
+    case AgentMetadata.validate_effort_cached(eff_provider, eff_model, "persistent") do
+      :ok -> {:ok, settings}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp validate_spawn_effort(settings, _template), do: {:ok, settings}
+
+  defp effective_spawn_model(%{provider: p, model: m}, _template)
+       when is_binary(p) and is_binary(m),
+       do: {p, m}
+
+  defp effective_spawn_model(_settings, template) do
+    defaults = AgentMetadata.defaults()
+
+    case if(is_binary(template) and template != "default",
+           do: Template.load(template),
+           else: :none
+         ) do
+      {:ok, t} ->
+        {t[:provider] || defaults.provider, t[:model] || defaults.model}
+
+      _ ->
+        {defaults.provider, defaults.model}
     end
   end
 
@@ -3103,7 +3164,7 @@ defmodule Brood.Server.Agents do
     model = changes[:model]
 
     (is_nil(provider) or Router.supported?(provider)) and
-      (is_nil(effort) or effort in ["low", "medium", "high", "xhigh", "max"]) and
+      (is_nil(effort) or AgentMetadata.valid_effort?(effort)) and
       (is_nil(model) or (is_binary(model) and model != "")) and
       (is_nil(changes[:fast_mode]) or is_boolean(changes[:fast_mode])) and
       (not Map.has_key?(changes, :orchestrator) or is_boolean(changes[:orchestrator])) and

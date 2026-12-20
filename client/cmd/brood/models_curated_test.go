@@ -296,3 +296,33 @@ func TestModelListCtrlPUnpinsCuratedModelAndIgnoresUnknownMethodError(t *testing
 		t.Fatalf("unknown method error overwrote status: %q", got.status)
 	}
 }
+
+func TestCatalogChoicesFormatsPersistentSeparatelyFromEffortRange(t *testing.T) {
+	m := testModel()
+	m.modelsLoaded = true
+	m.modelAvailability = map[string]modelStatus{
+		modelKey("codex", "gpt-6.2-sol"): {
+			Provider:     "codex",
+			Model:        "gpt-6.2-sol",
+			Available:    true,
+			Hint:         "GPT-6.2 Sol",
+			EffortLevels: []string{"low", "medium", "high", "xhigh", "persistent"},
+		},
+	}
+
+	var hint string
+	for _, choice := range m.catalogChoices() {
+		if choice.provider == "codex" && choice.name == "gpt-6.2-sol" {
+			hint = choice.hint
+		}
+	}
+	if hint == "" {
+		t.Fatalf("expected codex/gpt-6.2-sol choice in catalog")
+	}
+	if !strings.Contains(hint, "effort low–xhigh · persistent") {
+		t.Fatalf("expected separate persistent badge in hint, got %q", hint)
+	}
+	if strings.Contains(hint, "low–persistent") {
+		t.Fatalf("persistent must not be formatted as ordinal max: %q", hint)
+	}
+}

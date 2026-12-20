@@ -155,7 +155,10 @@ defmodule Brood.Server.Compaction do
   model's context window or maximum input token limit.
   """
   def context_overflow?(reason) when is_binary(reason) do
-    Enum.any?(@overflow_patterns, &Regex.match?(&1, reason))
+    # An exhausted output cap (`Termination` `:max_tokens`) also mentions a
+    # token limit, but the input fit: compacting history cannot help it.
+    not Regex.match?(~r/output token limit/i, reason) and
+      Enum.any?(@overflow_patterns, &Regex.match?(&1, reason))
   end
 
   def context_overflow?(_), do: false
@@ -253,6 +256,12 @@ defmodule Brood.Server.Compaction do
     projection = Keyword.get(opts, :projection)
     projected = Projection.projected_context(messages, projection, agent_id: agent_id)
     budget = Keyword.get(opts, :budget) || summarizer_budget(Keyword.get(opts, :context_limit))
+
+    settings =
+      case settings do
+        %{effort: "persistent"} -> %{settings | effort: "medium"}
+        _ -> settings
+      end
 
     run_summarize_with_retry(projected, settings, opts, agent_id, repl, budget, 1)
   rescue
@@ -400,7 +409,11 @@ defmodule Brood.Server.Compaction do
   # provider serves the prefix from its warm KV prompt cache.
   defp complete_forked(projected, settings, opts, agent_id, repl) do
     focus = Keyword.get(opts, :focus)
-    prompt_opts = Keyword.get(opts, :prompt_opts, [])
+
+    prompt_opts =
+      opts
+      |> Keyword.get(:prompt_opts, [])
+      |> Keyword.delete(:effort)
 
     prefix_input =
       case Keyword.get(opts, :fork_input) do

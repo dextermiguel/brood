@@ -40,7 +40,7 @@ func TestEffortCommandSetsValidValues(t *testing.T) {
 	got.composer.SetValue("/effort bogus")
 	updated, cmd = got.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	got = updated.(model)
-	if cmd != nil || got.effort != "high" || got.status != "Use /effort low, medium, high, xhigh, or max" {
+	if cmd != nil || got.effort != "high" || got.status != "Use /effort low, medium, high, xhigh, max, or persistent" {
 		t.Fatalf("/effort bogus kept previous effort? effort=%q status=%q cmd=%v", got.effort, got.status, cmd != nil)
 	}
 }
@@ -1231,5 +1231,137 @@ func TestSlashCommandsAppendSystemReceipts(t *testing.T) {
 	last = got.messages[len(got.messages)-1]
 	if last.role != "System" || !strings.Contains(last.body, "Fast Mode on") {
 		t.Fatalf("last message = %#v, want System fast mode receipt", last)
+	}
+}
+
+func TestPersistentCommandSuggestionsAndToggleFlow(t *testing.T) {
+	m := testModel()
+	m.activeAgentID = "agent-p"
+	m.provider = "codex"
+	m.model = "gpt-6.2-sol"
+	m.effort = "high"
+	m.modelAvailability = map[string]modelStatus{
+		modelKey("codex", "gpt-6.2-sol"): {
+			Provider:      "codex",
+			Model:         "gpt-6.2-sol",
+			Available:     true,
+			EffortLevels:  []string{"low", "medium", "high", "persistent"},
+			DefaultEffort: "medium",
+		},
+		modelKey("codex", "gpt-6.2-luna"): {
+			Provider:      "codex",
+			Model:         "gpt-6.2-luna",
+			Available:     true,
+			EffortLevels:  []string{"low", "medium"},
+			DefaultEffort: "medium",
+		},
+	}
+
+	// Eligible model suggests /effort persistent
+	eligible := m.argumentSuggestions("/effort")
+	found := false
+	for _, s := range eligible {
+		if s.name == "/effort persistent" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected /effort persistent suggestion for eligible model, got %+v", eligible)
+	}
+
+	// Unsupported model hides /effort persistent and rejects locally
+	m.model = "gpt-6.2-luna"
+	for _, s := range m.argumentSuggestions("/effort") {
+		if s.name == "/effort persistent" {
+			t.Fatalf("unexpected /effort persistent suggestion for unsupported model")
+		}
+	}
+	got, cmd, ok := m.runSlashCommand("/persistent")
+	if !ok || cmd != nil || !strings.Contains(got.status, "not supported") {
+		t.Fatalf("expected local rejection on unsupported model, ok=%t cmd=%v status=%q", ok, cmd != nil, got.status)
+	}
+
+	// Switch back to eligible model and enable via /persistent: defers optimistic update
+	m.model = "gpt-6.2-sol"
+	m.backend = &backend{pending: map[string]requestContext{}}
+	got, cmd, ok = m.runSlashCommand("/persistent")
+	if !ok || cmd == nil {
+		t.Fatalf("expected /persistent to dispatch agents.update")
+	}
+	if got.effort != "high" {
+		t.Fatalf("expected effort to remain %q until server ack, got %q", "high", got.effort)
+	}
+	if got.pendingPersistent == nil || got.pendingPersistent.previousEffort != "high" {
+		t.Fatalf("expected pendingPersistent capturing high, got %+v", got.pendingPersistent)
+	}
+	enableReqID := got.pendingPersistent.requestID
+	if enableReqID == "" {
+		t.Fatalf("expected submitPersistentTransition to reserve a non-empty requestID")
+	}
+
+	// Duplicate toggle while pending is guarded
+	got2, cmd2, _ := got.runSlashCommand("/persistent")
+	if cmd2 != nil || !strings.Contains(got2.status, "already in progress") {
+		t.Fatalf("expected duplicate toggle guard, cmd=%v status=%q", cmd2 != nil, got2.status)
+	}
+
+	// Deliver server ack using the exact generated requestID (no manual injection)
+	got.backend.pending[enableReqID] = requestContext{method: "agents.update"}
+	got.applyProtocol(protocolMessage{
+		Type:   "response",
+		ID:     enableReqID,
+		Result: json.RawMessage(`{"agent":{"id":"agent-p","provider":"codex","model":"gpt-6.2-sol","effort":"persistent"}}`),
+	})
+	if got.effort != "persistent" || got.pendingPersistent != nil {
+		t.Fatalf("expected authoritative persistent effort after ack, effort=%q pending=%+v", got.effort, got.pendingPersistent)
+	}
+	lastMsg := got.messages[len(got.messages)-1]
+	if lastMsg.role != "System" || !strings.Contains(lastMsg.body, "Persistent mode enabled") {
+		t.Fatalf("expected persistent enabled receipt, got %#v", lastMsg)
+	}
+
+	// Toggle off restores saved ordinary effort "high" with a fresh reserved requestID
+	got, cmd, ok = got.runSlashCommand("/persistent")
+	if !ok || cmd == nil || got.pendingPersistent == nil || got.pendingPersistent.targetEffort != "high" {
+		t.Fatalf("expected restore to high, ok=%t cmd=%v pending=%+v", ok, cmd != nil, got.pendingPersistent)
+	}
+	disableReqID := got.pendingPersistent.requestID
+	if disableReqID == "" || disableReqID == enableReqID {
+		t.Fatalf("expected distinct non-empty disable requestID, enable=%q disable=%q", enableReqID, disableReqID)
+	}
+	got.backend.pending[disableReqID] = requestContext{method: "agents.update"}
+	got.applyProtocol(protocolMessage{
+		Type:   "response",
+		ID:     disableReqID,
+		Result: json.RawMessage(`{"agent":{"id":"agent-p","provider":"codex","model":"gpt-6.2-sol","effort":"high"}}`),
+	})
+	if got.effort != "high" || got.pendingPersistent != nil {
+		t.Fatalf("expected clean round trip back to high, effort=%q pending=%+v", got.effort, got.pendingPersistent)
+	}
+
+	// Fallback restoration when no saved ordinary effort exists uses advertised DefaultEffort
+	mFallback := testModel()
+	mFallback.activeAgentID = "agent-f"
+	mFallback.provider = "codex"
+	mFallback.model = "gpt-6.2-sol"
+	mFallback.effort = "persistent"
+	mFallback.modelAvailability = map[string]modelStatus{
+		modelKey("codex", "gpt-6.2-sol"): {
+			Provider:      "codex",
+			Model:         "gpt-6.2-sol",
+			EffortLevels:  []string{"low", "medium", "high", "persistent"},
+			DefaultEffort: "low",
+		},
+	}
+	fb, fbCmd, _ := mFallback.runSlashCommand("/persistent")
+	if fbCmd == nil || fb.pendingPersistent == nil || fb.pendingPersistent.targetEffort != "low" {
+		t.Fatalf("expected DefaultEffort fallback low, got %+v", fb.pendingPersistent)
+	}
+
+	// Always allows turning persistent OFF even when catalog is unavailable
+	mFallback.modelAvailability = nil
+	fb2, fbCmd2, _ := mFallback.runSlashCommand("/persistent")
+	if fbCmd2 == nil || fb2.pendingPersistent == nil || fb2.pendingPersistent.targetEffort != "medium" {
+		t.Fatalf("expected medium fallback when catalog unavailable, got %+v", fb2.pendingPersistent)
 	}
 }

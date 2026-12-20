@@ -125,7 +125,75 @@ func (m model) hiddenModelCount() int {
 	return hidden
 }
 
+func formatEffortSummary(levels []string) string {
+	ordinary := make([]string, 0, len(levels))
+	hasPersistent := false
+	for _, level := range levels {
+		if level == "persistent" {
+			hasPersistent = true
+			continue
+		}
+		if level != "" {
+			ordinary = append(ordinary, level)
+		}
+	}
+	var parts []string
+	switch len(ordinary) {
+	case 0:
+	case 1:
+		parts = append(parts, "effort "+ordinary[0])
+	default:
+		parts = append(parts, "effort "+ordinary[0]+"–"+ordinary[len(ordinary)-1])
+	}
+	if hasPersistent {
+		parts = append(parts, "persistent")
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m model) persistentCapability(provider, modelName string) (supported bool, known bool) {
+	if provider != "codex" {
+		return false, true
+	}
+	status, ok := m.modelAvailability[modelKey(provider, modelName)]
+	if !ok || len(status.EffortLevels) == 0 {
+		return false, false
+	}
+	for _, level := range status.EffortLevels {
+		if level == "persistent" {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func (m model) restoreOrdinaryEffort(agentID, provider, modelName string) string {
+	if m.savedOrdinaryEffort != nil {
+		if saved := m.savedOrdinaryEffort[persistentRestoreKey(agentID, provider, modelName)]; isOrdinaryEffort(saved) {
+			return saved
+		}
+	}
+	if status, ok := m.modelAvailability[modelKey(provider, modelName)]; ok && isOrdinaryEffort(status.DefaultEffort) {
+		return status.DefaultEffort
+	}
+	return "medium"
+}
+
+func persistentRestoreKey(agentID, provider, modelName string) string {
+	return agentID + "|" + modelKey(provider, modelName)
+}
+
+func isOrdinaryEffort(value string) bool {
+	switch value {
+	case "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
 func (m model) catalogChoices() []modelChoice {
+
 	if !m.modelsLoaded {
 		return modelChoices
 	}
@@ -166,8 +234,8 @@ func (m model) catalogChoices() []modelChoice {
 			if status.FastMode {
 				hint += " · fast tier"
 			}
-			if levels := len(status.EffortLevels); levels > 1 {
-				hint += " · effort " + status.EffortLevels[0] + "–" + status.EffortLevels[levels-1]
+			if label := formatEffortSummary(status.EffortLevels); label != "" {
+				hint += " · " + label
 			}
 			choices = append(choices, modelChoice{provider: status.Provider, name: status.Model, hint: hint})
 		}

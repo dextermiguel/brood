@@ -1102,3 +1102,108 @@ func TestBackgroundConversationReplacedDropsStaleConversationView(t *testing.T) 
 		t.Fatalf("background conversationCache not updated: %+v", got)
 	}
 }
+
+func TestPersistentUpdateRejectionAndAgentSwitch(t *testing.T) {
+	m := testModel()
+	m.activeAgentID = "agent-1"
+	m.provider = "codex"
+	m.model = "gpt-6.2-sol"
+	m.effort = "high"
+	m.pendingPersistent = &pendingPersistentUpdate{
+		requestID:      "1",
+		agentID:        "agent-1",
+		provider:       "codex",
+		model:          "gpt-6.2-sol",
+		targetEffort:   "persistent",
+		previousEffort: "high",
+		restoreKey:     persistentRestoreKey("agent-1", "codex", "gpt-6.2-sol"),
+		enable:         true,
+	}
+
+	// Rejection leaves displayed effort and savedOrdinaryEffort untouched
+	rejected := m
+	rejected.backend = &backend{pending: map[string]requestContext{"1": {method: "agents.update"}}}
+	rejected.applyProtocol(protocolMessage{
+		Type:  "error",
+		ID:    "1",
+		Error: "Codex model gpt-6.2-sol does not advertise persistent mode support",
+	})
+	if rejected.pendingPersistent != nil {
+		t.Fatalf("expected pendingPersistent cleared on error")
+	}
+	if rejected.effort != "high" {
+		t.Fatalf("expected displayed effort preserved as high, got %q", rejected.effort)
+	}
+	if len(rejected.savedOrdinaryEffort) != 0 {
+		t.Fatalf("expected savedOrdinaryEffort untouched on rejection, got %+v", rejected.savedOrdinaryEffort)
+	}
+
+	// Switching agents before ack does not overwrite newly active agent's effort
+	switched := m
+	switched.pendingPersistent = &pendingPersistentUpdate{
+		requestID:      "2",
+		agentID:        "agent-1",
+		provider:       "codex",
+		model:          "gpt-6.2-sol",
+		targetEffort:   "persistent",
+		previousEffort: "high",
+		restoreKey:     persistentRestoreKey("agent-1", "codex", "gpt-6.2-sol"),
+		enable:         true,
+	}
+	switched.activeAgentID = "agent-2"
+	switched.effort = "low"
+	switched.agents = []agentSummary{{ID: "agent-1", Provider: "codex", Model: "gpt-6.2-sol", Effort: "high"}}
+	switched.backend = &backend{pending: map[string]requestContext{"2": {method: "agents.update"}}}
+	switched.applyProtocol(protocolMessage{
+		Type:   "response",
+		ID:     "2",
+		Result: json.RawMessage(`{"agent":{"id":"agent-1","provider":"codex","model":"gpt-6.2-sol","effort":"persistent"}}`),
+	})
+	if switched.effort != "low" {
+		t.Fatalf("expected active agent-2 effort to stay low, got %q", switched.effort)
+	}
+	if switched.agents[0].Effort != "persistent" {
+		t.Fatalf("expected agent-1 summary updated to persistent, got %q", switched.agents[0].Effort)
+	}
+	if switched.savedOrdinaryEffort[persistentRestoreKey("agent-1", "codex", "gpt-6.2-sol")] != "high" {
+		t.Fatalf("expected savedOrdinaryEffort for agent-1 recorded as high, got %+v", switched.savedOrdinaryEffort)
+	}
+
+	// Unrelated agents.update response or error while persistent request is in-flight
+	// must NOT clear pendingPersistent or emit a false persistent receipt.
+	unrelated := m
+	unrelated.pendingPersistent = &pendingPersistentUpdate{
+		requestID:      "99",
+		agentID:        "agent-1",
+		provider:       "codex",
+		model:          "gpt-6.2-sol",
+		targetEffort:   "persistent",
+		previousEffort: "high",
+		restoreKey:     persistentRestoreKey("agent-1", "codex", "gpt-6.2-sol"),
+		enable:         true,
+	}
+	msgCountBefore := len(unrelated.messages)
+	unrelated.backend = &backend{pending: map[string]requestContext{
+		"10": {method: "agents.update"},
+		"11": {method: "agents.update"},
+	}}
+	unrelated.applyProtocol(protocolMessage{
+		Type:   "response",
+		ID:     "10",
+		Result: json.RawMessage(`{"agent":{"id":"agent-1","provider":"codex","model":"gpt-6.2-sol","effort":"high"}}`),
+	})
+	if unrelated.pendingPersistent == nil || unrelated.pendingPersistent.requestID != "99" {
+		t.Fatalf("unrelated agents.update response cleared pendingPersistent: %+v", unrelated.pendingPersistent)
+	}
+	if len(unrelated.messages) != msgCountBefore {
+		t.Fatalf("unrelated agents.update response emitted bogus receipt: %+v", unrelated.messages[msgCountBefore:])
+	}
+	unrelated.applyProtocol(protocolMessage{
+		Type:  "error",
+		ID:    "11",
+		Error: "some other update failed",
+	})
+	if unrelated.pendingPersistent == nil || unrelated.pendingPersistent.requestID != "99" {
+		t.Fatalf("unrelated agents.update error cleared pendingPersistent: %+v", unrelated.pendingPersistent)
+	}
+}

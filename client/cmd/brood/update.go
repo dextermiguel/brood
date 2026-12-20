@@ -1039,9 +1039,13 @@ func (m *model) rollbackOptimisticSteer() {
 }
 
 func requestCmd(backend *backend, method string, params any) tea.Cmd {
+	return requestWithIDCmd(backend, "", method, params)
+}
+
+func requestWithIDCmd(backend *backend, id, method string, params any) tea.Cmd {
 	return func() tea.Msg {
-		if err := backend.request(method, params); err != nil {
-			return protocolEnvelopeMsg{protocolMessage{sourceID: backend.connectionID, Type: "error", Error: err.Error()}}
+		if err := backend.requestWithID(id, method, params); err != nil {
+			return protocolEnvelopeMsg{protocolMessage{sourceID: backend.connectionID, Type: "error", ID: id, Error: err.Error()}}
 		}
 		return nil
 	}

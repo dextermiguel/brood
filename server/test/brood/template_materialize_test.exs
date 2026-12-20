@@ -396,4 +396,70 @@ defmodule Brood.Server.TemplateMaterializeTest do
     assert :required =
              DangerClassifier.review(~s|Brood.save_template("researcher", %{description: "x"})|)
   end
+
+  test "templates validate persistent effort against merged routing and on materialize" do
+    alias Brood.Server.Codex
+    previous_probe = Application.get_env(:brood_server, :codex_auth_probe)
+
+    Application.put_env(:brood_server, :codex_auth_probe, fn _path ->
+      {:ok, "Logged in using ChatGPT\n"}
+    end)
+
+    Codex.clear_discovered_models()
+
+    on_exit(fn ->
+      Codex.clear_discovered_models()
+
+      if previous_probe,
+        do: Application.put_env(:brood_server, :codex_auth_probe, previous_probe),
+        else: Application.delete_env(:brood_server, :codex_auth_probe)
+    end)
+
+    catalog_json =
+      Jason.encode!(%{
+        "models" => [
+          %{
+            "slug" => "gpt-6.2-sol",
+            "visibility" => "list",
+            "context_window" => 272_000,
+            "supported_reasoning_levels" => [%{"effort" => "medium"}, %{"effort" => "persistent"}]
+          }
+        ]
+      })
+
+    assert {:ok, _} =
+             Codex.list_models(
+               codex_executable: "/fake/codex",
+               models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+               remember_discovered: true
+             )
+
+    # Rejects invalid merged routing (persistent without eligible codex model)
+    assert {:error, err} =
+             Template.save("bad-persist", %{
+               description: "bad",
+               provider: "anthropic",
+               model: "claude-sonnet-4-6",
+               effort: "persistent"
+             })
+
+    assert err =~ "persistent effort is only supported on Codex"
+
+    # Saves and materializes eligible template
+    assert {:ok, _} =
+             Template.save("good-persist", %{
+               description: "good",
+               provider: "codex",
+               model: "gpt-6.2-sol",
+               effort: "persistent"
+             })
+
+    assert {:ok, _} = Template.materialize("good-persist", "tm-persist-ok")
+    assert AgentMetadata.load("tm-persist-ok").effort == "persistent"
+
+    # Hand-edited on-disk template fails materialize if support disappears
+    Codex.clear_discovered_models()
+    assert {:error, mat_err} = Template.materialize("good-persist", "tm-persist-fail")
+    assert mat_err =~ "unavailable"
+  end
 end

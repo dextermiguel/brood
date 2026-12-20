@@ -107,6 +107,64 @@ defmodule Brood.Server.Codex do
   def supported_efforts(_model), do: nil
 
   @doc false
+  def supports_persistent?(model) when is_binary(model) do
+    "persistent" in (supported_efforts(model) || [])
+  end
+
+  def supports_persistent?(_model), do: false
+
+  @doc false
+  def discovered_models_loaded? do
+    is_map(:persistent_term.get(@discovered_models_key, :not_loaded))
+  end
+
+  @doc false
+  def ensure_discovered_models(opts \\ []) do
+    if discovered_models_loaded?() and not Keyword.has_key?(opts, :models_runner) do
+      :ok
+    else
+      case list_models(opts) do
+        {:ok, _} -> :ok
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  @doc false
+  def validate_persistent_effort(model, opts \\ [])
+
+  def validate_persistent_effort(model, opts) when is_binary(model) and model != "" do
+    if not discovered_models_loaded?() or
+         (Keyword.has_key?(opts, :models_runner) and
+            Keyword.get(opts, :remember_discovered, false)) do
+      _ = list_models(opts)
+    end
+
+    case supported_efforts(model) do
+      levels when is_list(levels) ->
+        if "persistent" in levels do
+          :ok
+        else
+          {:error,
+           "Codex model #{model} does not advertise persistent mode support; choose an ordinary effort"}
+        end
+
+      nil ->
+        if discovered_models_loaded?() do
+          {:error,
+           "Codex model #{model} does not advertise persistent mode support; choose an ordinary effort"}
+        else
+          {:error,
+           "Codex model catalog is unavailable; cannot verify persistent mode support for #{model}"}
+        end
+    end
+  end
+
+  def validate_persistent_effort(model, _opts) do
+    {:error, "Codex model #{inspect(model)} does not advertise persistent mode support"}
+  end
+
+  @doc false
   def clear_discovered_models do
     :persistent_term.erase(@discovered_models_key)
     :ok
@@ -280,10 +338,8 @@ defmodule Brood.Server.Codex do
   defp decode_model_catalog(_body), do: []
 
   defp remember_discovered_models(models) when is_list(models) do
-    existing = :persistent_term.get(@discovered_models_key, %{})
-
-    merged =
-      Enum.reduce(models, existing, fn entry, acc ->
+    refreshed =
+      Enum.reduce(models, %{}, fn entry, acc ->
         case entry do
           %{model: id} when is_binary(id) and id != "" ->
             info =
@@ -298,7 +354,7 @@ defmodule Brood.Server.Codex do
         end
       end)
 
-    :persistent_term.put(@discovered_models_key, merged)
+    :persistent_term.put(@discovered_models_key, refreshed)
   end
 
   defp maybe_put_limit(map, limit) when is_integer(limit) and limit > 0,
@@ -369,10 +425,14 @@ defmodule Brood.Server.Codex do
     tools_disabled? = Keyword.get(opts, :tools, :default) == []
     ephemeral? = tools_disabled? or Keyword.get(opts, :ephemeral, false) == true
 
+    model = Keyword.get(opts, :model, @default_model)
+    requested_effort = Keyword.get(opts, :effort, "medium")
+
     with codex when is_binary(codex) <- executable(opts),
          brood <- maybe_brood_executable(opts, tools_disabled?),
          true <- tools_disabled? or is_binary(brood),
-         {:ok, credential} <- signed_in("codex", codex) do
+         {:ok, credential} <- signed_in("codex", codex),
+         :ok <- maybe_validate_requested_effort(model, requested_effort, opts) do
       tier =
         case Keyword.get(opts, :service_tier) do
           t when is_binary(t) and t != "" -> t
@@ -530,7 +590,10 @@ defmodule Brood.Server.Codex do
         end
       end
 
-      idle_timeout = Keyword.get(opts, :idle_timeout, @idle_timeout)
+      default_timeout =
+        if invocation.effort == "persistent", do: :infinity, else: @idle_timeout
+
+      idle_timeout = Keyword.get(opts, :idle_timeout, default_timeout)
       runner = Keyword.get(opts, :run, &run_port(&1, &2, idle_timeout, bridge))
 
       outcome = runner.(invocation, consume)
@@ -769,6 +832,13 @@ defmodule Brood.Server.Codex do
     """
   end
 
+  defp maybe_validate_requested_effort(model, "persistent", opts),
+    do: validate_persistent_effort(model, opts)
+
+  defp maybe_validate_requested_effort(_model, _effort, _opts), do: :ok
+
+  defp resolve_effort(_model, "persistent"), do: "persistent"
+
   defp resolve_effort(model, requested) do
     case supported_efforts(model) do
       [] ->
@@ -783,19 +853,27 @@ defmodule Brood.Server.Codex do
   end
 
   defp clamp_effort(requested, supported) do
-    if requested in supported do
-      requested
-    else
-      req_idx = Enum.find_index(@effort_ladder, &(&1 == requested))
+    ordinary = Enum.reject(supported, &(&1 == "persistent"))
 
-      if is_integer(req_idx) do
-        supported
-        |> Enum.map(fn lvl -> {lvl, Enum.find_index(@effort_ladder, &(&1 == lvl)) || 0} end)
-        |> Enum.min_by(fn {_lvl, idx} -> abs(idx - req_idx) end)
-        |> elem(0)
-      else
-        if "medium" in supported, do: "medium", else: List.first(supported)
-      end
+    case ordinary do
+      [] ->
+        nil
+
+      [_ | _] ->
+        if requested in ordinary do
+          requested
+        else
+          req_idx = Enum.find_index(@effort_ladder, &(&1 == requested))
+
+          if is_integer(req_idx) do
+            ordinary
+            |> Enum.map(fn lvl -> {lvl, Enum.find_index(@effort_ladder, &(&1 == lvl)) || 0} end)
+            |> Enum.min_by(fn {_lvl, idx} -> abs(idx - req_idx) end)
+            |> elem(0)
+          else
+            if "medium" in ordinary, do: "medium", else: List.first(ordinary)
+          end
+        end
     end
   end
 
@@ -885,14 +963,44 @@ defmodule Brood.Server.Codex do
         _ -> nil
       end
 
+    watcher = if is_integer(os_pid), do: spawn_port_watcher(self(), os_pid), else: nil
+
     try do
       await_port(port, consume, idle_timeout, ReplBridge.activity_message(bridge))
     after
       reap(port, os_pid)
+      stop_port_watcher(watcher)
     end
   rescue
     error -> {:error, error}
   end
+
+  defp spawn_port_watcher(owner, os_pid) do
+    ref = make_ref()
+
+    pid =
+      spawn(fn ->
+        mon = Process.monitor(owner)
+
+        receive do
+          {^ref, :done} ->
+            Process.demonitor(mon, [:flush])
+            :ok
+
+          {:DOWN, ^mon, :process, ^owner, _reason} ->
+            terminate_os_process(os_pid)
+        end
+      end)
+
+    {pid, ref}
+  end
+
+  defp stop_port_watcher({pid, ref}) when is_pid(pid) and is_reference(ref) do
+    send(pid, {ref, :done})
+    :ok
+  end
+
+  defp stop_port_watcher(_), do: :ok
 
   defp reap(port, os_pid) do
     if is_port(port) and Port.info(port) != nil, do: Port.close(port)
@@ -904,11 +1012,18 @@ defmodule Brood.Server.Codex do
 
   defp terminate_os_process(os_pid) do
     pid = Integer.to_string(os_pid)
+    pgid = "-" <> pid
+    signal(pgid, "TERM")
     signal(pid, "TERM")
 
     Enum.reduce_while(1..div(@reap_grace_ms, 100), :running, fn _, _ ->
-      case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
-        {_, 0} ->
+      case {System.cmd("kill", ["-0", "--", pgid], stderr_to_stdout: true),
+            System.cmd("kill", ["-0", pid], stderr_to_stdout: true)} do
+        {{_, 0}, _} ->
+          Process.sleep(100)
+          {:cont, :running}
+
+        {_, {_, 0}} ->
           Process.sleep(100)
           {:cont, :running}
 
@@ -917,13 +1032,17 @@ defmodule Brood.Server.Codex do
       end
     end)
     |> case do
-      :running -> signal(pid, "KILL")
-      :gone -> :ok
+      :running ->
+        signal(pgid, "KILL")
+        signal(pid, "KILL")
+
+      :gone ->
+        :ok
     end
   end
 
   defp signal(pid, name) do
-    System.cmd("kill", ["-" <> name, pid], stderr_to_stdout: true)
+    System.cmd("kill", ["-" <> name, "--", pid], stderr_to_stdout: true)
     :ok
   rescue
     _error -> :ok

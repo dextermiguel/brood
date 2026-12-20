@@ -190,4 +190,91 @@ defmodule Brood.Server.SpawnModelOptsTest do
     assert Enum.map(Agents.list(), & &1.id) == before_ids
     assert defaults_file() == defaults_before
   end
+
+  test "spawn validates persistent effort eligibility before creating child or touching global defaults" do
+    alias Brood.Server.Codex
+    previous_probe = Application.get_env(:brood_server, :codex_auth_probe)
+
+    Application.put_env(:brood_server, :codex_auth_probe, fn _path ->
+      {:ok, "Logged in using ChatGPT\n"}
+    end)
+
+    Codex.clear_discovered_models()
+
+    on_exit(fn ->
+      Codex.clear_discovered_models()
+
+      if previous_probe,
+        do: Application.put_env(:brood_server, :codex_auth_probe, previous_probe),
+        else: Application.delete_env(:brood_server, :codex_auth_probe)
+    end)
+
+    catalog_json =
+      Jason.encode!(%{
+        "models" => [
+          %{
+            "slug" => "gpt-6.2-sol",
+            "visibility" => "list",
+            "context_window" => 272_000,
+            "supported_reasoning_levels" => [%{"effort" => "medium"}, %{"effort" => "persistent"}]
+          },
+          %{
+            "slug" => "gpt-6.2-luna",
+            "visibility" => "list",
+            "context_window" => 272_000,
+            "supported_reasoning_levels" => [%{"effort" => "medium"}]
+          }
+        ]
+      })
+
+    assert {:ok, _} =
+             Codex.list_models(
+               codex_executable: "/fake/codex",
+               models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+               remember_discovered: true
+             )
+
+    {:ok, parent} = Agents.create()
+    before_ids = Enum.map(Agents.list(), & &1.id)
+    defaults_before = defaults_file()
+
+    # Unsupported Codex model rejects without child creation
+    assert {:error, reason} =
+             Agents.spawn(parent.id, "default", "bad", 0,
+               provider: "codex",
+               model: "gpt-6.2-luna",
+               effort: "persistent"
+             )
+
+    assert reason =~ "does not advertise persistent"
+    assert Enum.map(Agents.list(), & &1.id) == before_ids
+    assert defaults_file() == defaults_before
+
+    # Non-Codex provider rejects without child creation
+    assert {:error, reason2} =
+             Agents.spawn(parent.id, "default", "bad", 0,
+               provider: "anthropic",
+               model: "claude-sonnet-4-6",
+               effort: "persistent"
+             )
+
+    assert reason2 =~ "persistent effort is only supported on Codex"
+    assert Enum.map(Agents.list(), & &1.id) == before_ids
+    assert defaults_file() == defaults_before
+
+    # Eligible explicit spawn succeeds without changing global defaults
+    assert {:ok, child} =
+             Agents.spawn(parent.id, "default", "go", 0,
+               provider: "codex",
+               model: "gpt-6.2-sol",
+               effort: "persistent"
+             )
+
+    child_id = if is_binary(child), do: child, else: child.id
+    meta = AgentMetadata.load(child_id)
+    assert meta.provider == "codex"
+    assert meta.model == "gpt-6.2-sol"
+    assert meta.effort == "persistent"
+    assert defaults_file() == defaults_before
+  end
 end

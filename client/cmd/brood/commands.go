@@ -24,6 +24,7 @@ var commandSuggestions = []commandSuggestion{
 	{"/find", "Find an agent"},
 	{"/resume", "Find an agent"},
 	{"/effort", "Show or set model effort"},
+	{"/persistent", "Toggle Codex Persistent Mode"},
 	{"/fast", "Toggle Fast Mode"},
 	{"/orchestrator", "Toggle Orchestrator Mode"},
 	{"/limit", "Show or set this model's context limit"},
@@ -79,14 +80,20 @@ func (m model) argumentSuggestions(command string) []commandSuggestion {
 		}
 		return suggestions
 	case "/effort":
-
-		return []commandSuggestion{
+		suggestions := []commandSuggestion{
 			{"/effort low", current("fastest, minimal reasoning", m.effort == "low")},
 			{"/effort medium", current("balanced reasoning", m.effort == "medium" || m.effort == "")},
 			{"/effort high", current("more thorough reasoning", m.effort == "high")},
 			{"/effort xhigh", current("maximum reasoning", m.effort == "xhigh")},
 			{"/effort max", current("absolute maximum, no token constraints", m.effort == "max")},
 		}
+		if supported, _ := m.persistentCapability(m.provider, m.model); supported {
+			suggestions = append(suggestions, commandSuggestion{
+				"/effort persistent",
+				current("unbounded Codex persistent reasoning", m.effort == "persistent"),
+			})
+		}
+		return suggestions
 	case "/fast":
 		return []commandSuggestion{
 			{"/fast on", current("faster output, same model", m.fastMode)},
@@ -458,6 +465,82 @@ func (m *model) applyOrchestratorMode(enabled bool) tea.Cmd {
 	return requestCmd(m.backend, "agents.update", map[string]any{"agent_id": m.activeAgentID, "orchestrator": enabled})
 }
 
+func (m model) togglePersistent() (model, tea.Cmd, bool) {
+	if m.effort == "persistent" {
+		if m.pendingPersistent != nil {
+			m.resetComposer()
+			m.status = "Persistent mode update already in progress"
+			return m, nil, true
+		}
+		restore := m.restoreOrdinaryEffort(m.activeAgentID, m.provider, m.model)
+		return m.submitPersistentTransition(restore, false)
+	}
+	return m.submitPersistentTransition("persistent", true)
+}
+
+func (m model) submitEffort(value string) (model, tea.Cmd, bool) {
+	if value == "persistent" {
+		return m.submitPersistentTransition("persistent", true)
+	}
+	if !isOrdinaryEffort(value) {
+		m.resetComposer()
+		m.status = "Use /effort low, medium, high, xhigh, max, or persistent"
+		return m, nil, true
+	}
+	m.resetComposer()
+	if m.effort == "persistent" {
+		// Exiting persistent mode via explicit ordinary /effort also defers to server ack.
+		return m.submitPersistentTransition(value, false)
+	}
+	m.effort = value
+	m.status = "Effort set to " + value + " · remembered for " + m.model
+	m.appendSystemReceipt("Effort set to " + value + " for " + m.model)
+	return m, requestCmd(m.backend, "agents.update", map[string]any{"agent_id": m.activeAgentID, "effort": value}), true
+}
+
+func (m model) submitPersistentTransition(target string, enable bool) (model, tea.Cmd, bool) {
+	m.resetComposer()
+	if m.pendingPersistent != nil {
+		m.status = "Persistent mode update already in progress"
+		return m, nil, true
+	}
+	if enable {
+		supported, known := m.persistentCapability(m.provider, m.model)
+		if known && !supported {
+			msg := fmt.Sprintf("Persistent mode is not supported on %s/%s", m.provider, m.model)
+			m.status = msg
+			m.appendSystemReceipt(msg)
+			return m, nil, true
+		}
+		// If capability is unknown (catalog unavailable), let the authoritative
+		// server validation run and report the exact actionable error.
+	}
+	prev := ""
+	if enable && isOrdinaryEffort(m.effort) {
+		prev = m.effort
+	}
+	reqID := ""
+	if m.backend != nil {
+		reqID = m.backend.reserveRequestID()
+	}
+	m.pendingPersistent = &pendingPersistentUpdate{
+		requestID:      reqID,
+		agentID:        m.activeAgentID,
+		provider:       m.provider,
+		model:          m.model,
+		targetEffort:   target,
+		previousEffort: prev,
+		restoreKey:     persistentRestoreKey(m.activeAgentID, m.provider, m.model),
+		enable:         enable,
+	}
+	if enable {
+		m.status = "Enabling persistent mode for " + m.model + "…"
+	} else {
+		m.status = "Setting effort to " + target + " for " + m.model + "…"
+	}
+	return m, requestWithIDCmd(m.backend, reqID, "agents.update", map[string]any{"agent_id": m.activeAgentID, "effort": target}), true
+}
+
 // runSlashCommand executes composer input that starts with a slash. The bool
 // reports whether the text was a command; anything else is sent to the agent.
 func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
@@ -519,6 +602,8 @@ func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
 		m.resetComposer()
 		m.status = fmt.Sprintf("Effort: %s", m.effort)
 		return m, nil, true
+	case "/persistent":
+		return m.togglePersistent()
 	case "/limit":
 		m.resetComposer()
 		m.status = contextLimitStatus(m.contextLimit, m.model)
@@ -855,18 +940,7 @@ func (m model) runSlashCommand(text string) (model, tea.Cmd, bool) {
 
 	if strings.HasPrefix(text, "/effort ") {
 		value := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/effort ")))
-		switch value {
-		case "low", "medium", "high", "xhigh", "max":
-		default:
-			m.resetComposer()
-			m.status = "Use /effort low, medium, high, xhigh, or max"
-			return m, nil, true
-		}
-		m.resetComposer()
-		m.effort = value
-		m.status = "Effort set to " + value + " · remembered for " + m.model
-		m.appendSystemReceipt("Effort set to " + value + " for " + m.model)
-		return m, requestCmd(m.backend, "agents.update", map[string]any{"agent_id": m.activeAgentID, "effort": value}), true
+		return m.submitEffort(value)
 	}
 
 	if strings.HasPrefix(text, "/login ") {

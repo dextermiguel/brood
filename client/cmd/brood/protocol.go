@@ -41,6 +41,9 @@ func (m *model) applyProtocol(envelope protocolMessage) {
 		if request.method == "agents.update" || envelope.ID == "" {
 			m.orchestratorUpdateInFlight = false
 		}
+		if envelope.ID == "" || (request.method == "agents.update" && m.pendingPersistent != nil && m.pendingPersistent.requestID == envelope.ID) {
+			m.pendingPersistent = nil
+		}
 		if request.method == "agents.list" {
 			m.requestedAgentLookupPending = false
 		}
@@ -505,6 +508,17 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 	if request.method == "agents.stop_all" {
 		m.status = stopAllSummary(result.StoppedRuns, result.StoppedJobs)
 	}
+	var persistentAck *pendingPersistentUpdate
+	if request.method == "agents.update" && m.pendingPersistent != nil && m.pendingPersistent.requestID == envelope.ID {
+		persistentAck = m.pendingPersistent
+		m.pendingPersistent = nil
+		if persistentAck.enable && persistentAck.previousEffort != "" {
+			if m.savedOrdinaryEffort == nil {
+				m.savedOrdinaryEffort = map[string]string{}
+			}
+			m.savedOrdinaryEffort[persistentAck.restoreKey] = persistentAck.previousEffort
+		}
+	}
 	if result.Agent != nil {
 		// agents.create and agents.update both answer with an agent
 		// summary; replace in place on update so the list has no
@@ -538,6 +552,9 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 			if request.method == "agents.update" {
 				m.orchestratorUpdateInFlight = false
 			}
+			if result.Agent.Effort != "" {
+				m.effort = result.Agent.Effort
+			}
 			if m.pendingOrchestrator == nil {
 				m.orchestrator = result.Agent.Orchestrator
 			}
@@ -551,6 +568,20 @@ func (m *model) applyResponse(envelope protocolMessage, request requestContext) 
 				m.contextLimit = result.Agent.ContextLimit
 			}
 			m.cacheModelContextLimit(result.Agent.Provider, result.Agent.Model, result.Agent.ContextLimit)
+			if persistentAck != nil {
+				applied := result.Agent.Effort
+				if applied == "" {
+					applied = persistentAck.targetEffort
+				}
+				m.effort = applied
+				if applied == "persistent" {
+					m.status = "Persistent mode enabled for " + result.Agent.Model
+					m.appendSystemReceipt("Persistent mode enabled for " + result.Agent.Model)
+				} else {
+					m.status = "Effort set to " + applied + " · remembered for " + result.Agent.Model
+					m.appendSystemReceipt("Effort set to " + applied + " for " + result.Agent.Model)
+				}
+			}
 		}
 	}
 	// conversation.unqueue answers with the popped text: put it back into the
@@ -679,6 +710,8 @@ func (m *model) applyEvent(envelope protocolMessage) {
 		m.onPermissionClassifierCompleted(envelope)
 	case "tool.call.delta":
 		m.onToolCallDelta(envelope)
+	case "tool.discarded":
+		m.onToolDiscarded(envelope)
 	case "tool.started":
 		m.onToolStarted(envelope)
 	case "tool.output":
