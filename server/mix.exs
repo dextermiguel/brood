@@ -4,7 +4,7 @@ defmodule Brood.Server.MixProject do
   def project do
     [
       app: :brood_server,
-      version: "0.6.25",
+      version: "0.6.26",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
