@@ -584,3 +584,21 @@ func TestCtrlEExpandsOnlyTheFocusedOrLastTool(t *testing.T) {
 		t.Fatal("focused tool should expand")
 	}
 }
+
+func TestToolDiscardedDropsOnlyTheFormingCard(t *testing.T) {
+	m := testModel()
+	m.activeAgentID = "agent-1"
+	m.applyProtocol(protocolMessage{Type: "event", Event: "tool.call.delta", AgentID: "agent-1", Tool: "elixir_repl", CallID: "call-done", Code: `{"code":"1"}`})
+	m.applyProtocol(protocolMessage{Type: "event", Event: "tool.started", AgentID: "agent-1", Tool: "elixir_repl", CallID: "call-done", Code: "1"})
+	m.applyProtocol(protocolMessage{Type: "event", Event: "tool.completed", AgentID: "agent-1", Tool: "elixir_repl", CallID: "call-done", Code: "1", Status: "success", Output: "1"})
+	m.applyProtocol(protocolMessage{Type: "event", Event: "tool.call.delta", AgentID: "agent-1", Tool: "elixir_repl", CallID: "call-cut", Code: `{"code":"huge`})
+
+	m.applyProtocol(protocolMessage{Type: "event", Event: "tool.discarded", AgentID: "agent-1", Tool: "elixir_repl", CallID: "call-cut"})
+
+	if len(m.messages) != 1 || m.messages[0].toolID != "call-done" || m.messages[0].role != "ToolSuccess" {
+		t.Fatalf("messages after discard = %#v, want only the completed call", m.messages)
+	}
+	if m.toolActivity != "" {
+		t.Fatalf("toolActivity = %q, want cleared after discard", m.toolActivity)
+	}
+}

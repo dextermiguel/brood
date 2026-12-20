@@ -22,20 +22,31 @@ defmodule Brood.Server.Provider.Gemini do
       spec = %{
         request: &request(config, &1, credential, on_delta, on_tool, opts),
         tool_calls: fn response ->
-          if Keyword.get(opts, :tool_choice, :auto) == :none, do: [], else: tool_calls(response)
+          termination =
+            Termination.normalize(
+              config.name,
+              response[:stop_reason],
+              response[:stop_detail]
+            )
+
+          if Keyword.get(opts, :tool_choice, :auto) == :none or termination.kind == :max_tokens do
+            []
+          else
+            tool_calls(response)
+          end
         end,
         final_text: fn response ->
-          case round_text(response) do
-            "" ->
-              {:error,
-               Termination.normalize(
-                 config.name,
-                 response[:stop_reason],
-                 response[:stop_detail]
-               )}
+          termination =
+            Termination.normalize(
+              config.name,
+              response[:stop_reason],
+              response[:stop_detail]
+            )
 
-            text ->
-              {:ok, text}
+          case {termination.kind, round_text(response)} do
+            {:max_tokens, _} -> {:error, termination}
+            {_, ""} -> {:error, termination}
+            {_, text} -> {:ok, text}
           end
         end,
         round_text: &round_text/1,
@@ -79,7 +90,13 @@ defmodule Brood.Server.Provider.Gemini do
     )
 
     model = Keyword.get(opts, :model, config.default_model)
-    max_tokens = Keyword.get(opts, :max_tokens, 16_384)
+
+    max_tokens =
+      case Keyword.get(opts, :max_tokens) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> default_max_tokens(model)
+      end
+
     effort = Keyword.get(opts, :effort, "medium")
     tools = Keyword.get(opts, :tools, [tool_declaration()])
     system = Keyword.get_lazy(opts, :instructions, fn -> Prompt.compose(opts) end)
@@ -90,7 +107,7 @@ defmodule Brood.Server.Provider.Gemini do
 
     body =
       %{
-        contents: input,
+        contents: merge_adjacent(input),
         generationConfig: generation_config
       }
       |> maybe_put_system(system)
@@ -228,6 +245,64 @@ defmodule Brood.Server.Provider.Gemini do
 
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
+
+  @default_max_tokens 16_384
+
+  # Confirmed 64K-output Gemini text models (from Google AI Studio / Vertex
+  # model metadata). Specialized TTS/image/transcribe variants and lower-ceiling
+  # models (e.g. gemini-4-argon, gemini-4-carbon at 32K) are matched explicitly
+  # rather than raising every model by major version alone.
+  @gemini_64k_prefixes [
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-3-flash",
+    "gemini-3.1-pro",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-pro-latest",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest"
+  ]
+
+  # Audio/image/realtime variants share text-model prefixes but carry their own
+  # (much lower) output ceilings; they keep the conservative default.
+  @specialized_variants ["-tts", "-image", "-transcribe", "-live", "-native-audio"]
+
+  @gemini_32k_prefixes [
+    "gemini-4-argon",
+    "gemini-4-carbon"
+  ]
+
+  defp default_max_tokens(model) when is_binary(model) do
+    normalized =
+      model
+      |> String.downcase()
+      |> String.replace_prefix("models/", "")
+
+    cond do
+      Enum.any?(@specialized_variants, &String.contains?(normalized, &1)) ->
+        @default_max_tokens
+
+      Enum.any?(@gemini_64k_prefixes, &model_matches?(normalized, &1)) ->
+        65_536
+
+      Enum.any?(@gemini_32k_prefixes, &model_matches?(normalized, &1)) ->
+        32_768
+
+      true ->
+        @default_max_tokens
+    end
+  end
+
+  defp default_max_tokens(_model), do: @default_max_tokens
+
+  defp model_matches?(model, prefix),
+    do: model == prefix or String.starts_with?(model, prefix <> "-")
 
   defp thinking_config(_model, _max_tokens, _effort, []), do: nil
 
@@ -1052,10 +1127,15 @@ defmodule Brood.Server.Provider.Gemini do
     messages
     |> Enum.reduce([], fn message, acc ->
       case acc do
-        [%{"role" => role, "parts" => parts} = previous | rest] ->
-          if role == message["role"],
-            do: [Map.put(previous, "parts", parts ++ message["parts"]) | rest],
-            else: [message | acc]
+        [%{"role" => role, "parts" => parts} = previous | rest]
+        when is_list(parts) ->
+          case message do
+            %{"role" => ^role, "parts" => next_parts} when is_list(next_parts) ->
+              [Map.put(previous, "parts", parts ++ next_parts) | rest]
+
+            _ ->
+              [message | acc]
+          end
 
         _ ->
           [message | acc]

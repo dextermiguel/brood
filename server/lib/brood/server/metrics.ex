@@ -170,12 +170,10 @@ defmodule Brood.Server.Metrics do
   # settled wire duration. Nil stays nil so a round without timing never
   # reports a rate.
   defp tokens_per_second(measurements) do
-    output = measurements[:output_tokens]
-    duration = measurements[:duration_ms]
-
-    if is_integer(output) and is_integer(duration) and duration > 0 do
-      round(output * 1000 / duration)
-    end
+    Brood.Server.Provider.Timing.tokens_per_second(
+      measurements[:output_tokens],
+      measurements[:duration_ms]
+    )
   end
 
   defp status_key(nil), do: "unknown"

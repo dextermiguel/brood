@@ -218,4 +218,138 @@ defmodule Brood.Server.Provider.ResponsesTerminationTest do
     assert reason =~ "returned no text"
     assert reason =~ "reasoning"
   end
+
+  test "max_output_tokens without text recovers on the steered second request" do
+    capped =
+      sse([
+        %{
+          "type" => "response.incomplete",
+          "response" => %{
+            "status" => "incomplete",
+            "incomplete_details" => %{"reason" => "max_output_tokens"},
+            "usage" => %{"input_tokens" => 20, "output_tokens" => 100},
+            "output" => [%{"type" => "reasoning", "summary" => []}]
+          }
+        }
+      ])
+
+    {{:ok, %{text: "recovered", next_input: next_input}}, requests} =
+      complete([capped, text_round("recovered")])
+
+    assert requests == 2
+    assert length(next_input) == 2
+  end
+
+  test "max_output_tokens with partial prose settles the draft, continues, and ignores incomplete tool calls" do
+    parent = self()
+
+    capped_partial =
+      sse([
+        %{"type" => "response.output_text.delta", "delta" => "Part one."},
+        %{
+          "type" => "response.incomplete",
+          "response" => %{
+            "status" => "incomplete",
+            "incomplete_details" => %{"reason" => "max_output_tokens"},
+            "usage" => %{"input_tokens" => 25, "output_tokens" => 90},
+            "output" => [
+              %{
+                "type" => "message",
+                "status" => "incomplete",
+                "content" => [%{"type" => "output_text", "text" => "Part one."}]
+              },
+              %{
+                "type" => "function_call",
+                "status" => "incomplete",
+                "call_id" => "call_trunc",
+                "name" => "elixir_repl",
+                "arguments" => ~s({"code":"raise :nope)
+              }
+            ]
+          }
+        }
+      ])
+
+    {:ok, remaining} = Agent.start_link(fn -> [capped_partial, text_round("Part two.")] end)
+
+    transport = fn request ->
+      send(parent, {:resp_req, request[:json]})
+
+      chunk =
+        Agent.get_and_update(remaining, fn
+          [c | rest] -> {c, rest}
+          [] -> {nil, []}
+        end)
+
+      request[:into].({:data, chunk || ""}, {nil, %Req.Response{status: 200}})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok,
+            %{text: "Part one.Part two.", committed_prefix: "Part one.", next_input: next_input}} =
+             OpenAI.complete(
+               [%{role: "user", text: "go"}],
+               repl,
+               fn _ -> :ok end,
+               &send(parent, {:tool, &1}),
+               fn -> [] end,
+               request: transport
+             )
+
+    refute_receive {:tool, %{event: "tool.started"}}, 0
+    assert_receive {:tool, %{event: "message.completed", text: "Part one."}}
+    assert_receive {:resp_req, _first}
+    assert_receive {:resp_req, second}
+
+    assert Enum.any?(second[:input], &(&1[:role] == "assistant"))
+    refute Enum.any?(second[:input], &(&1["type"] == "function_call"))
+    # Steering does not leak into next_input.
+    assert Enum.count(next_input, &(&1[:role] == "user" or &1["role"] == "user")) == 1
+    GenServer.stop(repl)
+  end
+
+  test "persistent max_output_tokens exhausts after two requests and preserves refusal precedence" do
+    capped =
+      sse([
+        %{
+          "type" => "response.incomplete",
+          "response" => %{
+            "status" => "incomplete",
+            "incomplete_details" => %{"reason" => "max_output_tokens"},
+            "output" => []
+          }
+        }
+      ])
+
+    {{:error, reason}, requests} = complete([capped, capped, text_round("too late")])
+    assert requests == 2
+    assert reason =~ "max_output_tokens"
+
+    refusal_and_cap =
+      sse([
+        %{"type" => "response.refusal.done", "refusal" => "Cannot comply."},
+        %{
+          "type" => "response.incomplete",
+          "response" => %{
+            "status" => "incomplete",
+            "incomplete_details" => %{"reason" => "max_output_tokens"},
+            "output" => [
+              %{
+                "type" => "message",
+                "content" => [%{"type" => "refusal", "refusal" => "Cannot comply."}]
+              }
+            ]
+          }
+        }
+      ])
+
+    {{:error, refusal_reason}, refusal_requests} =
+      complete([refusal_and_cap, text_round("never")])
+
+    assert refusal_requests == 1
+    assert refusal_reason =~ "refused"
+    assert refusal_reason =~ "Cannot comply."
+  end
 end

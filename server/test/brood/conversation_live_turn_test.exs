@@ -1,7 +1,8 @@
 defmodule Brood.Server.ConversationLiveTurnTest do
   use ExUnit.Case, async: true
 
-  alias Brood.Server.{AgentMetadata, Conversation}
+  alias Brood.Server.{AgentMetadata, Conversation, ConversationStore}
+  alias Brood.Server.Provider.{Loop, Termination}
 
   # Re-entering a conversation is a fresh snapshot, not a replay of events the
   # client already missed. These tests pin what a mid-turn snapshot must carry
@@ -486,6 +487,361 @@ defmodule Brood.Server.ConversationLiveTurnTest do
 
     assert Enum.map(snapshot.messages, & &1.role) == ["user", "assistant"]
     assert Enum.at(snapshot.messages, 1).text == "just an answer"
+  end
+
+  test "partial-prose max_tokens recovery settles canonical boundaries, keeps steering out of JSONL/next_input, and accounts combined usage",
+       %{agent: agent} do
+    test_pid = self()
+    {:ok, rounds} = Agent.start_link(fn -> 0 end)
+    cap = Termination.normalize("Google AI Studio", "MAX_TOKENS")
+
+    inference = fn messages, on_delta, on_tool ->
+      spec = %{
+        request: fn input ->
+          send(test_pid, {:wire, input})
+          round = Agent.get_and_update(rounds, &{&1, &1 + 1})
+
+          case round do
+            0 ->
+              on_delta.("First half of reply.")
+              {:ok, :capped}
+
+            _ ->
+              on_delta.("Second half of reply.")
+              {:ok, :settled}
+          end
+        end,
+        tool_calls: fn _ -> [] end,
+        final_text: fn
+          :capped -> {:error, cap}
+          :settled -> {:ok, "Second half of reply."}
+        end,
+        round_text: fn
+          :capped -> "First half of reply."
+          :settled -> "Second half of reply."
+        end,
+        final_items: fn
+          :settled -> [%{role: "assistant", text: "Second half of reply."}]
+          :capped -> [%{role: "assistant", incomplete: true}]
+        end,
+        tool_round_items: fn _round, results -> results end,
+        metadata: fn
+          :capped ->
+            %{
+              input_tokens: 1_000,
+              cached_input_tokens: 400,
+              output_tokens: 16_384,
+              ttft_ms: 12,
+              duration_ms: 40
+            }
+
+          :settled ->
+            %{
+              input_tokens: 1_250,
+              cached_input_tokens: 900,
+              output_tokens: 210,
+              ttft_ms: 15,
+              duration_ms: 25
+            }
+        end,
+        tool_result: fn _call, _verdict -> %{} end,
+        encode_inbox: fn items -> items end,
+        on_tool: on_tool,
+        on_inbox: fn -> [] end
+      }
+
+      Loop.run(spec, messages, [])
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: inference,
+        store: true,
+        agent_id: agent,
+        register?: false
+      )
+
+    :ok = Conversation.subscribe(self(), conversation)
+    {:ok, _} = Conversation.submit("Write a full explanation", conversation)
+
+    assert_receive {:conversation_event,
+                    %{event: "message.completed", text: "First half of reply."}},
+                   1_000
+
+    assert_receive {:conversation_event,
+                    %{event: "assistant.completed", metadata: completed_metrics}},
+                   1_000
+
+    snapshot = Conversation.snapshot(conversation)
+    state = :sys.get_state(conversation)
+    {:ok, replayed} = ConversationStore.load_with_context(agent)
+
+    # Canonical assistant boundaries survive in live state and durable JSONL replay,
+    # with zero synthetic steering user rows anywhere.
+    assert Enum.map(snapshot.messages, &{&1.role, &1[:text]}) == [
+             {"user", "Write a full explanation"},
+             {"assistant", "First half of reply."},
+             {"assistant", "Second half of reply."}
+           ]
+
+    assert Enum.map(replayed.messages, &{&1.role, &1[:text]}) == [
+             {"user", "Write a full explanation"},
+             {"assistant", "First half of reply."},
+             {"assistant", "Second half of reply."}
+           ]
+
+    # state.input has zero synthetic steering messages (only original user + runtime context +
+    # canonical assistant rows).
+    # The one-request steering item seen on the recovery wire never reaches
+    # durable input.
+    steering = recovery_steering()
+    assert %{role: "user"} = steering
+    refute Enum.member?(state.input, steering)
+
+    assert Enum.filter(state.input, &(&1[:role] == "assistant")) == [
+             %{role: "assistant", text: "First half of reply."},
+             %{role: "assistant", text: "Second half of reply."}
+           ]
+
+    # Combined usage across capped round + recovery round is accounted accurately
+    # without double-counting or dropping the final round.
+    assert snapshot.usage_turns == 2
+    assert snapshot.usage_input_tokens == 2_250
+    assert snapshot.usage_cache_tokens == 1_300
+    assert snapshot.usage_output_tokens == 16_594
+    assert snapshot.input_tokens == 1_250
+    assert completed_metrics.output_tokens == 16_594
+    assert replayed.metadata.usage_turns == 2
+    assert replayed.metadata.usage_output_tokens == 16_594
+  end
+
+  test "thinking-only max_tokens recovery keeps JSONL and next_input free of steering while accounting both rounds",
+       %{agent: agent} do
+    test_pid = self()
+    {:ok, rounds} = Agent.start_link(fn -> 0 end)
+    cap = Termination.normalize("Google AI Studio", "MAX_TOKENS")
+
+    inference = fn messages, on_delta, on_tool ->
+      spec = %{
+        request: fn input ->
+          send(test_pid, {:wire, input})
+
+          case Agent.get_and_update(rounds, &{&1, &1 + 1}) do
+            0 ->
+              {:ok, :capped}
+
+            _ ->
+              on_delta.("Compact final answer.")
+              {:ok, :settled}
+          end
+        end,
+        tool_calls: fn _ -> [] end,
+        final_text: fn
+          :capped -> {:error, cap}
+          :settled -> {:ok, "Compact final answer."}
+        end,
+        round_text: fn
+          :capped -> ""
+          :settled -> "Compact final answer."
+        end,
+        final_items: fn
+          :settled -> [%{role: "assistant", text: "Compact final answer."}]
+          :capped -> []
+        end,
+        tool_round_items: fn _round, results -> results end,
+        metadata: fn
+          :capped -> %{input_tokens: 500, cached_input_tokens: 100, output_tokens: 8_000}
+          :settled -> %{input_tokens: 520, cached_input_tokens: 450, output_tokens: 120}
+        end,
+        tool_result: fn _call, _verdict -> %{} end,
+        encode_inbox: fn items -> items end,
+        on_tool: on_tool,
+        on_inbox: fn -> [] end
+      }
+
+      Loop.run(spec, messages, [])
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: inference,
+        store: true,
+        agent_id: agent,
+        register?: false
+      )
+
+    :ok = Conversation.subscribe(self(), conversation)
+    {:ok, _} = Conversation.submit("Solve cleanly", conversation)
+
+    assert_receive {:conversation_event,
+                    %{event: "assistant.completed", metadata: completed_metrics}},
+                   1_000
+
+    snapshot = Conversation.snapshot(conversation)
+    state = :sys.get_state(conversation)
+    {:ok, replayed} = ConversationStore.load_with_context(agent)
+
+    assert Enum.map(snapshot.messages, &{&1.role, &1[:text]}) == [
+             {"user", "Solve cleanly"},
+             {"assistant", "Compact final answer."}
+           ]
+
+    assert Enum.map(replayed.messages, &{&1.role, &1[:text]}) == [
+             {"user", "Solve cleanly"},
+             {"assistant", "Compact final answer."}
+           ]
+
+    # The one-request steering item seen on the recovery wire never reaches
+    # durable input.
+    steering = recovery_steering()
+    assert %{role: "user"} = steering
+    refute Enum.member?(state.input, steering)
+
+    assert Enum.filter(state.input, &(&1[:role] == "assistant")) == [
+             %{role: "assistant", text: "Compact final answer."}
+           ]
+
+    assert snapshot.usage_turns == 2
+    assert snapshot.usage_input_tokens == 1_020
+    assert snapshot.usage_cache_tokens == 550
+    assert snapshot.usage_output_tokens == 8_120
+    assert snapshot.input_tokens == 520
+    assert completed_metrics.output_tokens == 8_120
+  end
+
+  # Spec for a scripted Loop run: each round is `{deltas_fun, final, round_text}`.
+  defp scripted_cap_spec(rounds, script, on_tool) do
+    %{
+      request: fn _input ->
+        round = Agent.get_and_update(rounds, &{&1, &1 + 1})
+        {emit, _final, _text} = Enum.at(script, round)
+        emit.()
+        {:ok, round}
+      end,
+      tool_calls: fn _ -> [] end,
+      final_text: fn round -> script |> Enum.at(round) |> elem(1) end,
+      round_text: fn round -> script |> Enum.at(round) |> elem(2) end,
+      final_items: fn round ->
+        [%{role: "assistant", text: script |> Enum.at(round) |> elem(2)}]
+      end,
+      tool_round_items: fn _round, results -> results end,
+      metadata: fn _ -> %{input_tokens: 10, output_tokens: 5} end,
+      tool_result: fn _call, _verdict -> %{} end,
+      encode_inbox: fn items -> items end,
+      on_tool: on_tool,
+      on_inbox: fn -> [] end
+    }
+  end
+
+  test "a tool call cut off by max_tokens leaves no phantom pending row after recovery",
+       %{agent: agent} do
+    test_pid = self()
+    {:ok, rounds} = Agent.start_link(fn -> 0 end)
+    cap = Termination.normalize("Anthropic", "max_tokens")
+
+    inference = fn messages, on_delta, on_tool ->
+      script = [
+        {fn ->
+           on_delta.("Let me check.")
+
+           on_tool.(%{
+             event: "tool.call.delta",
+             tool: "elixir_repl",
+             call_id: "toolu-cut",
+             code: ~s({"code":"File.write!(huge)
+           })
+         end, {:error, cap}, "Let me check."},
+        {fn ->
+           send(test_pid, {:recovering, self()})
+
+           receive do
+             :resume -> on_delta.("All done.")
+           end
+         end, {:ok, "All done."}, "All done."}
+      ]
+
+      Loop.run(scripted_cap_spec(rounds, script, on_tool), messages, [])
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: inference,
+        store: false,
+        agent_id: agent,
+        register?: false
+      )
+
+    :ok = Conversation.subscribe(self(), conversation)
+    {:ok, _} = Conversation.submit("go", conversation)
+    assert_receive {:recovering, owner}, 1_000
+
+    assert_receive {:conversation_event, %{event: "tool.discarded", call_id: "toolu-cut"}},
+                   1_000
+
+    assert Conversation.snapshot(conversation).live_tools == []
+
+    send(owner, :resume)
+    assert_receive {:conversation_event, %{event: "assistant.completed"}}, 1_000
+
+    # The streamed head is stored once and the continuation once: neither the
+    # draft flush at the tool boundary nor the combined final text duplicates it.
+    assert Enum.map(Conversation.snapshot(conversation).messages, &{&1.role, &1[:text]}) == [
+             {"user", "go"},
+             {"assistant", "Let me check."},
+             {"assistant", "All done."}
+           ]
+  end
+
+  test "an exhausted second cap keeps both streamed drafts in the transcript and still fails",
+       %{agent: agent} do
+    {:ok, rounds} = Agent.start_link(fn -> 0 end)
+    cap = Termination.normalize("Anthropic", "max_tokens")
+
+    inference = fn messages, on_delta, on_tool ->
+      script = [
+        {fn -> on_delta.("First draft, ") end, {:error, cap}, "First draft, "},
+        {fn -> on_delta.("second draft cut") end, {:error, cap}, "second draft cut"}
+      ]
+
+      Loop.run(scripted_cap_spec(rounds, script, on_tool), messages, [])
+    end
+
+    {:ok, conversation} =
+      Conversation.start_link(
+        name: nil,
+        inference: inference,
+        store: true,
+        agent_id: agent,
+        register?: false
+      )
+
+    :ok = Conversation.subscribe(self(), conversation)
+    {:ok, _} = Conversation.submit("go", conversation)
+    assert_receive {:conversation_event, %{event: "assistant.failed"}}, 1_000
+
+    assert Agent.get(rounds, & &1) == 2
+    {:ok, replayed} = ConversationStore.load_with_context(agent)
+
+    for messages <- [Conversation.snapshot(conversation).messages, replayed.messages] do
+      assert [
+               {"user", "go"},
+               {"assistant", "First draft, "},
+               {"assistant", "second draft cut"},
+               {"system", _failure}
+             ] = Enum.map(messages, &{&1.role, &1[:text]})
+    end
+  end
+
+  # The steering item is the trailing item the recovery request appended past
+  # the capped request's input.
+  defp recovery_steering do
+    assert_received {:wire, capped}
+    assert_received {:wire, recovery}
+    assert [_ | _] = recovery -- capped
+    List.last(recovery)
   end
 
   defp current_run_id(conversation) do

@@ -1558,6 +1558,73 @@ defmodule Brood.Server.TelegramTest do
     refute_receive {:telegram_request, "editMessageText", _}, 20
   end
 
+  test "a tool call truncated by the output cap leaves no phantom forming row", %{
+    directory: directory
+  } do
+    updates = [
+      %{
+        "update_id" => 1,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => "go"}
+      }
+    ]
+
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(updates),
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: FakeAgents,
+        schedule_poll: false,
+        typing_interval_ms: 25,
+        draft_interval_ms: 10
+      )
+
+    send(bot, :poll)
+    assert_receive {:steered, "telegram-agent", "go"}
+    send(bot, {:conversation_event, %{agent_id: "telegram-agent", event: "run.started"}})
+
+    step = fn event, expected ->
+      send(bot, {:conversation_event, Map.put(event, :agent_id, "telegram-agent")})
+      assert_receive {:telegram_request, "sendRichMessageDraft", %{rich_message: rich}}
+      assert Jason.decode!(rich) == %{"markdown" => expected}
+    end
+
+    step.(%{event: "assistant.delta", text: "Writing it."}, "Writing it.")
+
+    step.(
+      %{event: "tool.call.delta", call_id: "cut-1", code: "{\"code\": \"File.wri"},
+      "Writing it.\n\n✍️ Running Elixir code"
+    )
+
+    # The output cap truncates the call; it never runs and its row disappears.
+    step.(%{event: "tool.discarded", call_id: "cut-1", tool: "elixir_repl"}, "Writing it.")
+
+    # A later real call under a fresh id must not be absorbed by a stale row.
+    step.(
+      %{event: "tool.started", call_id: "real-2", description: "Writing the file"},
+      "Writing it.\n\n⏳ Writing the file"
+    )
+
+    step.(
+      %{
+        event: "tool.completed",
+        call_id: "real-2",
+        description: "Writing the file",
+        status: "success"
+      },
+      "Writing it.\n\n✅ Writing the file"
+    )
+
+    send(bot, {
+      :conversation_event,
+      %{agent_id: "telegram-agent", event: "assistant.completed", message: nil}
+    })
+
+    assert_receive {:telegram_request, "sendRichMessage", %{rich_message: final}}
+    assert Jason.decode!(final) == %{"markdown" => "Writing it.\n\n✅ Writing the file"}
+  end
+
   test "classifier events with mismatched call_ids do not duplicate tool entries", %{
     directory: directory
   } do
@@ -2756,6 +2823,230 @@ defmodule Brood.Server.TelegramTest do
 
     assert_receive {:telegram_request, "sendMessage",
                     %{text: "Invalid fast mode. Use /fast on or /fast off."}}
+  end
+
+  defmodule LimitAgents do
+    @model "telegram-limit-test-model"
+
+    def model, do: @model
+
+    defdelegate subscribe(subscriber), to: FakeAgents
+    defdelegate list(), to: FakeAgents
+    defdelegate create(options), to: FakeAgents
+    defdelegate context(id), to: FakeAgents
+
+    def snapshot("telegram-agent"),
+      do: {:ok, %{status: "idle", provider: "codex", model: @model}}
+
+    def snapshot(_id), do: {:error, "unknown agent"}
+
+    def update_metadata(id, changes) do
+      send(Process.whereis(:telegram_test_observer), {:metadata_updated, id, changes})
+      {:ok, %{id: id, provider: "codex", model: @model}}
+    end
+
+    def put_context_limit(provider, model, limit) do
+      send(Process.whereis(:telegram_test_observer), {:context_limit_put, provider, model, limit})
+      {:ok, %{provider: provider, model: model, context_limit: limit}}
+    end
+  end
+
+  defp limit_updates(texts) do
+    texts
+    |> Enum.with_index(1)
+    |> Enum.map(fn {text, id} ->
+      %{
+        "update_id" => id,
+        "message" => %{"from" => %{"id" => 123}, "chat" => %{"id" => 456}, "text" => text}
+      }
+    end)
+  end
+
+  defp start_limit_bot(directory, texts) do
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(limit_updates(texts)),
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: LimitAgents,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(bot, :poll)
+    bot
+  end
+
+  test "/limit shows the effective, catalog, and override state for the active model",
+       %{directory: directory} do
+    model = LimitAgents.model()
+    catalog = Brood.Server.Provider.Router.context_limit("codex", model)
+    assert {:ok, _} = Brood.Server.AgentMetadata.put_context_limit("codex", model, 300_000)
+    on_exit(fn -> Brood.Server.AgentMetadata.put_context_limit("codex", model, nil) end)
+
+    start_limit_bot(directory, ["/limit"])
+
+    assert_receive {:telegram_request, "sendMessage", %{text: text}}
+    assert text =~ "Context limit: 300k"
+    assert text =~ "Override: active"
+    assert text =~ "Model: codex/#{model}"
+    assert text =~ "Catalog: " <> if(catalog, do: "#{div(catalog, 1000)}k", else: "unknown")
+  end
+
+  test "/limit without an override reports the catalog window", %{directory: directory} do
+    model = LimitAgents.model()
+    Brood.Server.AgentMetadata.put_context_limit("codex", model, nil)
+
+    start_limit_bot(directory, ["/limit"])
+
+    assert_receive {:telegram_request, "sendMessage", %{text: text}}
+    assert text =~ "Override: none"
+    [_, effective] = Regex.run(~r/Context limit: (\S+)/, text)
+    [_, catalog] = Regex.run(~r/Catalog: (\S+)/, text)
+    assert effective == catalog
+  end
+
+  test "/limit sets, suffixes, and resets the active model's override", %{directory: directory} do
+    start_limit_bot(directory, [
+      "/limit 300000",
+      "/limit 300k",
+      "/limit 1.5M",
+      "/limit reset",
+      "/limit default"
+    ])
+
+    assert_receive {:metadata_updated, "telegram-agent", %{context_limit: 300_000}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Context limit set to 300k" <> _}}
+    assert_receive {:metadata_updated, "telegram-agent", %{context_limit: 300_000}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Context limit set to 300k" <> _}}
+    assert_receive {:metadata_updated, "telegram-agent", %{context_limit: 1_500_000}}
+    assert_receive {:telegram_request, "sendMessage", %{text: "Context limit set to 1500k" <> _}}
+
+    for _ <- 1..2 do
+      assert_receive {:metadata_updated, "telegram-agent", %{context_limit: nil}}
+
+      assert_receive {:telegram_request, "sendMessage",
+                      %{text: "Context limit restored to catalog" <> _}}
+    end
+  end
+
+  test "/limit provider/model sets or clears a named model without switching",
+       %{directory: directory} do
+    start_limit_bot(directory, ["/limit xai/grok-4.6 200K", "/limit xai/grok-4.6 default"])
+
+    assert_receive {:context_limit_put, "xai", "grok-4.6", 200_000}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Context limit set to 200k for xai/grok-4.6."}}
+
+    assert_receive {:context_limit_put, "xai", "grok-4.6", nil}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Context limit restored to catalog for xai/grok-4.6."}}
+
+    refute_received {:metadata_updated, _, _}
+  end
+
+  test "/limit rejects invalid and out-of-range values without changing anything",
+       %{directory: directory} do
+    start_limit_bot(directory, [
+      "/limit lots",
+      "/limit 4k",
+      "/limit 20M",
+      "/limit grok 200k",
+      "/limit a b c"
+    ])
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "Invalid context limit." <> _}}
+
+    for _ <- 1..2 do
+      assert_receive {:telegram_request, "sendMessage",
+                      %{text: "Context limit must be between 8k and 10M tokens."}}
+    end
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Specify the model as provider/model." <> _}}
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "Use /limit 300k" <> _}}
+    refute_received {:metadata_updated, _, _}
+    refute_received {:context_limit_put, _, _, _}
+  end
+
+  test "/limit accepts a tokens word, leading-dot decimals, @bot suffixes, and slashed model ids",
+       %{directory: directory} do
+    start_limit_bot(directory, [
+      "/limit 300k tokens",
+      "/limit 300000 tokens",
+      "/limit .5m",
+      "/limit@brood_test_bot 256K",
+      "/limit openrouter/google/gemini-3.8-flash 128k"
+    ])
+
+    for _ <- 1..2 do
+      assert_receive {:metadata_updated, "telegram-agent", %{context_limit: 300_000}}
+    end
+
+    assert_receive {:metadata_updated, "telegram-agent", %{context_limit: 500_000}}
+    assert_receive {:metadata_updated, "telegram-agent", %{context_limit: 256_000}}
+    assert_receive {:context_limit_put, "openrouter", "google/gemini-3.8-flash", 128_000}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Context limit set to 128k for openrouter/google/gemini-3.8-flash."}}
+  end
+
+  test "/limit rejects repeated or trailing-garbage suffixes", %{directory: directory} do
+    start_limit_bot(directory, [
+      "/limit 300kk",
+      "/limit 300kfoo",
+      "/limit 1mm",
+      "/limit 300ktokenstokens"
+    ])
+
+    for _ <- 1..4 do
+      assert_receive {:telegram_request, "sendMessage", %{text: "Invalid context limit." <> _}}
+    end
+
+    refute_received {:metadata_updated, _, _}
+  end
+
+  defmodule FailingLimitAgents do
+    defdelegate subscribe(subscriber), to: LimitAgents
+    defdelegate list(), to: LimitAgents
+    defdelegate create(options), to: LimitAgents
+    defdelegate context(id), to: LimitAgents
+    defdelegate snapshot(id), to: LimitAgents
+
+    def update_metadata(_id, _changes), do: {:error, {:corrupt, :not_a_map}}
+    def put_context_limit(_provider, _model, _limit), do: {:error, {:unexpected, %{code: 1}}}
+  end
+
+  test "/limit formats non-string failure reasons and keeps the bot alive",
+       %{directory: directory} do
+    {:ok, bot} =
+      Bot.start_link(
+        name: nil,
+        client: fake_client(limit_updates(["/limit 300k", "/limit xai/grok-4.6 200k", "/limit"])),
+        allowed_user_id: 123,
+        state_dir: directory,
+        agents: FailingLimitAgents,
+        schedule_poll: false,
+        poll_timeout: 0
+      )
+
+    send(bot, :poll)
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{
+                      text:
+                        "Could not change the context limit: corrupt metadata: expected a JSON object"
+                    }}
+
+    assert_receive {:telegram_request, "sendMessage",
+                    %{text: "Could not change the context limit: {:unexpected, %{code: 1}}"}}
+
+    assert_receive {:telegram_request, "sendMessage", %{text: "Context limit: " <> _}}
+    assert Process.alive?(bot)
   end
 
   test "/orchestrator shows state, toggles via commands and callbacks, and surfaces in /status",

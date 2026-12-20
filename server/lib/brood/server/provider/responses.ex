@@ -34,9 +34,10 @@ defmodule Brood.Server.Provider.Responses do
       spec = %{
         request: &request(config, &1, credential, on_delta, on_tool, opts),
         tool_calls: fn events ->
-          if Keyword.get(opts, :tool_choice, :auto) == :none,
-            do: [],
-            else: events |> round_output() |> tool_calls()
+          if Keyword.get(opts, :tool_choice, :auto) == :none or
+               max_tokens_termination?(config, events),
+             do: [],
+             else: events |> round_output() |> tool_calls()
         end,
         final_text: fn events ->
           case response_output(config, events) do
@@ -374,8 +375,15 @@ defmodule Brood.Server.Provider.Responses do
         {:error, "#{config.name} run failed: #{message}"}
 
       %{"type" => "response.incomplete", "response" => response} ->
-        reason = get_in(response, ["incomplete_details", "reason"]) || "unknown reason"
-        {:error, "#{config.name} ended incomplete: #{reason}"}
+        case get_in(response, ["incomplete_details", "reason"]) do
+          # Let max_output_tokens flow through to Loop's guided recovery (and
+          # preserve refusal precedence + partial-prose settling in output_text).
+          "max_output_tokens" ->
+            nil
+
+          reason ->
+            {:error, "#{config.name} ended incomplete: #{reason || "unknown reason"}"}
+        end
 
       %{"type" => "error"} = event ->
         {:error, "#{config.name} stream error: #{event["message"] || inspect(event, limit: 10)}"}
@@ -737,18 +745,18 @@ defmodule Brood.Server.Provider.Responses do
     Enum.find_value(events, fn
       %{"type" => "response.completed", "response" => response} when is_map(response) -> response
       _ -> nil
-    end) || %{}
-  end
-
-  defp response_metadata(config, events, opts) do
-    response =
+    end) ||
       Enum.find_value(events, fn
-        %{"type" => "response.completed", "response" => response} when is_map(response) ->
+        %{"type" => "response.incomplete", "response" => response} when is_map(response) ->
           response
 
         _ ->
           nil
       end) || %{}
+  end
+
+  defp response_metadata(config, events, opts) do
+    response = completed_response(events)
 
     usage = response["usage"] || %{}
 
@@ -809,8 +817,21 @@ defmodule Brood.Server.Provider.Responses do
            _ ->
              nil
          end) do
-      nil -> output_from_items_or_deltas(config, events)
-      result -> result
+      nil ->
+        case Enum.find_value(events, fn
+               %{"type" => "response.incomplete", "response" => %{"output" => output}}
+               when is_list(output) and output != [] ->
+                 {:ok, output}
+
+               _ ->
+                 nil
+             end) do
+          nil -> output_from_items_or_deltas(config, events)
+          result -> result
+        end
+
+      result ->
+        result
     end
   end
 
@@ -1141,22 +1162,36 @@ defmodule Brood.Server.Provider.Responses do
 
   defp output_text(config, round, output, on_delta, streamed?) do
     text = streamed_text(output)
+    termination = native_termination(config, round, output)
 
-    if text == "" do
-      # No text is not one condition: a refusal, a content filter, a token cap
-      # and a plain empty round all look identical here. Report the native
-      # signal when the response carried one so the loop can tell a
-      # deterministic stop from a transient one; the item-type list stays as
-      # diagnostics for the genuinely signal-free case.
-      types = inspect(Enum.map(output, &Map.get(&1, "type")))
+    cond do
+      # Recognize an explicit max_tokens cap before silently accepting truncated
+      # prose; refusal precedence is preserved inside native_termination/3.
+      match?(%Termination{kind: :max_tokens}, termination) ->
+        if text != "" and not streamed?, do: on_delta.(text)
+        {:error, termination}
 
-      {:error,
-       native_termination(config, round, output) ||
-         Termination.normalize(config.name, nil, types)}
-    else
-      if not streamed?, do: on_delta.(text)
-      {:ok, text}
+      text == "" ->
+        # No text is not one condition: a refusal, a content filter, a token cap
+        # and a plain empty round all look identical here. Report the native
+        # signal when the response carried one so the loop can tell a
+        # deterministic stop from a transient one; the item-type list stays as
+        # diagnostics for the genuinely signal-free case.
+        types = inspect(Enum.map(output, &Map.get(&1, "type")))
+
+        {:error, termination || Termination.normalize(config.name, nil, types)}
+
+      true ->
+        if not streamed?, do: on_delta.(text)
+        {:ok, text}
     end
+  end
+
+  defp max_tokens_termination?(config, events) do
+    match?(
+      %Termination{kind: :max_tokens},
+      native_termination(config, events, round_output(events))
+    )
   end
 
   # The Responses API reports a tripped safeguard on an HTTP 200: an explicit

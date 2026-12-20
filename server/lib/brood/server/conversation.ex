@@ -515,6 +515,9 @@ defmodule Brood.Server.Conversation do
        turn_first_token_ms: nil,
        turn_output_tokens: 0,
        turn_usage_accounted?: false,
+       # The last settled turn's speed. Kept out of `metadata` so later metadata
+       # writes never re-journal it, and cleared when the next turn starts.
+       turn_response_metrics: nil,
        compact_task: nil,
        compact_request: nil,
        overflow_compacted: false,
@@ -1010,7 +1013,8 @@ defmodule Brood.Server.Conversation do
         turn_started_at: System.monotonic_time(),
         turn_first_token_ms: nil,
         turn_output_tokens: 0,
-        turn_usage_accounted?: false
+        turn_usage_accounted?: false,
+        turn_response_metrics: nil
     }
 
     # Runs the server starts on its own — inbox drains at settle, goal loops,
@@ -1077,19 +1081,30 @@ defmodule Brood.Server.Conversation do
     end
   end
 
-  defp turn_response_metrics(state, final_metadata) do
+  # A final round the loop already reported via `metadata.updated` settles with
+  # `account_final_usage?: false`; its tokens are already in turn_output_tokens.
+  defp turn_response_metrics(state, final_metadata, account_final_usage?) do
     now = System.monotonic_time()
     final_tokens = Map.get(final_metadata, :output_tokens, 0)
-    final_tokens = if is_integer(final_tokens) and final_tokens >= 0, do: final_tokens, else: 0
+
+    final_tokens =
+      if account_final_usage? != false and is_integer(final_tokens) and final_tokens >= 0,
+        do: final_tokens,
+        else: 0
+
+    duration_ms =
+      if is_integer(state.turn_started_at),
+        do: native_duration_ms(state.turn_started_at, now),
+        else: nil
+
+    output_tokens = state.turn_output_tokens + final_tokens
 
     %{
       ttft_ms: state.turn_first_token_ms || valid_metric(final_metadata, :ttft_ms),
-      duration_ms:
-        if(is_integer(state.turn_started_at),
-          do: native_duration_ms(state.turn_started_at, now),
-          else: nil
-        ),
-      output_tokens: state.turn_output_tokens + final_tokens
+      duration_ms: duration_ms,
+      output_tokens: output_tokens,
+      output_tokens_per_sec:
+        Brood.Server.Provider.Timing.tokens_per_second(output_tokens, duration_ms)
     }
   end
 
@@ -2505,16 +2520,28 @@ defmodule Brood.Server.Conversation do
       metadata: %{},
       context_items: [],
       next_input: nil,
-      provider_session: nil
+      provider_session: nil,
+      account_final_usage?: nil,
+      committed_prefix: ""
     }
 
   defp normalize_response(%{text: text} = response) do
     %{
       text: text,
-      metadata: Map.drop(response, [:text, :context_items, :next_input, :provider_session]),
+      metadata:
+        Map.drop(response, [
+          :text,
+          :context_items,
+          :next_input,
+          :provider_session,
+          :account_final_usage?,
+          :committed_prefix
+        ]),
       context_items: Map.get(response, :context_items, []),
       next_input: Map.get(response, :next_input),
-      provider_session: Map.get(response, :provider_session)
+      provider_session: Map.get(response, :provider_session),
+      account_final_usage?: Map.get(response, :account_final_usage?),
+      committed_prefix: Map.get(response, :committed_prefix, "")
     }
   end
 
@@ -3139,6 +3166,7 @@ defmodule Brood.Server.Conversation do
       # conversation renders the true elapsed time instead of restarting the
       # clock at the moment it looked. Lives on the task, so it clears with it.
       run_started_at: run_started_at(state),
+      response_metrics: state.turn_response_metrics,
       queue_count: length(state.inbox),
       queued_messages: Enum.map(state.inbox, &inbox_message/1),
       steer_count: length(state.steer_queue),

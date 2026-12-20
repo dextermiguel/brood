@@ -47,6 +47,8 @@ defmodule Brood.Server.Provider.Termination do
     # OpenAI Responses API: incomplete_details.reason / response.status
     "content_filter" => :content_filter,
     "max_output_tokens" => :max_tokens,
+    # OpenAI Chat Completions API: choices[].finish_reason
+    "length" => :max_tokens,
     "failed" => :error,
     "cancelled" => :error,
     # Claude Code CLI: result event subtype
@@ -131,7 +133,7 @@ defmodule Brood.Server.Provider.Termination do
     do: "#{provider} stopped the response on a content filter"
 
   defp headline(%{provider: provider, kind: :max_tokens}),
-    do: "#{provider} hit its output token limit before producing text"
+    do: "#{provider} hit its output token limit"
 
   defp headline(%{provider: provider, kind: :context_overflow}),
     do: "#{provider} rejected the request: context window exceeded"

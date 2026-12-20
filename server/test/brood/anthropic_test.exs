@@ -558,8 +558,11 @@ defmodule Brood.Server.AnthropicTest do
     refute_receive :refusal_request
   end
 
-  test "an output-limit round reports the limit rather than a blank round" do
+  test "an output-limit round reports the limit after exhausting its single guided recovery" do
+    {:ok, requests} = Agent.start_link(fn -> 0 end)
+
     transport = fn request ->
+      Agent.update(requests, &(&1 + 1))
       request[:into].({:data, stopped_sse("max_tokens")}, {nil, nil})
       {:ok, %{status: 200}}
     end
@@ -576,7 +579,134 @@ defmodule Brood.Server.AnthropicTest do
                request: transport
              )
 
+    assert Agent.get(requests, & &1) == 2
     assert error =~ "token limit"
+    assert error =~ "max_tokens"
+    GenServer.stop(repl)
+  end
+
+  test "Anthropic recovers from partial-prose and truncated-tool max_tokens without running incomplete tools" do
+    parent = self()
+
+    transport = fn request ->
+      round = Process.get(:anth_partial_cap_round, 0)
+      Process.put(:anth_partial_cap_round, round + 1)
+      send(parent, {:anth_req, round, request[:json]})
+
+      payload =
+        if round == 0 do
+          ~s(event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":15}}}\n\n) <>
+            ~s(event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n) <>
+            ~s(event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial draft."}}\n\n) <>
+            ~s(event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"trunc-1","name":"elixir_repl","input":{}}}\n\n) <>
+            ~s(event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1 +"}}\n\n) <>
+            ~s(event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":80},"delta":{"stop_reason":"max_tokens"}}\n\n)
+        else
+          text_sse()
+        end
+
+      request[:into].({:data, payload}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok,
+            %{
+              text: "Partial draft.done",
+              committed_prefix: "Partial draft.",
+              next_input: next_input
+            }} =
+             Anthropic.complete(
+               [%{role: "user", text: "hello"}],
+               repl,
+               fn _ -> :ok end,
+               &send(parent, {:tool, &1}),
+               fn -> [] end,
+               request: transport
+             )
+
+    refute_receive {:tool, %{event: "tool.started"}}, 0
+    assert_receive {:tool, %{event: "message.completed", text: "Partial draft."}}
+    assert_receive {:anth_req, 1, second_body}
+
+    # Wire recovery request includes canonical assistant text and one-request user steering,
+    # without replaying the truncated tool_use block.
+    assert [
+             %{"role" => "user"},
+             %{
+               "role" => "assistant",
+               "content" => [%{"type" => "text", "text" => "Partial draft."}]
+             },
+             %{"role" => "user", "content" => [%{"type" => "text", "text" => steering}]}
+           ] = second_body[:messages]
+
+    assert is_binary(steering) and steering != ""
+    assert Enum.map(next_input, & &1["role"]) == ["user", "assistant", "assistant"]
+    GenServer.stop(repl)
+  end
+
+  test "a partial-prose cap followed by a thinking tool round keeps thinking first on the wire" do
+    parent = self()
+
+    capped =
+      ~s(event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":15}}}\n\n) <>
+        ~s(event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n) <>
+        ~s(event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}\n\n) <>
+        ~s(event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"plan-sig"}}\n\n) <>
+        ~s(event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n) <>
+        ~s(event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Partial draft."}}\n\n) <>
+        ~s(event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":80},"delta":{"stop_reason":"max_tokens"}}\n\n)
+
+    transport = fn request ->
+      round = Process.get(:anth_cap_thinking_round, 0)
+      Process.put(:anth_cap_thinking_round, round + 1)
+      send(parent, {:anth_req, round, request[:json]})
+
+      body =
+        case round do
+          0 -> capped
+          1 -> thinking_tool_sse()
+          _ -> text_sse()
+        end
+
+      request[:into].({:data, body}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok, %{text: "done"}} =
+             Anthropic.complete(
+               [%{role: "user", text: "hello"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               request: transport,
+               model: "claude-sonnet-4-5"
+             )
+
+    assert_receive {:anth_req, 0, first}
+    assert %{type: "enabled"} = first[:thinking]
+    assert_receive {:anth_req, 2, third}
+
+    # Steering is gone once the tool round made progress, so the committed
+    # prose and the thinking + tool_use round share one assistant turn whose
+    # signed thinking block still leads it.
+    assert [
+             %{"role" => "user"},
+             %{"role" => "assistant", "content" => assistant_blocks},
+             %{"role" => "user", "content" => [%{"type" => "tool_result"} | _]}
+           ] = third[:messages]
+
+    assert [
+             %{"type" => "thinking", "thinking" => "reason", "signature" => "signed"},
+             %{"type" => "text", "text" => "Partial draft."},
+             %{"type" => "tool_use", "id" => "thought-tool"}
+           ] = assistant_blocks
+
+    GenServer.stop(repl)
   end
 
   test "an empty round with no terminating signal is still retried and can recover" do

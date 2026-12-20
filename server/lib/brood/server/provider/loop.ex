@@ -44,38 +44,49 @@ defmodule Brood.Server.Provider.Loop do
     * `on_inbox` — drains messages queued mid-run
   """
   def run(spec, input, opts, turn_items \\ []) do
-    with {:ok, round} <- spec.request.(input) do
+    # Steering rides along on every request until a round actually settles or
+    # makes tool progress, so an empty-round retry after a cap still carries it
+    # instead of re-sending the capped payload (or an assistant prefill).
+    steering = Keyword.get(opts, :max_tokens_steering, [])
+
+    with {:ok, round} <- spec.request.(input ++ steering) do
       case spec.tool_calls.(round) do
         [] ->
           case spec.final_text.(round) do
             {:ok, text} ->
               final_items = spec.final_items.(round)
+              {:ok, settled(spec, round, text, opts, input, turn_items, final_items, true)}
 
-              {:ok,
-               spec.metadata.(round)
-               |> Map.put(:text, text)
-               |> Map.put(:context_items, turn_items ++ final_items)
-               |> Map.put(:next_input, input ++ final_items)}
-
-            # A round that ends with neither tool calls nor text needs its
-            # cause read before it is retried. An empty round of unknown cause
-            # (e.g. only reasoning items) is a transient provider fault that
-            # one re-request usually recovers. A round that ended because a
-            # safeguard tripped is deterministic: re-sending the identical
-            # payload re-trips it, so the reason is surfaced instead.
+            # A round that ends without a normal completion needs its cause read
+            # before acting. A `:max_tokens` cap gets one guided recovery with a
+            # one-request steering suffix (never re-sending an identical payload
+            # and never leaking steering into durable context/next_input). An
+            # empty round of unknown cause keeps its single identical retry. A
+            # tripped safeguard is deterministic and surfaces immediately.
             {:error, reason} ->
               termination = Termination.coerce(reason)
               retryable? = termination != nil and Termination.retryable?(termination)
 
               cond do
+                match?(%Termination{kind: :max_tokens}, termination) ->
+                  spec.on_tool.(%{event: "metadata.updated", metadata: spec.metadata.(round)})
+                  # A truncated tool call never executes; its streamed card must
+                  # not linger as a phantom pending row.
+                  spec.on_tool.(%{event: "tool.calls.discarded"})
+
+                  if Keyword.get(opts, :max_tokens_recovered?, false) do
+                    # The one recovery is spent, but prose the user watched
+                    # stream is still a real assistant message: commit it
+                    # before surfacing the failure.
+                    commit_partial(spec, round)
+                    {:error, Termination.describe(reason)}
+                  else
+                    recover_max_tokens(spec, input, opts, turn_items, round)
+                  end
+
                 retryable? and Keyword.get(opts, :allow_empty_final?, false) ->
                   final_items = spec.final_items.(round)
-
-                  {:ok,
-                   spec.metadata.(round)
-                   |> Map.put(:text, "")
-                   |> Map.put(:context_items, turn_items ++ final_items)
-                   |> Map.put(:next_input, input ++ final_items)}
+                  {:ok, settled(spec, round, "", opts, input, turn_items, final_items, true)}
 
                 retryable? and not Keyword.get(opts, :empty_round_retried?, false) ->
                   run(spec, input, Keyword.put(opts, :empty_round_retried?, true), turn_items)
@@ -101,6 +112,10 @@ defmodule Brood.Server.Provider.Loop do
             text -> spec.on_tool.(%{event: "message.completed", text: text})
           end
 
+          # A tool round is progress past a cap: steering and the recovered
+          # prose prefix belong to the text since the last tool boundary only.
+          opts = Keyword.drop(opts, [:max_tokens_steering, :max_tokens_prefix])
+
           if is_integer(max_rounds) and turn >= max_rounds do
             {:error, "exceeded #{max_rounds} tool rounds"}
           else
@@ -112,11 +127,7 @@ defmodule Brood.Server.Provider.Loop do
               # tool results still join the context items so the next turn
               # replays a coherent transcript.
               if Keyword.get(opts, :halt?, fn -> false end).() do
-                {:ok,
-                 spec.metadata.(round)
-                 |> Map.put(:text, "")
-                 |> Map.put(:context_items, turn_items ++ items)
-                 |> Map.put(:next_input, input ++ items)}
+                {:ok, settled(spec, round, "", opts, input, turn_items, items, false)}
               else
                 # Injected inbox messages are excluded from context items: the
                 # conversation already persists and replays them as message
@@ -139,6 +150,74 @@ defmodule Brood.Server.Provider.Loop do
           end
       end
     end
+  end
+
+  # The settled result. Prose committed by a cap recovery (`:max_tokens_prefix`)
+  # leads `:text` so callers that ignore `message.completed` (compaction) still
+  # receive the whole reply; `:committed_prefix` tells the conversation exactly
+  # which head it already persisted so it stores only the continuation.
+  defp settled(spec, round, text, opts, input, turn_items, items, account_final?) do
+    prefix = Keyword.get(opts, :max_tokens_prefix, "")
+
+    spec.metadata.(round)
+    |> Map.put(:text, prefix <> text)
+    |> Map.put(:context_items, turn_items ++ items)
+    |> Map.put(:next_input, input ++ items)
+    |> Map.put(:account_final_usage?, account_final?)
+    |> then(fn result ->
+      if prefix == "", do: result, else: Map.put(result, :committed_prefix, prefix)
+    end)
+  end
+
+  # Commits a capped round's visible prose as a settled assistant message.
+  # Returns the prose, or nil when the round streamed nothing visible.
+  defp commit_partial(spec, round) do
+    case spec.round_text.(round) do
+      text when is_binary(text) ->
+        if String.trim(text) == "" do
+          nil
+        else
+          spec.on_tool.(%{event: "message.completed", text: text})
+          text
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp recover_max_tokens(spec, input, opts, turn_items, round) do
+    partial_text = commit_partial(spec, round)
+
+    partial_items =
+      if partial_text,
+        do: spec.encode_inbox.([%{role: "assistant", text: partial_text}]),
+        else: []
+
+    steering =
+      spec.encode_inbox.([
+        %{role: "user", text: max_tokens_steering_prompt(partial_text != nil)}
+      ])
+
+    next_opts =
+      opts
+      |> Keyword.put(:max_tokens_recovered?, true)
+      |> Keyword.put(:max_tokens_steering, steering)
+      |> Keyword.update(:max_tokens_prefix, partial_text || "", &(&1 <> (partial_text || "")))
+
+    run(spec, input ++ partial_items, next_opts, turn_items ++ partial_items)
+  end
+
+  defp max_tokens_steering_prompt(false) do
+    "Your previous response reached the output token limit before completing. " <>
+      "Continue from the last completed step using a much smaller tool call or response " <>
+      "(split large work into separate steps), and do not repeat completed actions."
+  end
+
+  defp max_tokens_steering_prompt(true) do
+    "Your previous response reached the output token limit and was cut off after the assistant message above. " <>
+      "Continue directly from where it stopped without repeating the already-emitted text, " <>
+      "and keep any remaining response or tool call compact (split large work into separate steps)."
   end
 
   # Permission inspection for the whole round happens first and concurrently:

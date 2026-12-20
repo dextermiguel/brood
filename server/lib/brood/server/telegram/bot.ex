@@ -4,7 +4,7 @@ defmodule Brood.Server.Telegram.Bot do
   use GenServer
   require Logger
 
-  alias Brood.Server.{Agents, Attachments, SecretRequest}
+  alias Brood.Server.{AgentMetadata, Agents, Attachments, SecretRequest}
   alias Brood.Server.Telegram.{Client, Render, Store}
   alias Brood.Server.ToolDescription
 
@@ -39,10 +39,13 @@ defmodule Brood.Server.Telegram.Bot do
     %{command: "fast", description: "Show or toggle fast mode"},
     %{command: "orchestrator", description: "Show or toggle orchestrator mode"},
     %{command: "daemon", description: "Daemon status and controls"},
+    %{command: "limit", description: "Show or set the context limit"},
     %{command: "compact", description: "Compact context with optional focus"},
     %{command: "stop", description: "Stop the current response"},
     %{command: "help", description: "Show available commands"}
   ]
+
+  @limit_usage "Use /limit 300k, /limit default, or /limit <provider/model> <tokens|default>."
 
   def start_link(options),
     do: GenServer.start_link(__MODULE__, options, name: Keyword.get(options, :name, __MODULE__))
@@ -1149,6 +1152,63 @@ Use /effort <low|medium|high|xhigh> to change it.",
     state
   end
 
+  defp dispatch_text("/limit", state) do
+    state = ensure_binding(state)
+
+    case state.agent_id && snapshot(state.agents, state.agent_id) do
+      {:ok, snapshot} ->
+        send_text(state, limit_status(field(snapshot, :provider), field(snapshot, :model)))
+
+      _ ->
+        send_text(state, "No active agent.")
+    end
+
+    state
+  end
+
+  defp dispatch_text("/limit " <> args, state) do
+    state = ensure_binding(state)
+
+    case limit_args(args) do
+      [] ->
+        dispatch_text("/limit", state)
+
+      [value] ->
+        with true <- is_binary(state.agent_id) || :no_agent,
+             {:ok, limit} <- parse_context_limit(value) do
+          case update_metadata(state.agents, state.agent_id, %{context_limit: limit}) do
+            {:ok, agent} ->
+              label = model_label(field(agent, :provider), field(agent, :model))
+              send_text(state, limit_receipt(limit, label))
+
+            {:error, reason} ->
+              send_text(state, limit_error(reason))
+          end
+        else
+          :no_agent -> send_text(state, "No active agent.")
+          {:error, message} -> send_text(state, message)
+        end
+
+      [selection, value] ->
+        with [provider, model] when provider != "" and model != "" <-
+               String.split(selection, "/", parts: 2),
+             {:ok, limit} <- parse_context_limit(value) do
+          case put_context_limit(state.agents, provider, model, limit) do
+            {:ok, _result} -> send_text(state, limit_receipt(limit, selection))
+            {:error, reason} -> send_text(state, limit_error(reason))
+          end
+        else
+          {:error, message} -> send_text(state, message)
+          _ -> send_text(state, "Specify the model as provider/model. " <> @limit_usage)
+        end
+
+      _ ->
+        send_text(state, @limit_usage)
+    end
+
+    state
+  end
+
   defp dispatch_text("/compact" <> focus, state) do
     state = ensure_binding(state)
 
@@ -1201,7 +1261,7 @@ Use /effort <low|medium|high|xhigh> to change it.",
   defp dispatch_text("/help", state) do
     send_text(
       state,
-      "/new — start a new agent\n/attach — attach to a conversation\n/status — show active agent\n/tail — show the last assistant message\n/permission — show or set REPL permission mode\n/model — show or change the model\n/effort — show or set reasoning effort\n/fast — show or toggle fast mode\n/orchestrator — show or toggle orchestrator mode\n/daemon — daemon status and controls\n/compact [focus] — compact conversation context\n/stop — stop the response\n/version — show the server version\n/help — show commands"
+      "/new — start a new agent\n/attach — attach to a conversation\n/status — show active agent\n/tail — show the last assistant message\n/permission — show or set REPL permission mode\n/model — show or change the model\n/effort — show or set reasoning effort\n/fast — show or toggle fast mode\n/orchestrator — show or toggle orchestrator mode\n/daemon — daemon status and controls\n/limit [provider/model] [300k|default] — show or set the context limit\n/compact [focus] — compact conversation context\n/stop — stop the response\n/version — show the server version\n/help — show commands"
     )
 
     state
@@ -1454,6 +1514,14 @@ Use /effort <low|medium|high|xhigh> to change it.",
   defp render_event(%{event: "tool.call.delta"} = event, state) do
     state
     |> stream_tool_call(event.call_id, Map.get(event, :code, ""))
+    |> schedule_turn_draft()
+  end
+
+  # A tool call truncated by the output cap never executes; drop its forming
+  # row so it cannot finalize as a phantom line or be upgraded by a later call.
+  defp render_event(%{event: "tool.discarded"} = event, state) do
+    state
+    |> drop_streaming_tool(event.call_id)
     |> schedule_turn_draft()
   end
 
@@ -1765,6 +1833,22 @@ Use /effort <low|medium|high|xhigh> to change it.",
 
         %{state | turn_blocks: List.replace_at(state.turn_blocks, idx, %{block | calls: calls})}
     end
+  end
+
+  defp drop_streaming_tool(state, call_id) do
+    blocks =
+      Enum.flat_map(state.turn_blocks, fn
+        %{kind: :tools, calls: calls} = block ->
+          case Enum.reject(calls, &(&1.id == call_id and &1.status == :streaming)) do
+            [] -> []
+            kept -> [%{block | calls: kept}]
+          end
+
+        block ->
+          [block]
+      end)
+
+    %{state | turn_blocks: blocks}
   end
 
   defp tool_block_index(blocks, call_id) do
@@ -3260,4 +3344,88 @@ Use /effort <low|medium|high|xhigh> to change it.",
   defp compact(module, id, nil), do: module.compact(id)
   defp compact(module, id, focus), do: module.compact(id, focus)
   defp update_metadata(module, id, changes), do: module.update_metadata(id, changes)
+
+  defp put_context_limit(module, provider, model, limit),
+    do: module.put_context_limit(provider, model, limit)
+
+  defp limit_status(provider, model) do
+    override = AgentMetadata.context_limit_override(provider, model)
+    catalog = Brood.Server.Provider.Router.context_limit(provider, model)
+
+    [
+      "Context limit: #{format_token_limit(override || catalog)}",
+      "Catalog: #{format_token_limit(catalog)}",
+      "Override: " <> if(override, do: "active", else: "none"),
+      "Model: #{model_label(provider, model)}",
+      @limit_usage
+    ]
+    |> Enum.join("\n")
+  end
+
+  defp limit_receipt(nil, label), do: "Context limit restored to catalog for #{label}."
+
+  defp limit_receipt(limit, label),
+    do: "Context limit set to #{format_token_limit(limit)} for #{label}."
+
+  # "300k tokens" reads naturally; drop one trailing "tokens" word.
+  defp limit_args(args) do
+    words = String.split(args, ~r/\s+/, trim: true)
+
+    case Enum.split(words, -1) do
+      {[_ | _] = rest, [last]} -> if String.downcase(last) == "tokens", do: rest, else: words
+      _ -> words
+    end
+  end
+
+  defp limit_error(reason),
+    do: "Could not change the context limit: " <> AgentMetadata.format_error(reason)
+
+  # Mirrors the terminal's parseContextLimit: plain or decimal numbers with at
+  # most one k/M suffix, reset words clear the override, and the range matches
+  # AgentMetadata.
+  defp parse_context_limit(raw) do
+    value =
+      raw
+      |> String.downcase()
+      |> String.replace([",", "_"], "")
+      |> String.trim()
+      |> strip_suffix("tokens")
+      |> String.trim()
+
+    {number, multiplier} =
+      cond do
+        String.ends_with?(value, "m") -> {strip_suffix(value, "m"), 1_000_000}
+        String.ends_with?(value, "k") -> {strip_suffix(value, "k"), 1_000}
+        true -> {value, 1}
+      end
+
+    number = if String.starts_with?(number, "."), do: "0" <> number, else: number
+
+    cond do
+      value in ["reset", "default", "clear", "auto", "catalog"] ->
+        {:ok, nil}
+
+      match?({_, ""}, Float.parse(number)) ->
+        {parsed, ""} = Float.parse(number)
+        limit = round(parsed * multiplier)
+
+        if AgentMetadata.valid_context_limit?(limit),
+          do: {:ok, limit},
+          else: {:error, "Context limit must be between 8k and 10M tokens."}
+
+      true ->
+        {:error, "Invalid context limit. " <> @limit_usage}
+    end
+  end
+
+  defp strip_suffix(value, suffix) do
+    if String.ends_with?(value, suffix),
+      do: binary_part(value, 0, byte_size(value) - byte_size(suffix)),
+      else: value
+  end
+
+  defp format_token_limit(nil), do: "unknown"
+  defp format_token_limit(n) when rem(n, 1_000_000) == 0, do: "#{div(n, 1_000_000)}M"
+  defp format_token_limit(n) when rem(n, 1_000) == 0, do: "#{div(n, 1_000)}k"
+  defp format_token_limit(n), do: "#{n} tokens"
 end

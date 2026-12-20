@@ -22,7 +22,14 @@ defmodule Brood.Server.Provider.ChatCompletions do
       spec = %{
         request: &request(config, &1, credential, on_delta, on_tool, opts),
         tool_calls: fn round ->
-          if Keyword.get(opts, :tool_choice, :auto) == :none, do: [], else: tool_calls(round)
+          termination = Termination.normalize(config.name, round.finish_reason)
+
+          if Keyword.get(opts, :tool_choice, :auto) == :none or
+               termination.kind == :max_tokens do
+            []
+          else
+            tool_calls(round)
+          end
         end,
         final_text: &final_text(config, &1),
         round_text: & &1.content,
@@ -64,10 +71,12 @@ defmodule Brood.Server.Provider.ChatCompletions do
   end
 
   defp final_text(config, round) do
-    if round.content == "" do
-      {:error, Termination.normalize(config.name, round.finish_reason)}
-    else
-      {:ok, round.content}
+    termination = Termination.normalize(config.name, round.finish_reason)
+
+    case {termination.kind, round.content} do
+      {:max_tokens, _} -> {:error, termination}
+      {_, ""} -> {:error, termination}
+      {_, text} -> {:ok, text}
     end
   end
 
@@ -87,7 +96,7 @@ defmodule Brood.Server.Provider.ChatCompletions do
               "role" => "system",
               "content" => Keyword.get_lazy(opts, :instructions, fn -> Prompt.compose(opts) end)
             }
-            | input
+            | merge_assistant_runs(input)
           ],
           tools: tools,
           stream: true
@@ -609,6 +618,30 @@ defmodule Brood.Server.Provider.ChatCompletions do
   end
 
   defp encode_transcript(items), do: Enum.flat_map(items, &encode_item/1)
+
+  # A plain-prose assistant message directly followed by another assistant
+  # message (prose committed by a max_tokens recovery, then the round that
+  # continued it) folds into one: back-to-back assistant turns are rejected or
+  # mis-scored by several Chat Completions backends. Only a bare
+  # `role`/`content` text message is folded, so tool_calls, reasoning and any
+  # provider-specific fields of the later message survive untouched.
+  defp merge_assistant_runs(messages) do
+    messages
+    |> Enum.reduce([], fn
+      %{"role" => "assistant"} = message,
+      [%{"role" => "assistant", "content" => prose} = previous | rest] = acc
+      when is_binary(prose) and map_size(previous) == 2 ->
+        case message["content"] do
+          text when is_binary(text) -> [Map.put(message, "content", prose <> text) | rest]
+          nil -> [Map.put(message, "content", prose) | rest]
+          _structured -> [message | acc]
+        end
+
+      message, acc ->
+        [message | acc]
+    end)
+    |> Enum.reverse()
+  end
 
   defp encode_item(%{"role" => role} = message)
        when role in ["system", "user", "assistant", "tool"],

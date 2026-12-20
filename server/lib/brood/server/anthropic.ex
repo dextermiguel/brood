@@ -89,18 +89,28 @@ defmodule Brood.Server.Anthropic do
       spec = %{
         request: &request(&1, credential, on_delta, on_tool, opts),
         tool_calls: fn response ->
-          if Keyword.get(opts, :tool_choice, :auto) == :none,
-            do: [],
-            else: tool_uses(response.content)
+          termination = Termination.normalize("Anthropic", response[:stop_reason])
+
+          if Keyword.get(opts, :tool_choice, :auto) == :none or
+               termination.kind == :max_tokens do
+            []
+          else
+            tool_uses(response.content)
+          end
         end,
         final_text: fn response ->
-          case round_text(response) do
+          termination = Termination.normalize("Anthropic", response[:stop_reason])
+
+          case {termination.kind, round_text(response)} do
+            # A max_tokens cap may arrive with truncated prose; route it into
+            # Loop's guided recovery instead of silently settling partial text.
+            {:max_tokens, _} -> {:error, termination}
             # An empty settling round is only worth retrying when nothing
             # explains it. Anthropic states the cause on message_delta, so the
             # captured stop_reason travels out as a termination and a refusal
             # stops reading like a transient blank round.
-            "" -> {:error, Termination.normalize("Anthropic", response[:stop_reason])}
-            text -> {:ok, text}
+            {_, ""} -> {:error, termination}
+            {_, text} -> {:ok, text}
           end
         end,
         round_text: &round_text/1,
@@ -171,12 +181,14 @@ defmodule Brood.Server.Anthropic do
   # rounds without mutating Loop's stored wire input or exceeding Anthropic's
   # 4-breakpoint limit.
   defp messages_payload(input, opts) when is_list(input) do
+    merged = merge_adjacent(input)
+
     if cache_enabled?(opts) do
-      input
+      merged
       |> Enum.map(&strip_message_cache_control/1)
       |> mark_last_cacheable_message()
     else
-      input
+      merged
     end
   end
 
@@ -1096,10 +1108,15 @@ defmodule Brood.Server.Anthropic do
     messages
     |> Enum.reduce([], fn message, acc ->
       case acc do
-        [%{"role" => role, "content" => content} = previous | rest] ->
-          if role == message["role"],
-            do: [Map.put(previous, "content", content ++ message["content"]) | rest],
-            else: [message | acc]
+        [%{"role" => role, "content" => content} = previous | rest]
+        when is_list(content) ->
+          case message do
+            %{"role" => ^role, "content" => next_content} when is_list(next_content) ->
+              [Map.put(previous, "content", merge_content(role, content, next_content)) | rest]
+
+            _ ->
+              [message | acc]
+          end
 
         _ ->
           [message | acc]
@@ -1107,6 +1124,23 @@ defmodule Brood.Server.Anthropic do
     end)
     |> Enum.reverse()
   end
+
+  # Merging two assistant turns (e.g. prose committed by a max_tokens recovery
+  # followed by a thinking + tool_use round) must keep thinking blocks leading
+  # the merged turn: with extended thinking enabled Anthropic rejects an
+  # assistant turn whose tool_use is not preceded by its thinking. The blocks
+  # move intact, so their signatures stay valid.
+  defp merge_content("assistant", content, next_content) do
+    {thinking, other} = Enum.split_with(content ++ next_content, &thinking_block?/1)
+    thinking ++ other
+  end
+
+  defp merge_content(_role, content, next_content), do: content ++ next_content
+
+  defp thinking_block?(%{"type" => type}) when type in ["thinking", "redacted_thinking"],
+    do: true
+
+  defp thinking_block?(_block), do: false
 
   # Anthropic requires each tool_use to be answered by tool_result blocks in
   # the immediately following user message. Persisted/interrupted turns can

@@ -86,6 +86,23 @@ func (m *model) onToolCallDelta(envelope protocolMessage) {
 	m.refreshFollowingBottom()
 }
 
+// onToolDiscarded removes a still-forming card whose call the server dropped
+// unexecuted (its round was cut off by the output token limit), so the turn
+// never shows a phantom drafting tool.
+func (m *model) onToolDiscarded(envelope protocolMessage) {
+	if !m.acceptsLiveTurn() {
+		return
+	}
+	for index := len(m.messages) - 1; index >= 0; index-- {
+		if m.messages[index].role == "ToolStreaming" && m.messages[index].toolID == envelope.CallID {
+			m.messages = append(m.messages[:index], m.messages[index+1:]...)
+			m.toolActivity = ""
+			m.refreshFollowingBottom()
+			return
+		}
+	}
+}
+
 func (m *model) onToolStarted(envelope protocolMessage) {
 	if !m.acceptsLiveTurn() {
 		return

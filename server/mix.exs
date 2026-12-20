@@ -17,6 +17,8 @@ defmodule Brood.Server.MixProject do
     [
       brood_server: [
         steps: [:assemble, &Burrito.wrap/1],
+        # Brood.help/0,1 reads the docs chunk at runtime.
+        strip_beams: [keep: ["Docs"]],
         burrito: [
           targets: [
             linux_amd64: target(:linux, :x86_64),

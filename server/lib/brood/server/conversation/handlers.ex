@@ -1061,6 +1061,22 @@ defmodule Brood.Server.Conversation.Handlers do
          end)}
       end
 
+      # A round truncated by its output cap never executes the calls it was
+      # streaming. Drop those still-forming rows so neither live surfaces nor
+      # reattach snapshots keep a phantom pending card for the rest of the turn.
+      def handle_info(
+            {:tool_event, run_id, %{event: "tool.calls.discarded"}},
+            %{run_id: run_id} = state
+          ) do
+        {discarded, kept} = Enum.split_with(state.live_tools, &(&1.status == "pending"))
+
+        Enum.each(discarded, fn live ->
+          broadcast(state, %{event: "tool.discarded", call_id: live.call_id, tool: live.tool})
+        end)
+
+        {:noreply, %{state | live_tools: kept}}
+      end
+
       def handle_info(
             {:tool_event, run_id, %{event: "tool.started", call_id: call_id} = event},
             %{run_id: run_id} = state
@@ -1161,7 +1177,9 @@ defmodule Brood.Server.Conversation.Handlers do
           metadata: metadata,
           context_items: context_items,
           next_input: next_input,
-          provider_session: response_session
+          provider_session: response_session,
+          account_final_usage?: account_final_usage?,
+          committed_prefix: committed_prefix
         } = normalize_response(response)
 
         # Any reasoning streamed during this turn belongs ahead of the reply text.
@@ -1184,6 +1202,12 @@ defmodule Brood.Server.Conversation.Handlers do
 
         projection_invalidated? = projection_invalidated?(state)
 
+        account_final? =
+          case account_final_usage? do
+            value when is_boolean(value) -> value
+            _ -> not state.turn_usage_accounted?
+          end
+
         metadata =
           if projection_invalidated? do
             state
@@ -1192,7 +1216,7 @@ defmodule Brood.Server.Conversation.Handlers do
             |> Map.put(:model, state.task.model)
             |> Map.put(:fast_mode, settings.fast_mode)
             |> then(fn m ->
-              if state.turn_usage_accounted?, do: m, else: account_usage(m, incoming)
+              if account_final?, do: account_usage(m, incoming), else: m
             end)
           else
             state.metadata
@@ -1205,18 +1229,22 @@ defmodule Brood.Server.Conversation.Handlers do
             )
             |> Map.put(:fast_mode, settings.fast_mode)
             |> then(fn m ->
-              if state.turn_usage_accounted?, do: m, else: account_usage(m, incoming)
+              if account_final?, do: account_usage(m, incoming), else: m
             end)
           end
 
         # Prose committed at a tool boundary is already in the transcript; the
-        # provider's final text repeats it verbatim.
-        text = strip_committed_draft(text, state.committed_draft)
+        # provider's final text repeats it verbatim. A cap recovery reports the
+        # exact head it already committed via `message.completed`.
+        text =
+          text
+          |> strip_committed_draft(committed_prefix)
+          |> strip_committed_draft(state.committed_draft)
 
         {text, goal_decision} =
           if Goal.active?(settings), do: Goal.split_status(text), else: {text, :none}
 
-        response_metrics = turn_response_metrics(state, incoming)
+        response_metrics = turn_response_metrics(state, incoming, account_final_usage?)
         now_iso = DateTime.utc_now() |> DateTime.to_iso8601()
         message = %{role: "assistant", text: text, at: now_iso}
 
@@ -1246,7 +1274,16 @@ defmodule Brood.Server.Conversation.Handlers do
             metadata
           end
 
-        if state.store?, do: :ok = ConversationStore.append_metadata(metadata, state.agent_id)
+        # The settled turn's speed is journaled only on this turn's settle record;
+        # `state.metadata` never carries it, so later metadata writes cannot
+        # re-journal a previous turn's figures.
+        if state.store?,
+          do:
+            :ok =
+              ConversationStore.append_metadata(
+                Map.put(metadata, :response_metrics, response_metrics),
+                state.agent_id
+              )
 
         if state.store? and commit_message? do
           :ok = ConversationStore.append_message(message, state.agent_id)
@@ -1311,6 +1348,7 @@ defmodule Brood.Server.Conversation.Handlers do
             turn_first_token_ms: nil,
             turn_output_tokens: 0,
             turn_usage_accounted?: false,
+            turn_response_metrics: response_metrics,
             turn_question_raised?: false,
             turn_secret_raised?: false,
             provider_session: provider_session,

@@ -477,5 +477,181 @@ defmodule Brood.Server.ZAITest do
     }
   end
 
+  test "ChatCompletions recovers from length cap (with and without partial prose) and ignores truncated tool calls" do
+    parent = self()
+
+    length_partial_chunks = [
+      sse(%{
+        "model" => "glm-5.2",
+        "choices" => [
+          %{
+            "index" => 0,
+            "delta" => %{
+              "content" => "Cut off here.",
+              "tool_calls" => [
+                %{
+                  "index" => 0,
+                  "id" => "call_trunc",
+                  "function" => %{"name" => "elixir_repl", "arguments" => ~s({"code":"raise)}
+                }
+              ]
+            },
+            "finish_reason" => "length"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 20, "completion_tokens" => 50}
+      })
+    ]
+
+    transport = fn request ->
+      round = Process.get(:zai_cap_round, 0)
+      Process.put(:zai_cap_round, round + 1)
+      send(parent, {:zai_req, round, request[:json]})
+
+      chunks = if round == 0, do: length_partial_chunks, else: final_round_chunks()
+
+      Enum.each(chunks, fn chunk ->
+        request[:into].({:data, chunk}, {nil, %Req.Response{status: 200}})
+      end)
+
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok,
+            %{
+              text: "Cut off here.done",
+              committed_prefix: "Cut off here.",
+              next_input: next_input
+            }} =
+             ZAI.complete(
+               [%{role: "user", text: "write answer"}],
+               repl,
+               fn _ -> :ok end,
+               &send(parent, {:tool, &1}),
+               fn -> [] end,
+               request: transport
+             )
+
+    refute_receive {:tool, %{event: "tool.started"}}, 0
+    assert_receive {:tool, %{event: "message.completed", text: "Cut off here."}}
+    assert_receive {:zai_req, 1, second_body}
+
+    # Wire messages: system, user, canonical partial assistant (no tool_calls), user steering.
+    assert [
+             %{"role" => "system"},
+             %{"role" => "user", "content" => "write answer"},
+             %{"role" => "assistant", "content" => "Cut off here."},
+             %{"role" => "user", "content" => steering}
+           ] = second_body[:messages]
+
+    assert is_binary(steering) and steering != ""
+    # Steering stays out of next_input.
+    assert Enum.map(next_input, & &1["role"]) == ["user", "assistant", "assistant"]
+    GenServer.stop(repl)
+  end
+
+  test "ChatCompletions folds committed cap prose into the following tool-call assistant message" do
+    parent = self()
+
+    capped =
+      sse(%{
+        "model" => "glm-5.2",
+        "choices" => [
+          %{"index" => 0, "delta" => %{"content" => "Cut off here."}, "finish_reason" => "length"}
+        ],
+        "usage" => %{"prompt_tokens" => 20, "completion_tokens" => 50}
+      })
+
+    transport = fn request ->
+      round = Process.get(:zai_cap_tool_round, 0)
+      Process.put(:zai_cap_tool_round, round + 1)
+      send(parent, {:zai_req, round, request[:json]})
+
+      chunks =
+        case round do
+          0 -> [capped]
+          1 -> tool_round_chunks()
+          _ -> final_round_chunks()
+        end
+
+      Enum.each(chunks, fn chunk ->
+        request[:into].({:data, chunk}, {nil, %Req.Response{status: 200}})
+      end)
+
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok, %{text: "done"}} =
+             ZAI.complete(
+               [%{role: "user", text: "write answer"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               request: transport
+             )
+
+    assert_receive {:zai_req, 2, third_body}
+
+    # No bare back-to-back assistant turns: the committed prose leads the tool
+    # call's assistant message, whose reasoning and tool_calls survive intact.
+    assert [
+             %{"role" => "system"},
+             %{"role" => "user", "content" => "write answer"},
+             %{
+               "role" => "assistant",
+               "content" => "Cut off here.",
+               "reasoning_content" => "Think carefully.",
+               "tool_calls" => [%{"id" => "call_1"}]
+             },
+             %{"role" => "tool", "tool_call_id" => "call_1"}
+           ] = third_body[:messages]
+
+    GenServer.stop(repl)
+  end
+
+  test "ChatCompletions exhausts after two length-capped rounds and surfaces length token" do
+    {:ok, requests} = Agent.start_link(fn -> 0 end)
+
+    length_empty =
+      sse(%{
+        "model" => "glm-5.2",
+        "choices" => [
+          %{
+            "index" => 0,
+            "delta" => %{"reasoning_content" => "thinking..."},
+            "finish_reason" => "length"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 15, "completion_tokens" => 40}
+      })
+
+    transport = fn request ->
+      Agent.update(requests, &(&1 + 1))
+      request[:into].({:data, length_empty}, {nil, %Req.Response{status: 200}})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:error, reason} =
+             ZAI.complete(
+               [%{role: "user", text: "go"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               request: transport
+             )
+
+    assert Agent.get(requests, & &1) == 2
+    assert reason =~ "length"
+    GenServer.stop(repl)
+  end
+
   defp sse(event), do: "data: #{Jason.encode!(event)}\n\n"
 end

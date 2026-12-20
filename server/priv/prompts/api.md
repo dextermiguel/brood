@@ -9,6 +9,7 @@ Use the REPL in **evidence stages**, not one eval per API call.
 ## REPL API quick reference
 
 ### Identity & discovery
+- `Brood.help()` lists the full `Brood` API; `Brood.help(:name)` shows one function's docs. Check it before reaching for `Brood.Server.*` internals.
 - `Brood.whoami/0` — returns this agent's id string (or `nil` when unclaimed); call `Brood.identify(name, description)` once if runtime context says unclaimed.
 - `Brood.gather(ops)` — runs supported read operations failure-isolated (one miss stays under its key instead of failing the batch).
 - `Brood.grep(pattern, opts \\ [])` — regex search (`unmatched (` is invalid). Search before opening files; bind and print a small sample.

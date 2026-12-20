@@ -376,9 +376,6 @@ defmodule Brood do
   # background: true or Brood.background/2.
   @sh_timeout :timer.seconds(60)
 
-  def sh_timeout,
-    do: Application.get_env(:brood_server, :sh_inline_timeout, @sh_timeout)
-
   def sh(command, opts \\ []) when is_binary(command) and is_list(opts) do
     # Resolve a relative cd: against the project root so "cd: server" means
     # project_root/server no matter where the daemon's own cwd happens to be.
@@ -679,6 +676,10 @@ defmodule Brood do
   rescue
     ArgumentError -> :ok
   end
+
+  @doc "Default foreground timeout in milliseconds for `Brood.sh/2`."
+  def sh_timeout,
+    do: Application.get_env(:brood_server, :sh_inline_timeout, @sh_timeout)
 
   @doc """
   Sweeps the project for `pattern`, skipping what git ignores and never
@@ -1434,18 +1435,18 @@ defmodule Brood do
   def cancel_background(job_id) when is_binary(job_id),
     do: stop_job(job_id)
 
-  @doc false
+  @doc "Waits up to `timeout` ms for a background job and returns its result."
   def await_job(job_id, timeout \\ 30_000)
       when is_binary(job_id) and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
     BackgroundJobs.await(whoami(), job_id, timeout)
   end
 
-  @doc false
+  @doc "Stops a background job owned by the calling agent."
   def stop_job(job_id) when is_binary(job_id),
     do: BackgroundJobs.cancel(whoami(), job_id)
 
-  @doc false
+  @doc "Returns the last `lines` lines of a background job's output."
   def job_output(job_id, lines \\ 50)
       when is_binary(job_id) and is_integer(lines) and lines > 0 do
     case BackgroundJobs.tail_output(whoami(), job_id, lines) do
@@ -2332,4 +2333,38 @@ defmodule Brood do
       when is_binary(agent_id) and (is_binary(parent_id) or is_nil(parent_id)) and is_list(opts) do
     Agents.reparent(whoami(), agent_id, parent_id, opts)
   end
+
+  @help_groups [
+    {"Identity & discovery",
+     ~w(whoami identify help gather grep read see search recall journal bindings version context attribution who_touched mutations_since)a},
+    {"Editing, shell & jobs",
+     ~w(edit sh sh_timeout background background_jobs await_job job_output stop_job cancel_background eval_file repl_failures)a},
+    {"Agents & messaging",
+     ~w(agents spawn send inbox ask ask_secret rename reparent archive archive_agents delete stop)a},
+    {"Models & settings",
+     ~w(models set_model set_limit set_auto_compact permission_mode set_permission_mode)a},
+    {"Context", ~w(prune unprune compact)a},
+    {"Todo", ~w(todos todo_write todo_add todo_start todo_complete todo_remove todo_clear)a},
+    {"Worktrees", ~w(worktrees worktree_add worktree_remove use_worktree pull_request)a},
+    {"Skills, templates & extensions",
+     ~w(skill skills template templates save_template extensions extensions_reload reload)a},
+    {"MCP & secrets", ~w(mcp mcp_reload secrets)a},
+    {"Board", ~w(board board_assign board_card board_claim board_move board_open board_retitle)a}
+  ]
+
+  @doc """
+  Lists the public `Brood` REPL API, grouped, with one-line summaries.
+
+  Use `Brood.help(:name)` for a function's full documentation.
+  """
+  def help, do: Brood.Help.overview(__MODULE__, @help_groups)
+
+  @doc """
+  Full documentation and signatures for exported `Brood` functions.
+
+  Accepts a name as an atom (`:set_limit`), a string (`"set_limit"` or
+  `"set_limit/2"`), or a `{name, arity}` tuple. Returns the docs as a string,
+  or `{:error, message}` when no exported function matches.
+  """
+  def help(name_or_arity), do: Brood.Help.lookup(__MODULE__, name_or_arity)
 end

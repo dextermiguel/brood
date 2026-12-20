@@ -846,4 +846,173 @@ defmodule Brood.Server.DispatchTest do
     {_, 0} = System.cmd("git", ["commit", "-q", "-m", "baseline"], cd: tmp)
     tmp
   end
+
+  test "agents.update and defaults.update validate persistent effort eligibility" do
+    alias Brood.Server.Codex
+    previous_probe = Application.get_env(:brood_server, :codex_auth_probe)
+
+    Application.put_env(:brood_server, :codex_auth_probe, fn _path ->
+      {:ok, "Logged in using ChatGPT\n"}
+    end)
+
+    defaults_path = Path.join(System.fetch_env!("BROOD_STATE_DIR"), "defaults.json")
+    previous_defaults = if File.exists?(defaults_path), do: File.read!(defaults_path), else: nil
+
+    Codex.clear_discovered_models()
+
+    on_exit(fn ->
+      Codex.clear_discovered_models()
+
+      if previous_defaults do
+        File.write!(defaults_path, previous_defaults)
+      else
+        File.rm(defaults_path)
+      end
+
+      if previous_probe,
+        do: Application.put_env(:brood_server, :codex_auth_probe, previous_probe),
+        else: Application.delete_env(:brood_server, :codex_auth_probe)
+    end)
+
+    catalog_json =
+      Jason.encode!(%{
+        "models" => [
+          %{
+            "slug" => "gpt-6.2-sol",
+            "visibility" => "list",
+            "context_window" => 272_000,
+            "supported_reasoning_levels" => [%{"effort" => "medium"}, %{"effort" => "persistent"}]
+          },
+          %{
+            "slug" => "gpt-6.2-luna",
+            "visibility" => "list",
+            "context_window" => 272_000,
+            "supported_reasoning_levels" => [%{"effort" => "medium"}]
+          }
+        ]
+      })
+
+    assert {:ok, _} =
+             Codex.list_models(
+               codex_executable: "/fake/codex",
+               models_runner: fn "/fake/codex" -> {:ok, catalog_json} end,
+               remember_discovered: true
+             )
+
+    {:ok, agent} = Brood.Server.Agents.create()
+
+    assert %{error: err1} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pu1",
+               "method" => "agents.update",
+               "params" => %{
+                 "agent_id" => agent.id,
+                 "provider" => "codex",
+                 "model" => "gpt-6.2-luna",
+                 "effort" => "persistent"
+               }
+             })
+
+    assert err1 =~ "does not advertise persistent"
+
+    assert %{agent: updated_agent} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pu2",
+               "method" => "agents.update",
+               "params" => %{
+                 "agent_id" => agent.id,
+                 "provider" => "codex",
+                 "model" => "gpt-6.2-sol",
+                 "effort" => "persistent"
+               }
+             })
+
+    assert updated_agent.effort == "persistent"
+
+    assert %{error: err2} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pd1",
+               "method" => "defaults.update",
+               "params" => %{
+                 "provider" => "anthropic",
+                 "model" => "claude-sonnet-4-6",
+                 "effort" => "persistent"
+               }
+             })
+
+    assert err2 =~ "per-agent only"
+
+    assert %{error: err3} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pd2",
+               "method" => "defaults.update",
+               "params" => %{
+                 "provider" => "codex",
+                 "model" => "gpt-6.2-sol",
+                 "effort" => "persistent"
+               }
+             })
+
+    assert err3 =~ "per-agent only"
+
+    # B1: /model (agents.update with set_default: true) away from a persistent Codex agent
+    # to a non-persistent Codex model AND to Anthropic succeeds cleanly and updates both agent and defaults.
+    assert %{agent: moved_codex} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pd3",
+               "method" => "agents.update",
+               "params" => %{
+                 "agent_id" => agent.id,
+                 "provider" => "codex",
+                 "model" => "gpt-6.2-luna",
+                 "set_default" => true
+               }
+             })
+
+    assert moved_codex.model == "gpt-6.2-luna"
+    refute moved_codex.effort == "persistent"
+
+    assert %{defaults: luna_defaults} =
+             Brood.Server.Dispatch.handle(%{"id" => "pd4", "method" => "defaults.get"})
+
+    assert luna_defaults.model == "gpt-6.2-luna"
+    refute luna_defaults.effort == "persistent"
+
+    # Re-enable persistent on agent, then switch away to Anthropic with set_default: true
+    assert %{agent: persisted_again} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pd5",
+               "method" => "agents.update",
+               "params" => %{
+                 "agent_id" => agent.id,
+                 "provider" => "codex",
+                 "model" => "gpt-6.2-sol",
+                 "effort" => "persistent"
+               }
+             })
+
+    assert persisted_again.effort == "persistent"
+
+    assert %{agent: moved_claude} =
+             Brood.Server.Dispatch.handle(%{
+               "id" => "pd6",
+               "method" => "agents.update",
+               "params" => %{
+                 "agent_id" => agent.id,
+                 "provider" => "anthropic",
+                 "model" => "claude-sonnet-4-6",
+                 "set_default" => true
+               }
+             })
+
+    assert moved_claude.provider == "anthropic"
+    refute moved_claude.effort == "persistent"
+
+    assert %{defaults: claude_defaults} =
+             Brood.Server.Dispatch.handle(%{"id" => "pd7", "method" => "defaults.get"})
+
+    assert claude_defaults.provider == "anthropic"
+    assert claude_defaults.model == "claude-sonnet-4-6"
+    refute claude_defaults.effort == "persistent"
+  end
 end

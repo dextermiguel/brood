@@ -697,6 +697,330 @@ defmodule Brood.Server.GeminiTest do
     GenServer.stop(repl)
   end
 
+  test "Gemini sets model-aware maxOutputTokens while preserving explicit overrides and tool-free thinking omission" do
+    parent = self()
+
+    transport = fn request ->
+      send(parent, {:req, request[:json]})
+      request[:into].({:data, final_sse()}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    cases = [
+      {"gemini-4-neon", [], 65_536, %{includeThoughts: true, thinkingLevel: "MEDIUM"}},
+      {"gemini-4-hydrogen", [], 65_536, %{includeThoughts: true, thinkingLevel: "MEDIUM"}},
+      {"gemini-4-argon", [], 32_768, %{includeThoughts: true, thinkingLevel: "MEDIUM"}},
+      {"gemini-4-carbon", [], 32_768, %{includeThoughts: true, thinkingLevel: "MEDIUM"}},
+      {"gemini-2.5-pro", [], 65_536, %{includeThoughts: true, thinkingBudget: 4_096}},
+      {"gemini-2.5-flash-preview-tts", [], 16_384,
+       %{includeThoughts: true, thinkingBudget: 4_096}},
+      {"gemini-2.5-flash-live-preview", [], 16_384,
+       %{includeThoughts: true, thinkingBudget: 4_096}},
+      {"gemini-2.5-flash-native-audio-preview", [], 16_384,
+       %{includeThoughts: true, thinkingBudget: 4_096}},
+      {"gemini-2.0-flash", [], 16_384, nil},
+      {"gemini-2.5-pro", [max_tokens: 2_048, effort: "high"], 2_048,
+       %{includeThoughts: true, thinkingBudget: 2_047}},
+      {"gemini-4-neon", [tools: []], 65_536, nil}
+    ]
+
+    for {model, extra_opts, expected_max, expected_thinking} <- cases do
+      assert {:ok, %{text: "done"}} =
+               Google.complete(
+                 [%{role: "user", text: "hi"}],
+                 repl,
+                 fn _ -> :ok end,
+                 fn _ -> :ok end,
+                 fn -> [] end,
+                 Keyword.merge([model: model, request: transport], extra_opts)
+               )
+
+      assert_receive {:req, body}
+      assert body[:generationConfig][:maxOutputTokens] == expected_max, "model=#{model}"
+      assert body[:generationConfig][:thinkingConfig] == expected_thinking, "model=#{model}"
+    end
+
+    GenServer.stop(repl)
+  end
+
+  test "Gemini recovers from thinking-only MAX_TOKENS with a steered compact second request" do
+    parent = self()
+
+    transport = fn request ->
+      round = Process.get(:gemini_cap_round, 0)
+      Process.put(:gemini_cap_round, round + 1)
+      send(parent, {:req, round, request[:json]})
+
+      payload =
+        if round == 0 do
+          thinking_only_max_tokens_sse()
+        else
+          final_sse()
+        end
+
+      request[:into].({:data, payload}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok, %{text: "done", next_input: next_input, context_items: context_items}} =
+             Google.complete(
+               [%{role: "user", text: "do a large refactor"}],
+               repl,
+               &send(parent, {:delta, &1}),
+               &send(parent, {:tool, &1}),
+               fn -> [] end,
+               model: "gemini-4-neon",
+               request: transport
+             )
+
+    assert_receive {:req, 0, first_body}
+    assert_receive {:req, 1, second_body}
+
+    # Round 0 usage (including thinking tokens) is emitted before recovery.
+    assert_receive {:tool,
+                    %{
+                      event: "metadata.updated",
+                      metadata: %{input_tokens: 40, output_tokens: 16_384}
+                    }}
+
+    # Second request merges the one-request steering part cleanly into the user turn
+    # without duplicating roles on the wire, and differs from round 0.
+    assert second_body[:contents] != first_body[:contents]
+    assert [%{"role" => "user", "parts" => parts}] = second_body[:contents]
+    assert length(parts) == 2
+
+    # Steering never leaks into context_items or next_input, and no retry event fires.
+    refute_receive {:tool, %{event: "provider.retry"}}, 0
+    refute_receive {:tool, %{event: "message.completed"}}, 0
+    assert length(next_input) == 2
+    assert Enum.all?(context_items, &(&1["role"] == "model"))
+
+    GenServer.stop(repl)
+  end
+
+  test "Gemini recovers from partial-prose MAX_TOKENS by settling boundary prose and continuing" do
+    parent = self()
+
+    transport = fn request ->
+      round = Process.get(:gemini_partial_cap_round, 0)
+      Process.put(:gemini_partial_cap_round, round + 1)
+      send(parent, {:req, round, request[:json]})
+
+      payload =
+        if round == 0 do
+          partial_prose_max_tokens_sse("First half of the answer.")
+        else
+          final_sse()
+        end
+
+      request[:into].({:data, payload}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok,
+            %{
+              text: "First half of the answer.done",
+              committed_prefix: "First half of the answer.",
+              next_input: next_input,
+              context_items: context_items
+            }} =
+             Google.complete(
+               [%{role: "user", text: "explain in full"}],
+               repl,
+               &send(parent, {:delta, &1}),
+               &send(parent, {:tool, &1}),
+               fn -> [] end,
+               model: "gemini-4-neon",
+               request: transport
+             )
+
+    assert_receive {:tool, %{event: "message.completed", text: "First half of the answer."}}
+    assert_receive {:req, 1, second_body}
+
+    # Wire continuation keeps only canonical assistant text (no incomplete thoughts)
+    # followed by one-request user steering.
+    assert [
+             %{"role" => "user", "parts" => [%{"text" => "explain in full"}]},
+             %{"role" => "model", "parts" => [%{"text" => "First half of the answer."}]},
+             %{"role" => "user", "parts" => [%{"text" => steering}]}
+           ] = second_body[:contents]
+
+    assert is_binary(steering) and steering != ""
+
+    refute Enum.any?(second_body[:contents], fn turn ->
+             Enum.any?(turn["parts"], &Map.get(&1, "thought", false))
+           end)
+
+    # next_input and context_items contain both canonical model messages and zero steering.
+    assert Enum.map(next_input, & &1["role"]) == ["user", "model", "model"]
+    assert Enum.map(context_items, & &1["role"]) == ["model", "model"]
+
+    GenServer.stop(repl)
+  end
+
+  test "Gemini stops after persistent MAX_TOKENS exhaustion and never executes truncated tool calls" do
+    parent = self()
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+    transport = fn request ->
+      Agent.update(counter, &(&1 + 1))
+      request[:into].({:data, truncated_tool_max_tokens_sse()}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:error, reason} =
+             Google.complete(
+               [%{role: "user", text: "run code"}],
+               repl,
+               fn _ -> :ok end,
+               &send(parent, {:tool, &1}),
+               fn -> [] end,
+               model: "gemini-4-neon",
+               request: transport
+             )
+
+    assert Agent.get(counter, & &1) == 2
+    assert reason =~ "MAX_TOKENS"
+    refute_receive {:tool, %{event: "tool.started"}}, 0
+
+    GenServer.stop(repl)
+  end
+
+  test "Gemini preserves thoughtSignature on a tool round that follows a MAX_TOKENS recovery" do
+    parent = self()
+
+    transport = fn request ->
+      round = Process.get(:gemini_cap_tool_round, 0)
+      Process.put(:gemini_cap_tool_round, round + 1)
+      send(parent, {:req, round, request[:json]})
+
+      payload =
+        case round do
+          0 -> thinking_only_max_tokens_sse()
+          1 -> tool_sse_with_thought_signature()
+          _ -> final_sse()
+        end
+
+      request[:into].({:data, payload}, {nil, nil})
+      {:ok, %{status: 200}}
+    end
+
+    {:ok, repl} = AgentRepl.start_link([])
+
+    assert {:ok, %{text: "done"}} =
+             Google.complete(
+               [%{role: "user", text: "calculate 1 + 1"}],
+               repl,
+               fn _ -> :ok end,
+               fn _ -> :ok end,
+               fn -> [] end,
+               model: "gemini-4-neon",
+               request: transport
+             )
+
+    assert_receive {:req, 2, third_body}
+
+    # Round 2 (after the recovered tool round) echoes the thoughtSignature verbatim
+    # and does not carry the one-request steering suffix.
+    assert [
+             %{"role" => "user", "parts" => [%{"text" => "calculate 1 + 1"}]},
+             model_turn,
+             _tool_res
+           ] =
+             third_body[:contents]
+
+    assert Enum.any?(model_turn["parts"], fn part ->
+             match?(%{"functionCall" => %{"name" => "elixir_repl"}}, part) and
+               part["thoughtSignature"] == "sig-abc-123"
+           end)
+
+    GenServer.stop(repl)
+  end
+
+  defp thinking_only_max_tokens_sse do
+    chunk =
+      Jason.encode!(%{
+        "candidates" => [
+          %{
+            "content" => %{
+              "role" => "model",
+              "parts" => [%{"thought" => true, "text" => "long internal reasoning..."}]
+            },
+            "finishReason" => "MAX_TOKENS"
+          }
+        ],
+        "usageMetadata" => %{
+          "promptTokenCount" => 40,
+          "candidatesTokenCount" => 0,
+          "thoughtsTokenCount" => 16_384
+        }
+      })
+
+    "data: #{chunk}\n\n"
+  end
+
+  defp partial_prose_max_tokens_sse(text) do
+    chunk =
+      Jason.encode!(%{
+        "candidates" => [
+          %{
+            "content" => %{
+              "role" => "model",
+              "parts" => [
+                %{"thought" => true, "text" => "thinking before truncation"},
+                %{"text" => text}
+              ]
+            },
+            "finishReason" => "MAX_TOKENS"
+          }
+        ],
+        "usageMetadata" => %{
+          "promptTokenCount" => 50,
+          "candidatesTokenCount" => 120,
+          "thoughtsTokenCount" => 200
+        }
+      })
+
+    "data: #{chunk}\n\n"
+  end
+
+  defp truncated_tool_max_tokens_sse do
+    chunk =
+      Jason.encode!(%{
+        "candidates" => [
+          %{
+            "content" => %{
+              "role" => "model",
+              "parts" => [
+                %{
+                  "functionCall" => %{
+                    "id" => "call_trunc",
+                    "name" => "elixir_repl",
+                    "args" => %{"code" => "raise :should_never_run"}
+                  }
+                }
+              ]
+            },
+            "finishReason" => "MAX_TOKENS"
+          }
+        ],
+        "usageMetadata" => %{
+          "promptTokenCount" => 30,
+          "candidatesTokenCount" => 100
+        }
+      })
+
+    "data: #{chunk}\n\n"
+  end
+
   defp safety_sse do
     chunk =
       Jason.encode!(%{

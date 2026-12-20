@@ -39,6 +39,18 @@ defmodule Brood.Server.Provider.Timing do
     end
   end
 
+  @doc """
+  Output tokens per second over a measured duration. Nil unless both a
+  positive token count and a positive duration were measured: a missing
+  figure is not a zero rate.
+  """
+  def tokens_per_second(output_tokens, duration_ms)
+      when is_integer(output_tokens) and output_tokens > 0 and is_integer(duration_ms) and
+             duration_ms > 0,
+      do: round(output_tokens * 1000 / duration_ms)
+
+  def tokens_per_second(_output_tokens, _duration_ms), do: nil
+
   defp diff(started_at, other) when is_integer(started_at) and is_integer(other),
     do: max(other - started_at, 0)
 

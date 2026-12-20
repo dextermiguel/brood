@@ -6,23 +6,31 @@ defmodule Brood.Server.Provider.TerminationTest do
   # A spec whose settling round reports whatever the caller hands back, so a
   # test can drive a real terminating signal through the shared loop and watch
   # what the loop does about it.
-  defp spec(round_fun, counter) do
+  defp spec(round_fun, counter, inputs) do
     %{
-      request: fn _input ->
+      request: fn input ->
         Agent.update(counter, &(&1 + 1))
+        Agent.update(inputs, &(&1 ++ [input]))
         {:ok, round_fun.()}
       end,
       tool_calls: fn _round -> [] end,
       final_text: fn
         {:fail, termination} -> {:error, termination}
+        {:fail_partial, termination, _partial} -> {:error, termination}
         {:ok, text} -> {:ok, text}
       end,
-      final_items: fn _round -> [] end,
-      round_text: fn _round -> "" end,
+      final_items: fn
+        {:ok, text} -> [%{role: "assistant", text: text}]
+        _ -> []
+      end,
+      round_text: fn
+        {:fail_partial, _termination, partial} -> partial
+        _ -> ""
+      end,
       tool_round_items: fn _round, results -> results end,
       metadata: fn _round -> %{} end,
       tool_result: fn _call, _verdict -> %{} end,
-      encode_inbox: fn _messages -> [] end,
+      encode_inbox: fn messages -> messages end,
       on_tool: fn _event -> :ok end,
       on_inbox: fn -> [] end
     }
@@ -30,8 +38,16 @@ defmodule Brood.Server.Provider.TerminationTest do
 
   defp run(round_fun, opts \\ []) do
     {:ok, counter} = Agent.start_link(fn -> 0 end)
-    result = Loop.run(spec(round_fun, counter), [], opts)
+    {:ok, inputs} = Agent.start_link(fn -> [] end)
+    result = Loop.run(spec(round_fun, counter, inputs), [%{role: "user", text: "go"}], opts)
     {result, Agent.get(counter, & &1)}
+  end
+
+  defp run_with_inputs(round_fun, opts \\ []) do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    {:ok, inputs} = Agent.start_link(fn -> [] end)
+    result = Loop.run(spec(round_fun, counter, inputs), [%{role: "user", text: "go"}], opts)
+    {result, Agent.get(counter, & &1), Agent.get(inputs, & &1)}
   end
 
   describe "deterministic terminations are not retried" do
@@ -48,8 +64,8 @@ defmodule Brood.Server.Provider.TerminationTest do
       refute reason =~ "returned no text"
     end
 
-    test "content filter, token cap and context overflow all settle immediately" do
-      for signal <- ["content_filter", "max_output_tokens", "model_context_window_exceeded"] do
+    test "content filter and context overflow settle immediately without recovery" do
+      for signal <- ["content_filter", "model_context_window_exceeded"] do
         termination = Termination.normalize("OpenAI", signal)
 
         assert {{:error, _reason}, requests} = run(fn -> {:fail, termination} end)
@@ -120,6 +136,57 @@ defmodule Brood.Server.Provider.TerminationTest do
     end
   end
 
+  describe "guided max_tokens recovery" do
+    test "sends a steered second request and succeeds when the model recovers" do
+      cap = Termination.normalize("Google AI Studio", "MAX_TOKENS")
+      {:ok, rounds} = Agent.start_link(fn -> 0 end)
+
+      round_fun = fn ->
+        case Agent.get_and_update(rounds, &{&1, &1 + 1}) do
+          0 -> {:fail, cap}
+          _ -> {:ok, "recovered compact answer"}
+        end
+      end
+
+      assert {{:ok, %{text: "recovered compact answer", next_input: next_input}}, 2,
+              [first_input, second_input]} = run_with_inputs(round_fun)
+
+      # Guided recovery must send a different, steered payload rather than
+      # repeating the identical request, while keeping next_input clean.
+      assert length(second_input) == length(first_input) + 1
+      assert second_input != first_input
+      assert Enum.take(second_input, length(first_input)) == first_input
+      assert List.last(second_input).role == "user"
+
+      assert next_input == [
+               %{role: "user", text: "go"},
+               %{role: "assistant", text: "recovered compact answer"}
+             ]
+    end
+
+    test "stops at exactly two requests on persistent cap and preserves the native token" do
+      for {provider, signal} <- [
+            {"Google AI Studio", "MAX_TOKENS"},
+            {"Anthropic", "max_tokens"},
+            {"OpenAI", "max_output_tokens"},
+            {"Z.AI", "length"}
+          ] do
+        cap = Termination.normalize(provider, signal)
+
+        assert {{:error, reason}, 2} = run(fn -> {:fail, cap} end)
+        assert reason =~ provider
+        assert reason =~ signal
+      end
+    end
+
+    test "a token cap is never laundered into silence by allow_empty_final?" do
+      cap = Termination.normalize("OpenAI", "max_output_tokens")
+
+      assert {{:error, reason}, 2} = run(fn -> {:fail, cap} end, allow_empty_final?: true)
+      assert reason =~ "max_output_tokens"
+    end
+  end
+
   describe "normalization across provider vocabularies" do
     test "each provider's own token maps onto a shared kind" do
       for {provider, signal, expected} <- [
@@ -128,10 +195,14 @@ defmodule Brood.Server.Provider.TerminationTest do
             {"Anthropic", "max_tokens", :max_tokens},
             {"OpenAI", "content_filter", :content_filter},
             {"OpenAI", "max_output_tokens", :max_tokens},
+            {"Z.AI", "length", :max_tokens},
+            {"Google AI Studio", "MAX_TOKENS", :max_tokens},
             {"Claude Code", "error_max_turns", :error},
             {"Claude Code", "error_during_execution", :error}
           ] do
-        assert %Termination{kind: ^expected} = Termination.normalize(provider, signal)
+        termination = Termination.normalize(provider, signal)
+        assert %Termination{kind: ^expected} = termination
+        refute Termination.retryable?(termination)
       end
     end
 
