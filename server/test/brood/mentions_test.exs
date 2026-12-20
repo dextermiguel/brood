@@ -152,4 +152,115 @@ defmodule Brood.Server.MentionsTest do
 
     assert is_list(files)
   end
+
+  test "list enforces combined file + dir max_entries without orphan ancestors", %{root: root} do
+    File.mkdir_p!(Path.join(root, "z/deep/branch"))
+    File.write!(Path.join(root, "z/deep/branch/leaf.ex"), "leaf
+")
+
+    # Sorted files from fixture: README.md (1), lib/nested/deep.ex (3: lib, lib/nested, file),
+    # lib/notes.txt (1), lib/prompt.ex (1), z/deep/branch/leaf.ex (4: z, z/deep, z/deep/branch, file).
+    # With max_entries: 6, all 4 earlier files fit (total 6) and z/deep/branch/leaf.ex
+    # must NOT emit partial/orphan ancestors z, z/deep, or z/deep/branch.
+    entries = Mentions.list(root, max_entries: 6)
+    paths = Enum.map(entries, & &1.path)
+
+    assert length(entries) == 6
+    assert paths == Enum.sort(Enum.uniq(paths))
+    assert "README.md" in paths
+    assert "lib/prompt.ex" in paths
+    refute "z" in paths
+    refute "z/deep" in paths
+    refute "z/deep/branch" in paths
+    refute "z/deep/branch/leaf.ex" in paths
+
+    # Exact boundary: 6 fits all 4 earlier files; 10 also fits z/deep/branch/leaf.ex (6 + 4).
+    assert length(Mentions.list(root, max_entries: 9)) == 6
+    assert length(Mentions.list(root, max_entries: 10)) == 10
+    assert "z/deep/branch/leaf.ex" in Enum.map(Mentions.list(root, max_entries: 10), & &1.path)
+
+    # Non-positive or nil max_entries falls back to the default cap instead of disabling it.
+    assert length(Mentions.list(root, max_entries: nil)) == 10
+    assert length(Mentions.list(root, max_entries: 0)) == 10
+  end
+
+  test "scoped @lib and @lib/ mentions reject symlinked and junk dirs and respect gitignore",
+       %{root: root} do
+    outside = root <> "-outside"
+    File.mkdir_p!(outside)
+    File.mkdir_p!(Path.join(root, "node_modules/pkg"))
+    File.write!(Path.join(outside, "ext.ex"), "secret
+")
+    File.write!(Path.join(root, "node_modules/pkg/index.js"), "junk
+")
+    File.ln_s!(outside, Path.join(root, "symdir"))
+    on_exit(fn -> File.rm_rf!(outside) end)
+
+    {_text, ctx_plain, []} = Mentions.resolve("check @lib", root)
+    assert ctx_plain =~ "- lib/prompt.ex"
+    assert ctx_plain =~ "- lib/nested/deep.ex"
+    refute ctx_plain =~ "README.md"
+
+    {_text, ctx_slash, []} = Mentions.resolve("check @lib/", root)
+    assert ctx_slash =~ "- lib/prompt.ex"
+    assert ctx_slash =~ "- lib/nested/deep.ex"
+    refute ctx_slash =~ "README.md"
+
+    {_text, ctx_sym, []} = Mentions.resolve("check @symdir", root)
+    assert ctx_sym == nil
+
+    {_text, ctx_junk, []} = Mentions.resolve("check @node_modules", root)
+    assert ctx_junk == nil
+
+    # Git fixture preserves .gitignore inside scoped directory listings.
+    git_root =
+      Path.join(System.tmp_dir!(), "brood-mention-git-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(Path.join(git_root, "lib"))
+    File.write!(Path.join(git_root, ".gitignore"), "lib/ignored.ex
+")
+    File.write!(Path.join(git_root, "lib/kept.ex"), "ok
+")
+    File.write!(Path.join(git_root, "lib/ignored.ex"), "nope
+")
+    {_, 0} = System.cmd("git", ["init", "-q", git_root])
+    on_exit(fn -> File.rm_rf!(git_root) end)
+
+    {_text, git_ctx, []} = Mentions.resolve("see @lib/", git_root)
+    assert git_ctx =~ "- lib/kept.ex"
+    refute git_ctx =~ "lib/ignored.ex"
+  end
+
+  test "resolve rejects symlinked ancestor directories (@symdir/secret.txt) in git and non-git",
+       %{root: root} do
+    outside = root <> "-sym-outside"
+    File.mkdir_p!(outside)
+    File.write!(Path.join(outside, "secret.txt"), "top-secret\n")
+    File.ln_s!(outside, Path.join(root, "symdir"))
+    on_exit(fn -> File.rm_rf!(outside) end)
+
+    # Non-git root
+    {_text, ctx_nongit, []} = Mentions.resolve("read @symdir/secret.txt", root)
+    assert ctx_nongit == nil
+
+    # Git root
+    git_root =
+      Path.join(System.tmp_dir!(), "brood-mention-symgit-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(git_root)
+    File.write!(Path.join(git_root, "ok.ex"), "ok\n")
+    File.ln_s!(outside, Path.join(git_root, "symdir"))
+    {_, 0} = System.cmd("git", ["init", "-q", git_root])
+    on_exit(fn -> File.rm_rf!(git_root) end)
+
+    {_text, ctx_git, []} = Mentions.resolve("read @symdir/secret.txt", git_root)
+    assert ctx_git == nil
+  end
+
+  test "resolve allows real filenames starting with double dots (..foo)", %{root: root} do
+    File.write!(Path.join(root, "..foo"), "double-dot-content\n")
+
+    {_text, context, []} = Mentions.resolve("check @..foo", root)
+    assert context =~ "double-dot-content"
+  end
 end

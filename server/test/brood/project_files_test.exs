@@ -2,6 +2,7 @@ defmodule Brood.Server.ProjectFilesTest do
   use ExUnit.Case, async: false
 
   alias Brood.Server.Dispatch
+  alias Brood.Server.Grep
   alias Brood.Server.ProjectFiles
 
   setup do
@@ -47,6 +48,11 @@ defmodule Brood.Server.ProjectFilesTest do
     assert {:ok, chunky} = ProjectFiles.read(root, "lib/chunky.ex")
     assert chunky.bytes > 64 * 1024
     assert String.starts_with?(chunky.content, "# comment\n")
+    listed_paths = ProjectFiles.list(root) |> Enum.map(& &1.path)
+    refute "escape.txt" in listed_paths
+    refute "escape-dir" in listed_paths
+    refute "escape-dir/secret.txt" in listed_paths
+
     assert {:error, :symlink_not_allowed} = ProjectFiles.read(root, "escape.txt")
     assert {:error, :file_not_listed} = ProjectFiles.read(root, "escape-dir/secret.txt")
   end
@@ -226,6 +232,12 @@ defmodule Brood.Server.ProjectFilesTest do
     File.ln_s!(sub, symlink_root)
     on_exit(fn -> File.rm_rf!(symlink_root) end)
 
+    sym_listed =
+      ProjectFiles.list(symlink_root) |> Enum.filter(&(&1.kind == "file")) |> Enum.map(& &1.path)
+
+    assert "src/index.ts" in sym_listed
+    refute ".env" in sym_listed
+
     assert {:error, :file_not_listed} = ProjectFiles.read(symlink_root, ".env")
 
     assert {:ok, %{path: "src/index.ts", content: "export const x = 1\n"}} =
@@ -274,6 +286,12 @@ defmodule Brood.Server.ProjectFilesTest do
     assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "_build/dev/out.txt")
     assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "missing.ex")
     assert {:error, :file_not_listed} = ProjectFiles.read(non_git, "lib")
+    listed_paths = ProjectFiles.list(non_git) |> Enum.map(& &1.path)
+    assert "lib/mod.ex" in listed_paths
+    refute "escape.txt" in listed_paths
+    refute "escape-dir" in listed_paths
+    refute "escape-dir/secret.txt" in listed_paths
+
     assert {:error, :symlink_not_allowed} = ProjectFiles.read(non_git, "escape.txt")
     assert {:error, :symlink_not_allowed} = ProjectFiles.read(non_git, "escape-dir/secret.txt")
   end
@@ -306,6 +324,33 @@ defmodule Brood.Server.ProjectFilesTest do
 
     assert {:ok, %{content: "fast write\n"}, _prev} =
              ProjectFiles.write(root, "lib/app.ex", "fast write\n")
+  end
+
+  test "git tracked directory replaced by symlink hides indexed children from list and grep", %{
+    root: root
+  } do
+    outside = root <> "-swapped"
+    tracked_dir = Path.join(root, "tracked_dir")
+    File.mkdir_p!(outside)
+    File.mkdir_p!(tracked_dir)
+    File.write!(Path.join(tracked_dir, "item.txt"), "swap_needle\n")
+    File.write!(Path.join(outside, "item.txt"), "swap_needle\n")
+
+    {_, 0} = System.cmd("git", ["-C", root, "add", "tracked_dir/item.txt"])
+
+    # Sanity check before swapping directory for a symlink.
+    assert "tracked_dir/item.txt" in Enum.map(ProjectFiles.list(root), & &1.path)
+
+    File.rm_rf!(tracked_dir)
+    File.ln_s!(outside, tracked_dir)
+    on_exit(fn -> File.rm_rf!(outside) end)
+
+    listed_paths = Enum.map(ProjectFiles.list(root), & &1.path)
+    refute "tracked_dir/item.txt" in listed_paths
+    refute "tracked_dir" in listed_paths
+
+    assert {:ok, matches} = Grep.run("swap_needle", [], root)
+    refute Enum.any?(matches, &(&1.path == "tracked_dir/item.txt"))
   end
 
   defp connection_id do

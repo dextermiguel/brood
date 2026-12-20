@@ -12,6 +12,7 @@ defmodule Brood.Server.Mentions do
   @max_inline_bytes 64 * 1024
   @max_dir_entries 80
   @max_context_bytes 256 * 1024
+  @max_list_entries 20_000
 
   @doc """
   Project files and their ancestor directories, relative to `project_root`.
@@ -19,18 +20,47 @@ defmodule Brood.Server.Mentions do
   The file set is Grep's: git-tracked plus untracked-not-ignored, or a
   junk-skipping walk outside git. Directories exist so `@server/` can complete.
   """
-  def list(project_root) when is_binary(project_root) and project_root != "" do
+  def list(project_root, opts \\ [])
+
+  def list(project_root, opts)
+      when is_binary(project_root) and project_root != "" and is_list(opts) do
+    max_entries =
+      case Keyword.get(opts, :max_entries) do
+        value when is_integer(value) and value > 0 -> value
+        _ -> @max_list_entries
+      end
+
     files = Grep.list_files(project_root)
 
-    file_entries = Enum.map(files, &%{path: &1, kind: "file"})
-    dir_entries = Enum.map(ancestor_dirs(files), &%{path: &1, kind: "dir"})
+    {entries, _count} =
+      Enum.reduce_while(files, {%{}, 0}, fn file, {acc, count} ->
+        new_dirs =
+          file
+          |> ancestor_dirs_for()
+          |> Enum.reject(&Map.has_key?(acc, &1))
 
-    (file_entries ++ dir_entries)
-    |> Enum.uniq_by(& &1.path)
+        file_delta = if Map.has_key?(acc, file), do: 0, else: 1
+        delta = length(new_dirs) + file_delta
+
+        if count + delta > max_entries do
+          {:halt, {acc, count}}
+        else
+          acc =
+            Enum.reduce(new_dirs, acc, fn dir, map ->
+              Map.put(map, dir, %{path: dir, kind: "dir"})
+            end)
+
+          acc = Map.put(acc, file, %{path: file, kind: "file"})
+          {:cont, {acc, count + delta}}
+        end
+      end)
+
+    entries
+    |> Map.values()
     |> Enum.sort_by(& &1.path)
   end
 
-  def list(_), do: []
+  def list(_, _), do: []
 
   @doc """
   Resolve `@path` tokens in `text` against `project_root`.
@@ -100,14 +130,42 @@ defmodule Brood.Server.Mentions do
 
   defp read_mention(root, token, agent_id, used) do
     with {:ok, abs} <- safe_join(root, token),
-         {:ok, stat} <- File.stat(abs) do
+         :ok <- reject_symlink_ancestors(root, token),
+         {:ok, stat} <- File.lstat(abs) do
       case stat.type do
         :regular -> read_regular(abs, token, stat.size, agent_id, used)
-        :directory -> {:context, dir_listing(root, token), 0}
+        :directory -> dir_listing(root, token)
         _ -> :skip
       end
     else
       _ -> :skip
+    end
+  end
+
+  defp reject_symlink_ancestors(root, token) do
+    base = Path.expand(root)
+
+    segments =
+      token
+      |> String.split("/")
+      |> Enum.reject(&(&1 in ["", "."]))
+      |> Enum.drop(-1)
+
+    segments
+    |> Enum.reduce_while({:ok, base}, fn segment, {:ok, current} ->
+      next = Path.join(current, segment)
+
+      case :prim_file.read_link_info(next) do
+        {:ok, info} when elem(info, 2) == :directory ->
+          {:cont, {:ok, next}}
+
+        _ ->
+          {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, _} -> :ok
+      :error -> :error
     end
   end
 
@@ -168,22 +226,29 @@ defmodule Brood.Server.Mentions do
   defp intake_image(_abs, token, _agent_id), do: {:context, binary_note(token), 0}
 
   defp dir_listing(root, token) do
-    prefix = if token == ".", do: "", else: token <> "/"
+    normalized =
+      case String.trim_trailing(token, "/") do
+        "" -> "."
+        dir -> dir
+      end
 
     entries =
       root
-      |> Grep.list_files()
-      |> Enum.filter(&String.starts_with?(&1, prefix))
+      |> Grep.list_files_in(normalized)
       |> Enum.take(@max_dir_entries)
 
-    listed =
-      entries
-      |> Enum.map(&("- " <> &1))
-      |> Enum.join("\n")
+    if entries == [] and Enum.any?(Path.split(normalized), &(&1 in Grep.junk_dirs())) do
+      :skip
+    else
+      listed =
+        entries
+        |> Enum.map(&("- " <> &1))
+        |> Enum.join("\n")
 
-    more = if length(entries) == @max_dir_entries, do: "\n- …", else: ""
+      more = if length(entries) == @max_dir_entries, do: "\n- …", else: ""
 
-    "Mentioned directory `#{token}`:\n#{listed}#{more}"
+      {:context, "Mentioned directory `#{token}`:\n#{listed}#{more}", 0}
+    end
   end
 
   defp fence(path, data) do
@@ -225,19 +290,15 @@ defmodule Brood.Server.Mentions do
 
   defp under?(path, root) do
     rel = Path.relative_to(path, root)
-    rel != path and not String.starts_with?(rel, "..")
+    rel != path and ".." not in Path.split(rel)
   end
 
-  defp ancestor_dirs(files) do
-    files
-    |> Enum.flat_map(fn path ->
-      path
-      |> Path.split()
-      |> Enum.drop(-1)
-      |> Enum.scan([], fn segment, acc -> acc ++ [segment] end)
-      |> Enum.map(&Path.join/1)
-    end)
-    |> Enum.uniq()
+  defp ancestor_dirs_for(path) do
+    path
+    |> Path.split()
+    |> Enum.drop(-1)
+    |> Enum.scan([], fn segment, acc -> acc ++ [segment] end)
+    |> Enum.map(&Path.join/1)
     |> Enum.reject(&(&1 in ["", "."]))
   end
 end
