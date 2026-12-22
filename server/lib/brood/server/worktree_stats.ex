@@ -1037,7 +1037,15 @@ defmodule Brood.Server.WorktreeStats do
       end
 
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    collect_port(port, os_pid, deadline, [], nil, false, log_args)
+
+    # With `:eof` set, Erlang leaves the port open after the process exits, so
+    # every path out of here has to close it or it leaks until the caller dies.
+    try do
+      collect_port(port, os_pid, deadline, [], nil, false, log_args)
+    after
+      close_port_quietly(port)
+      flush_port(port)
+    end
   end
 
   defp git_executable do
@@ -1072,12 +1080,9 @@ defmodule Brood.Server.WorktreeStats do
     after
       remaining ->
         if is_integer(status) do
-          close_port_quietly(port)
-          flush_port(port)
           {:ok, chunks |> Enum.reverse() |> IO.iodata_to_binary(), status}
         else
-          kill_port_process(port, os_pid)
-          flush_port(port)
+          kill_process(os_pid)
 
           Logger.warning(
             "WorktreeStats git subprocess timed out and was killed (args=#{inspect(args)})"
@@ -1088,9 +1093,7 @@ defmodule Brood.Server.WorktreeStats do
     end
   end
 
-  defp kill_port_process(port, os_pid) do
-    close_port_quietly(port)
-
+  defp kill_process(os_pid) do
     if is_integer(os_pid) do
       try do
         System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
@@ -1108,9 +1111,11 @@ defmodule Brood.Server.WorktreeStats do
     ArgumentError -> :ok
   end
 
+  # Closing a port also sends an exit message to a caller that traps exits.
   defp flush_port(port) do
     receive do
       {^port, _} -> flush_port(port)
+      {:EXIT, ^port, _} -> flush_port(port)
     after
       0 -> :ok
     end

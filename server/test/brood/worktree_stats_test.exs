@@ -176,4 +176,62 @@ defmodule Brood.Server.WorktreeStatsTest do
     assert changes.files_changed == 0
     assert changes.diff == []
   end
+
+  describe "git subprocess ports" do
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "brood-wtports-#{System.unique_integer([:positive])}")
+      repo = Path.join(tmp, "repo")
+      File.mkdir_p!(repo)
+      on_exit(fn -> File.rm_rf!(tmp) end)
+
+      for n <- 1..30, do: File.write!(Path.join(repo, "f#{n}.txt"), "one\n")
+
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: repo)
+      {_, 0} = System.cmd("git", ["add", "."], cd: repo)
+
+      {_, 0} =
+        System.cmd(
+          "git",
+          ~w(-c user.email=test@example.com -c user.name=Test -c commit.gpgsign=false
+             commit -q -m init),
+          cd: repo
+        )
+
+      {:ok, repo: repo, outside: tmp}
+    end
+
+    # Port.list/0 is VM-wide and other async tests open ports, so only count the
+    # ones this process owns. A leaked port stays owned until its caller exits.
+    defp owned_ports do
+      Enum.filter(Port.list(), &(Port.info(&1, :connected) == {:connected, self()}))
+    end
+
+    # Each file is clean before the edit, so its pre-image comes from git.
+    defp edit_and_diff(repo) do
+      before = WorktreeStats.capture(repo)
+      for n <- 1..30, do: File.write!(Path.join(repo, "f#{n}.txt"), "one\ntwo\n")
+      WorktreeStats.changes(before, WorktreeStats.capture(repo))
+    end
+
+    test "are closed while the calling process is still alive", %{repo: repo, outside: outside} do
+      baseline = owned_ports()
+
+      assert %{files_changed: 30, lines_changed: 30} = edit_and_diff(repo)
+      assert owned_ports() == baseline
+
+      # git exits non-zero outside a repository.
+      assert %{tree: nil} = WorktreeStats.capture(outside)
+      assert owned_ports() == baseline
+
+      assert %{timed_out: true} = WorktreeStats.capture(repo, timeout_ms: 0)
+      assert owned_ports() == baseline
+    end
+
+    test "leave nothing in the mailbox of a caller that traps exits", %{repo: repo} do
+      Process.flag(:trap_exit, true)
+
+      for _ <- 1..20, do: assert(%{mode: :porcelain} = WorktreeStats.capture(repo))
+      assert Process.info(self(), :messages) == {:messages, []}
+    end
+  end
 end
