@@ -12,7 +12,7 @@ Use the REPL in **evidence stages**, not one eval per API call.
 - `Brood.help()` lists the full `Brood` API; `Brood.help(:name)` shows one function's docs. Check it before reaching for `Brood.Server.*` internals.
 - `Brood.whoami/0` — returns this agent's id string (or `nil` when unclaimed); call `Brood.identify(name, description)` once if runtime context says unclaimed.
 - `Brood.gather(ops)` — runs supported read operations failure-isolated (one miss stays under its key instead of failing the batch).
-- `Brood.grep(pattern, opts \\ [])` — regex search (`unmatched (` is invalid). Search before opening files; bind and print a small sample.
+- `Brood.grep(pattern, opts \\ [])` — regex search (`unmatched (` is invalid). Options: `path:` (file, directory, or list), `include:`/`exclude:` globs, `i:`, `limit:`, `cd:`. Search before opening files; bind and print a small sample.
 - `Brood.read(path)` — reads a project-relative path; returns `{:ok, %{path: _, content: _, bytes: _}}` or `{:error, reason}` and rejects paths outside `project_root`. Keep content in a binding rather than re-reading.
 - `Brood.see(path, caption \\ "")` — attaches an image (`png`, `jpeg`, `gif`, `webp`) to the eval so you can inspect it; never read images as file bytes. Last value is metadata only.
 

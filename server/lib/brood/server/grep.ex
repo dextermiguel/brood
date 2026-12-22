@@ -90,17 +90,23 @@ defmodule Brood.Server.Grep do
   # Avoid loading multi-megabyte generated/data blobs into BEAM heap during grep.
   @max_file_bytes 2 * 1024 * 1024
 
-  # Cap concurrent file reads so a sweep over a large repo never saturates CPU.
+  # Cap concurrent file work so a sweep over a large repo never saturates CPU.
   @max_concurrency 8
+  @scan_chunk 64
+  @stat_chunk 512
+
+  @walk_options [:max_files, :max_dirs, :max_entries, :max_depth]
+  @options [:cd, :path, :i, :include, :exclude, :limit]
+  @option_aliases %{case_insensitive: :i, max_results: :limit}
 
   @doc """
-  Sweeps `base` for the pattern, skipping ignored files. In a git work tree
-  the file set is exactly `git ls-files --cached --others --exclude-standard`
-  (tracked plus untracked-not-ignored), so .gitignore rules at any depth,
-  .git/info/exclude, and global excludes all apply for free. Outside a git
-  tree a bounded BFS walk skips symlinks and the common build/vendor directories.
+  Lists eligible regular files under `project_root` as sorted relative paths.
 
-  Matches are `%{path, line, text}` with `path` relative to `base`.
+  In a git work tree the file set is exactly
+  `git ls-files --cached --others --exclude-standard` (tracked plus
+  untracked-not-ignored), so .gitignore rules at any depth, .git/info/exclude,
+  and global excludes all apply for free. Outside a git tree a bounded BFS walk
+  skips symlinks and the common build/vendor directories.
   """
   def list_files(project_root, opts \\ [])
 
@@ -108,10 +114,10 @@ defmodule Brood.Server.Grep do
       when is_binary(project_root) and project_root != "" and is_list(opts) do
     base = Path.expand(project_root)
 
-    enumerate(base, opts)
-    |> Enum.map(&Path.relative_to(&1, base))
-    |> Enum.reject(&(&1 == "" or ".." in Path.split(&1)))
-    |> Enum.sort()
+    case git_files(base) do
+      {:ok, files} -> files |> reject_unreal(base) |> Enum.sort()
+      :error -> walk(base, opts)
+    end
   end
 
   def list_files(_, _), do: []
@@ -128,18 +134,21 @@ defmodule Brood.Server.Grep do
     base = Path.expand(project_root)
 
     with {:ok, rel} <- normalize_relative_dir(relative_dir) do
-      case git_files(base, rel) do
-        {:ok, files} ->
-          prefix = if rel == "", do: "", else: rel <> "/"
+      prefix = if rel == "", do: "", else: rel <> "/"
 
+      case git_files(base, if(rel == "", do: [], else: [rel])) do
+        {:ok, files} ->
           files
-          |> Enum.map(&Path.relative_to(&1, base))
-          |> Enum.reject(&(&1 == "" or ".." in Path.split(&1)))
-          |> Enum.filter(&(prefix == "" or String.starts_with?(&1, prefix)))
+          |> Enum.filter(&String.starts_with?(&1, prefix))
+          |> reject_unreal(base)
           |> Enum.sort()
 
         :error ->
-          list_files_in_nongit(base, rel, opts)
+          if valid_nongit_dir?(base, rel) do
+            base |> Path.join(rel) |> walk(opts) |> Enum.map(&(prefix <> &1))
+          else
+            []
+          end
       end
     else
       :error -> []
@@ -148,50 +157,77 @@ defmodule Brood.Server.Grep do
 
   def list_files_in(_, _, _), do: []
 
-  def run(pattern, opts, project_root) when is_list(opts) and is_binary(project_root) do
-    base = resolve_base(Keyword.get(opts, :cd, project_root), project_root)
+  @doc """
+  Sweeps the project (or `:cd`) for the pattern, over the same file set as
+  `list_files/2`. `:path` narrows the sweep to files or directories.
 
-    with {:ok, regex} <- compile(pattern, Keyword.get(opts, :i, false)),
-         files <- enumerate(base, opts),
-         matches <- scan(files, regex, base, opts) do
-      {:ok, maybe_limit(matches, Keyword.get(opts, :limit))}
+  Matches are `%{path, line, text}` with `path` relative to the base.
+  """
+  def run(pattern, opts, project_root) when is_list(opts) and is_binary(project_root) do
+    with {:ok, opts} <- normalize_options(opts),
+         {:ok, regex} <- compile(pattern, Keyword.get(opts, :i, false)),
+         base = resolve_base(Keyword.get(opts, :cd), project_root),
+         {:ok, targets} <- targets(base, Keyword.get(opts, :path)) do
+      {:ok, scan(targets, regex, base, opts)}
     end
   end
 
-  defp resolve_base(nil, project_root), do: project_root
+  # An option that is silently dropped widens the sweep to the whole repo, so
+  # anything unrecognized is an error rather than a slow, wrong answer.
+  defp normalize_options(opts) do
+    opts = Enum.map(opts, fn {key, value} -> {Map.get(@option_aliases, key, key), value} end)
 
-  defp resolve_base(path, project_root) when is_binary(path) do
-    Path.expand(path, project_root)
+    case Enum.uniq(Keyword.keys(opts)) -- (@options ++ @walk_options) do
+      [] -> {:ok, opts}
+      unknown -> {:error, {:unknown_options, unknown, supported: @options}}
+    end
+  end
+
+  defp resolve_base(nil, project_root), do: Path.expand(project_root)
+  defp resolve_base(path, project_root), do: Path.expand(path, project_root)
+
+  defp targets(base, path) when path in [nil, []], do: {:ok, [{:dir, base}]}
+
+  defp targets(base, paths) do
+    paths
+    |> List.wrap()
+    |> Enum.reduce_while({:ok, []}, fn path, {:ok, acc} ->
+      full = Path.expand(path, base)
+
+      case file_type(:prim_file.read_file_info(full)) do
+        :directory -> {:cont, {:ok, [{:dir, full} | acc]}}
+        :regular -> {:cont, {:ok, [{:file, full} | acc]}}
+        _ -> {:halt, {:error, {:path_not_found, path}}}
+      end
+    end)
+    |> case do
+      {:ok, targets} -> {:ok, targets |> Enum.reverse() |> Enum.uniq()}
+      error -> error
+    end
   end
 
   defp compile(%Regex{} = regex, insensitive?) do
     opts = Regex.opts(regex)
-    opts = if insensitive? and not String.contains?(opts, "i"), do: opts <> "i", else: opts
+    opts = if insensitive?, do: Enum.uniq([:caseless | opts]), else: opts
     {:ok, Regex.compile!(Regex.source(regex), opts)}
   rescue
     error -> {:error, {:invalid_pattern, Exception.message(error)}}
   end
 
   defp compile(pattern, insensitive?) when is_binary(pattern) do
-    source = if insensitive?, do: "(?i)" <> pattern, else: pattern
-
-    case Regex.compile(source) do
+    case Regex.compile(pattern, if(insensitive?, do: [:caseless], else: [])) do
       {:ok, regex} -> {:ok, regex}
       {:error, reason} -> {:error, {:invalid_pattern, reason}}
     end
   end
 
-  defp enumerate(base, opts) do
-    case git_files(base) do
-      {:ok, files} -> files
-      :error -> walk(base, opts)
-    end
-  end
-
-  defp git_files(base, rel \\ "") do
+  # Paths come back relative to `base` and unverified: the index can name files
+  # that were deleted or replaced by symlinks. Callers stat what they keep, so
+  # a filtered sweep never pays for the files it filtered out.
+  defp git_files(base, pathspecs \\ []) do
     ls_args =
       ["-C", base, "ls-files", "-z", "--cached", "--others", "--exclude-standard"] ++
-        if(rel == "", do: [], else: ["--", rel])
+        if(pathspecs == [], do: [], else: ["--" | pathspecs])
 
     with {_root, 0} <-
            System.cmd("git", ["-C", base, "rev-parse", "--show-toplevel"],
@@ -199,33 +235,7 @@ defmodule Brood.Server.Grep do
              env: @git_env
            ),
          {out, 0} <- System.cmd("git", ls_args, env: @git_env) do
-      # `git -C base ls-files` emits paths relative to `base` (not the repo
-      # toplevel), so joining against `base` works for both repo roots and
-      # subdirectories (and symlinked mount prefixes).
-      {files, _dir_cache} =
-        out
-        |> String.split("\0", trim: true)
-        |> Enum.reduce({[], %{}}, fn rel, {acc, cache} ->
-          if String.valid?(rel) do
-            path = Path.join(base, rel)
-
-            if under?(path, base) do
-              {valid_parents?, cache} = valid_git_parents?(base, rel, cache)
-
-              if valid_parents? and regular_no_symlink?(path) do
-                {[path | acc], cache}
-              else
-                {acc, cache}
-              end
-            else
-              {acc, cache}
-            end
-          else
-            {acc, cache}
-          end
-        end)
-
-      {:ok, Enum.reverse(files)}
+      {:ok, out |> String.split("\0", trim: true) |> Enum.filter(&String.valid?/1)}
     else
       _ -> :error
     end
@@ -233,34 +243,58 @@ defmodule Brood.Server.Grep do
     _ -> :error
   end
 
-  defp valid_git_parents?(base, rel, cache) do
-    dirs =
-      rel
-      |> Path.split()
-      |> Enum.drop(-1)
+  defp reject_unreal(files, base) do
+    files
+    |> Enum.chunk_every(@stat_chunk)
+    |> parallel(fn chunk ->
+      {kept, _dirs} =
+        Enum.flat_map_reduce(chunk, %{"" => true}, fn rel, dirs ->
+          {real?, dirs} = real_parent?(base, rel, dirs)
+          {if(real? and regular_no_symlink?(Path.join(base, rel)), do: [rel], else: []), dirs}
+        end)
 
-    Enum.reduce_while(dirs, {true, base, cache}, fn segment, {_ok, current, acc_cache} ->
-      next = Path.join(current, segment)
-
-      case Map.fetch(acc_cache, next) do
-        {:ok, true} ->
-          {:cont, {true, next, acc_cache}}
-
-        {:ok, false} ->
-          {:halt, {false, next, acc_cache}}
-
-        :error ->
-          valid? = directory_no_symlink?(next)
-          updated_cache = Map.put(acc_cache, next, valid?)
-
-          if valid? do
-            {:cont, {true, next, updated_cache}}
-          else
-            {:halt, {false, next, updated_cache}}
-          end
-      end
+      kept
     end)
-    |> then(fn {valid?, _last, updated_cache} -> {valid?, updated_cache} end)
+    |> Enum.to_list()
+  end
+
+  # Whether every directory between `base` and `rel` is a real directory, so a
+  # tracked directory swapped for a symlink cannot lead a sweep out of the tree.
+  defp real_parent?(base, rel, dirs), do: real_dir?(base, elem(split_path(rel), 0), dirs)
+
+  defp real_dir?(base, dir, dirs) do
+    case dirs do
+      %{^dir => real?} ->
+        {real?, dirs}
+
+      _ ->
+        {parent_real?, dirs} = real_parent?(base, dir, dirs)
+        real? = parent_real? and directory_no_symlink?(Path.join(base, dir))
+        {real?, Map.put(dirs, dir, real?)}
+    end
+  end
+
+  # `Path.dirname/1` and `Path.basename/1` normalize as they go, which dominates
+  # a sweep over hundreds of thousands of already-normal git paths.
+  defp split_path(path) do
+    case :binary.matches(path, "/") do
+      [] ->
+        {"", path}
+
+      slashes ->
+        {at, 1} = List.last(slashes)
+        {binary_part(path, 0, at), binary_part(path, at + 1, byte_size(path) - at - 1)}
+    end
+  end
+
+  defp parallel(chunks, fun) do
+    chunks
+    |> Task.async_stream(fun,
+      ordered: true,
+      timeout: :infinity,
+      max_concurrency: min(System.schedulers_online(), @max_concurrency)
+    )
+    |> Stream.flat_map(fn {:ok, results} -> results end)
   end
 
   defp normalize_relative_dir(relative_dir) do
@@ -285,51 +319,11 @@ defmodule Brood.Server.Grep do
     end
   end
 
-  defp list_files_in_nongit(base, "", opts) do
-    base
-    |> walk(opts)
-    |> Enum.map(&Path.relative_to(&1, base))
-    |> Enum.reject(&(&1 == "" or ".." in Path.split(&1)))
-    |> Enum.sort()
-  end
-
-  defp list_files_in_nongit(base, rel, opts) do
+  defp valid_nongit_dir?(base, rel) do
     segments = Path.split(rel)
 
-    if valid_nongit_dir_segments?(base, segments) do
-      target = Path.join(base, rel)
-
-      target
-      |> walk(opts)
-      |> Enum.map(&Path.relative_to(&1, base))
-      |> Enum.reject(&(&1 == "" or ".." in Path.split(&1)))
-      |> Enum.sort()
-    else
-      []
-    end
-  end
-
-  defp valid_nongit_dir_segments?(base, segments) do
-    segments
-    |> Enum.reduce_while({true, base}, fn segment, {_ok, current} ->
-      if segment in @junk_dirs do
-        {:halt, {false, current}}
-      else
-        next = Path.join(current, segment)
-
-        if directory_no_symlink?(next) do
-          {:cont, {true, next}}
-        else
-          {:halt, {false, next}}
-        end
-      end
-    end)
-    |> elem(0)
-  end
-
-  defp under?(path, base) do
-    rel = Path.relative_to(path, base)
-    rel != path and ".." not in Path.split(rel)
+    not Enum.any?(segments, &(&1 in @junk_dirs)) and
+      elem(real_dir?(base, rel, %{"" => true}), 0)
   end
 
   defp walk_limits(opts) do
@@ -360,6 +354,7 @@ defmodule Brood.Server.Grep do
     queue = :queue.from_list([{base, 0}])
 
     do_walk(queue, 0, 1, 0, [], limits)
+    |> Enum.map(&Path.relative_to(&1, base))
     |> Enum.sort()
   end
 
@@ -533,52 +528,69 @@ defmodule Brood.Server.Grep do
 
   defp decode_entry_name(_), do: :error
 
-  defp scan(files, regex, base, opts) do
-    include = glob_list(Keyword.get(opts, :include))
-    exclude = glob_list(Keyword.get(opts, :exclude))
+  defp scan(targets, regex, base, opts) do
+    include = compile_globs(Keyword.get(opts, :include))
+    exclude = compile_globs(Keyword.get(opts, :exclude))
+    matcher = {regex, prefilter(regex)}
 
-    # Pre-filter by glob and known binary extensions in pure Elixir before
-    # touching the filesystem at all.
-    candidates =
-      Enum.filter(files, fn path ->
-        included?(path, base, include, exclude) and not binary_extension?(path)
-      end)
+    targets
+    |> Enum.flat_map(&target_chunks(&1, base, include, opts))
+    |> parallel(fn {root, prefix, files} ->
+      {matches, _dirs} =
+        Enum.flat_map_reduce(files, %{"" => true}, fn rel, dirs ->
+          shown = prefix <> rel
 
-    candidates
-    |> Task.async_stream(
-      fn path ->
-        if scannable_file?(path) do
-          scan_file(path, regex, base)
-        else
-          []
-        end
-      end,
-      ordered: false,
-      timeout: 30_000,
-      max_concurrency: min(System.schedulers_online(), @max_concurrency)
-    )
-    |> Enum.flat_map(fn
-      {:ok, matches} -> matches
-      _ -> []
+          if included?(shown, include, exclude) and not binary_extension?(rel) do
+            {real?, dirs} = real_parent?(root, rel, dirs)
+            {if(real?, do: scan_file(Path.join(root, rel), shown, matcher), else: []), dirs}
+          else
+            {[], dirs}
+          end
+        end)
+
+      matches
     end)
+    |> dedupe(targets)
+    |> take(Keyword.get(opts, :limit))
   end
+
+  defp target_chunks({:file, path}, base, _include, _opts) do
+    {dir, name} = split_path(path)
+    [{dir, shown_prefix(dir, base), [name]}]
+  end
+
+  defp target_chunks({:dir, dir}, base, include, opts) do
+    prefix = shown_prefix(dir, base)
+    pathspecs = if prefix == "", do: glob_dirs(include), else: []
+
+    files =
+      case git_files(dir, pathspecs) do
+        {:ok, files} -> files
+        :error -> walk(dir, opts)
+      end
+
+    files |> Enum.chunk_every(@scan_chunk) |> Enum.map(&{dir, prefix, &1})
+  end
+
+  # Matches under the base are reported relative to it; a `:path` elsewhere
+  # keeps its absolute path so the result can still be opened.
+  defp shown_prefix(base, base), do: ""
+  defp shown_prefix(dir, base), do: Path.relative_to(dir, base) <> "/"
+
+  defp dedupe(matches, [_]), do: matches
+  defp dedupe(matches, _targets), do: Stream.uniq_by(matches, &{&1.path, &1.line})
+
+  defp take(matches, limit) when is_integer(limit) and limit > 0, do: Enum.take(matches, limit)
+  defp take(matches, _limit), do: Enum.to_list(matches)
 
   # Use `:prim_file` directly so grep runs on dirty I/O schedulers and never
   # contends with the single global `:file_server_2` GenServer used by
   # conversation transcripts, metadata, and TUI snapshots.
-  defp regular_no_symlink?(path) do
-    case :prim_file.read_link_info(path) do
-      {:ok, file_info} -> elem(file_info, 2) == :regular
-      _ -> false
-    end
-  end
+  defp regular_no_symlink?(path), do: file_type(:prim_file.read_link_info(path)) == :regular
+  defp directory_no_symlink?(path), do: file_type(:prim_file.read_link_info(path)) == :directory
 
-  defp directory_no_symlink?(path) do
-    case :prim_file.read_link_info(path) do
-      {:ok, file_info} -> elem(file_info, 2) == :directory
-      _ -> false
-    end
-  end
+  defp file_type({:ok, file_info}), do: elem(file_info, 2)
+  defp file_type(_), do: nil
 
   defp scannable_file?(path) do
     case :prim_file.read_link_info(path) do
@@ -595,79 +607,136 @@ defmodule Brood.Server.Grep do
     ext != "" and MapSet.member?(@binary_extensions, ext)
   end
 
-  defp scan_file(path, regex, base) do
-    case :prim_file.read_file(path) do
-      {:ok, contents} ->
-        # Binary files (base64, images, archives) are junk; a null byte is a
-        # reliable cheap signal and skipping them mirrors grep -I.
-        if String.contains?(contents, <<0>>) do
-          []
-        else
-          contents
-          |> String.split("\n")
-          |> Enum.with_index(1)
-          |> Enum.flat_map(fn {line, number} ->
-            if Regex.match?(regex, line) do
-              [%{path: Path.relative_to(path, base), line: number, text: line}]
-            else
-              []
-            end
-          end)
-        end
-
-      _ ->
-        []
+  defp scan_file(path, shown, {regex, prefilter}) do
+    # Binary files (base64, images, archives) are junk; a null byte is a
+    # reliable cheap signal and skipping them mirrors grep -I.
+    with true <- scannable_file?(path),
+         {:ok, contents} <- :prim_file.read_file(path),
+         :nomatch <- :binary.match(contents, <<0>>),
+         true <- may_match?(contents, prefilter) do
+      matching_lines(contents, shown, regex)
+    else
+      _ -> []
     end
   end
 
-  defp included?(path, base, include, exclude) do
-    rel = Path.relative_to(path, base)
-    included = include == [] or Enum.any?(include, &match_glob?(&1, rel))
-    excluded = Enum.any?(exclude, &match_glob?(&1, rel))
-    included and not excluded
+  defp matching_lines(contents, shown, regex) do
+    unicode? = :unicode in Regex.opts(regex)
+
+    # Copies, because a slice would pin the whole file for as long as the
+    # caller holds the match.
+    for {line, number} <- contents |> lines() |> Enum.with_index(1),
+        not unicode? or String.valid?(line),
+        Regex.match?(regex, line) do
+      %{path: :binary.copy(shown), line: number, text: :binary.copy(line)}
+    end
   end
+
+  defp lines(contents) do
+    contents
+    |> String.replace_suffix("\n", "")
+    |> :binary.split("\n", [:global])
+  end
+
+  defp may_match?(_contents, nil), do: true
+
+  # A regex that gives up (match limit) has not ruled the file out.
+  defp may_match?(contents, prefilter),
+    do: :re.run(contents, prefilter, [:report_errors, {:capture, :none}]) != :nomatch
+
+  # Running the regex once over a whole file is far cheaper than splitting it
+  # into lines, and almost no file matches. That is only sound when a match
+  # within one line is also a match within the file, so patterns that can tell
+  # the difference (lookarounds, atomic groups, absolute anchors) return nil and
+  # take the per-line path, as do classes that could run across the whole file.
+  defp prefilter(regex) do
+    source = Regex.source(regex)
+    opts = Regex.opts(regex)
+
+    line_bound? =
+      Regex.match?(
+        ~r/\(\?(?!:|i\))|\(\*|[*+?}]\+|\\[AzZGRXQWDHP]|\[\^\]|\[:\^|\\s\\S|\\S\\s/,
+        source
+      )
+
+    if opts -- [:caseless, :multiline, :dotall] == [] and not line_bound? do
+      # Lines never contain "\n", so excluding it from negated classes changes
+      # nothing except stopping them from running past the end of the line.
+      source = Regex.replace(~r/\\.|\[\^/s, source, &if(&1 == "[^", do: "[^\\n", else: &1))
+
+      case :re.compile(source, [:multiline | opts -- [:multiline, :dotall]]) do
+        {:ok, compiled} -> compiled
+        {:error, _} -> nil
+      end
+    end
+  end
+
+  defp included?(path, include, exclude) do
+    (include == [] or Enum.any?(include, &glob_match?(&1, path))) and
+      not Enum.any?(exclude, &glob_match?(&1, path))
+  end
+
+  defp glob_match?(%{on: :path, regex: regex}, path), do: Regex.match?(regex, path)
+
+  defp glob_match?(%{on: :basename, regex: regex}, path),
+    do: Regex.match?(regex, elem(split_path(path), 1))
 
   # Globs with a "/" match the relative path; plain basename globs like
   # "*.ex" match the basename, so "server/lib/*.ex" and "*.go" both work.
-  defp match_glob?(glob, rel) do
-    text = if String.contains?(glob, "/"), do: rel, else: Path.basename(rel)
-    Regex.match?(glob_regex(glob), text)
+  defp compile_globs(globs) do
+    for glob <- glob_list(globs) do
+      %{
+        glob: glob,
+        on: if(String.contains?(glob, "/"), do: :path, else: :basename),
+        regex: Regex.compile!("\\A(?:" <> glob_source(glob) <> ")\\z", "s")
+      }
+    end
   end
 
-  defp glob_regex(glob) do
-    glob
-    |> escape_glob()
-    |> then(&("^" <> &1 <> "$"))
-    |> Regex.compile!()
+  defp glob_source(""), do: ""
+  defp glob_source("**/" <> rest), do: "(?:.*/)?" <> glob_source(rest)
+  defp glob_source("**" <> rest), do: ".*" <> glob_source(rest)
+  defp glob_source("*" <> rest), do: ".*" <> glob_source(rest)
+  defp glob_source("?" <> rest), do: "." <> glob_source(rest)
+
+  defp glob_source("{" <> rest) do
+    with [inner, rest] <- :binary.split(rest, "}"),
+         false <- String.contains?(inner, "{") do
+      alternatives = inner |> String.split(",") |> Enum.map_join("|", &glob_source/1)
+      "(?:" <> alternatives <> ")" <> glob_source(rest)
+    else
+      _ -> "\\{" <> glob_source(rest)
+    end
   end
 
-  defp escape_glob(source) do
-    source
-    |> String.replace("\\", "\\\\")
-    |> String.replace(".", "\\.")
-    |> String.replace("+", "\\+")
-    |> String.replace("^", "\\^")
-    |> String.replace("$", "\\$")
-    |> String.replace("{", "\\{")
-    |> String.replace("}", "\\}")
-    |> String.replace("(", "\\(")
-    |> String.replace(")", "\\)")
-    |> String.replace("|", "\\|")
-    |> String.replace("[", "\\[")
-    |> String.replace("]", "\\]")
-    |> String.replace("*", ".*")
-    |> String.replace("?", ".")
+  defp glob_source(<<char::utf8, rest::binary>>),
+    do: Regex.escape(<<char::utf8>>) <> glob_source(rest)
+
+  # When every include glob starts with a literal directory, git only has to
+  # enumerate those directories.
+  defp glob_dirs(include) do
+    dirs = Enum.map(include, &literal_dir(&1.glob))
+    if "" in dirs, do: [], else: Enum.uniq(dirs)
+  end
+
+  defp literal_dir(glob) do
+    segments =
+      glob
+      |> String.split("/")
+      |> Enum.drop(-1)
+      |> Enum.take_while(&(not String.contains?(&1, ["*", "?", "{"])))
+
+    if Enum.any?(segments, &(&1 in ["", ".", ".."])), do: "", else: Enum.join(segments, "/")
   end
 
   defp glob_list(nil), do: []
   defp glob_list(list) when is_list(list), do: Enum.map(list, &to_string/1)
 
+  # Splits on commas, except those inside a "{a,b}" group.
   defp glob_list(str) when is_binary(str) do
-    str |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+    ~r/(?:\{[^{}]*\}|[^,])+/
+    |> Regex.scan(str)
+    |> Enum.map(fn [glob] -> String.trim(glob) end)
+    |> Enum.reject(&(&1 == ""))
   end
-
-  defp maybe_limit(matches, limit) when is_integer(limit) and limit > 0,
-    do: Enum.take(matches, limit)
-
-  defp maybe_limit(matches, _), do: matches
 end

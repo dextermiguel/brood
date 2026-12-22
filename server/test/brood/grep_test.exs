@@ -250,4 +250,109 @@ defmodule Brood.Server.GrepTest do
 
     assert Grep.list_files(dir, max_files: 3) == ["a.ex", "b.ex", "c.ex"]
   end
+
+  describe "scoping a sweep" do
+    setup %{dir: dir} do
+      for {path, text} <- [
+            {"server/sim/a.go", "needle\n"},
+            {"server/sim/deep/b.go", "needle\n"},
+            {"server/site/c.go", "needle\n"},
+            {"web/d.ts", "needle\n"},
+            {"web/e.css", "needle\n"}
+          ] do
+        File.mkdir_p!(Path.dirname(Path.join(dir, path)))
+        File.write!(Path.join(dir, path), text)
+      end
+
+      :ok
+    end
+
+    defp git_init(dir) do
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: dir)
+      {_, 0} = System.cmd("git", ["add", "."], cd: dir)
+    end
+
+    defp paths(result) do
+      assert {:ok, matches} = result
+      matches |> Enum.map(& &1.path) |> Enum.sort()
+    end
+
+    test "path narrows to directories and files, in and out of git", %{dir: dir} do
+      check = fn ->
+        assert paths(Grep.run("needle", [path: "server/sim"], dir)) ==
+                 ["server/sim/a.go", "server/sim/deep/b.go"]
+
+        assert paths(Grep.run("needle", [path: "web/d.ts"], dir)) == ["web/d.ts"]
+
+        assert paths(Grep.run("needle", [path: ["web", "server/site"], include: "*.go"], dir)) ==
+                 ["server/site/c.go"]
+
+        # Overlapping scopes do not report a line twice.
+        assert paths(Grep.run("needle", [path: ["server", "server/sim/a.go"]], dir)) ==
+                 ["server/sim/a.go", "server/sim/deep/b.go", "server/site/c.go"]
+      end
+
+      check.()
+      git_init(dir)
+      check.()
+    end
+
+    test "a path that does not exist is an error, not an empty result", %{dir: dir} do
+      assert {:error, {:path_not_found, "nope"}} = Grep.run("needle", [path: "nope"], dir)
+    end
+
+    test "an unrecognized option is an error, and common aliases work", %{dir: dir} do
+      assert {:error, {:unknown_options, [:dir], _}} = Grep.run("needle", [dir: "web"], dir)
+      assert {:ok, [_, _]} = Grep.run("NEEDLE", [case_insensitive: true, max_results: 2], dir)
+      assert {:ok, [_ | _]} = Grep.run(~r/NEEDLE/, [i: true], dir)
+    end
+
+    test "globs support brace groups and match zero or more directories with **/", %{dir: dir} do
+      git_init(dir)
+
+      assert paths(Grep.run("needle", [include: "*.{ts,css}"], dir)) == ["web/d.ts", "web/e.css"]
+
+      assert paths(Grep.run("needle", [include: "*.{ts,css},server/site/*"], dir)) ==
+               ["server/site/c.go", "web/d.ts", "web/e.css"]
+
+      assert paths(Grep.run("needle", [include: "server/sim/**/*.go"], dir)) ==
+               ["server/sim/a.go", "server/sim/deep/b.go"]
+    end
+
+    test "a tracked directory replaced by a symlink is not followed", %{dir: dir} do
+      git_init(dir)
+      outside = dir <> "-moved"
+      on_exit(fn -> File.rm_rf!(outside) end)
+      File.rename!(Path.join(dir, "web"), outside)
+      File.ln_s!(outside, Path.join(dir, "web"))
+
+      assert paths(Grep.run("needle", [include: "*.ts,*.css"], dir)) == []
+      refute Enum.any?(Grep.list_files(dir), &String.starts_with?(&1, "web/"))
+    end
+  end
+
+  test "matching is per line even for patterns that see across lines", %{dir: dir} do
+    File.write!(
+      Path.join(dir, "a.txt"),
+      "zero\nfoo\nbar\ncall(a,\nb)\n\nlast"
+    )
+
+    lines = fn pattern ->
+      assert {:ok, matches} = Grep.run(pattern, [], dir)
+      Enum.map(matches, & &1.line)
+    end
+
+    # Anchors apply to each line, not to the file.
+    assert lines.("^foo$") == [2]
+    assert lines.("\\Abar\\z") == [3]
+    assert lines.("^$") == [6]
+    assert lines.("last$") == [7]
+
+    # The next line neither satisfies nor vetoes a match.
+    assert lines.("foo\\s+bar") == []
+    assert lines.("call\\([^)]*\\)") == []
+    assert lines.("foo(?!\\s*bar)") == [2]
+    assert lines.("(?<!foo\\n)bar") == [3]
+    assert lines.("call\\([^)]*+$") == [4]
+  end
 end

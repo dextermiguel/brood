@@ -697,11 +697,16 @@ defmodule Brood do
 
     * `:cd` - directory to search; relative paths resolve against the
       project root (default: the project root itself)
+    * `:path` - file or directory to search, or a list of them; matches stay
+      relative to the searched base, and a missing path is an error
     * `:i` - case-insensitive match
     * `:include` - comma-separated string or list of basename globs to keep
-      (e.g. `"*.ex,*.go"`); a glob containing "/" matches the relative path
+      (e.g. `"*.ex,*.go"` or `"*.{ex,go}"`); a glob containing "/" matches
+      the relative path
     * `:exclude` - comma-separated string or list of basename globs to skip
-    * `:limit` - cap the number of returned matches
+    * `:limit` - stop after this many matches
+
+  Any other option is an error.
 
   Returns `{:ok, matches}` where each match is `%{path, line, text}` with
   `path` relative to the searched base, or `{:error, reason}`.
