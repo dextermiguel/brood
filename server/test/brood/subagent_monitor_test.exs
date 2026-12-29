@@ -201,7 +201,7 @@ defmodule Brood.Server.SubagentMonitorTest do
         child_id
       )
 
-    GenServer.cast(Agents, :backfill_settle_relays)
+    overlapping_backfills()
 
     assert eventually(fn ->
              {:ok, %{messages: messages}} = Agents.snapshot(parent.id)
@@ -216,6 +216,48 @@ defmodule Brood.Server.SubagentMonitorTest do
     {:ok, %{messages: messages}} = Agents.snapshot(parent.id)
     matches = Enum.count(messages, &(&1[:text] =~ "second backfill must not duplicate this"))
     assert matches == 1
+  end
+
+  test "overlapping backfills enqueue one report while the parent is busy" do
+    {:ok, parent} = Agents.create()
+    _ = Agents.context(parent.id)
+    on_exit(fn -> Agents.delete(parent.id) end)
+
+    child = "busy-backfill-#{System.unique_integer([:positive])}"
+    :ok = AgentMetadata.create(child)
+    :ok = AgentMetadata.update(child, %{subagent: true, parent_id: parent.id})
+    on_exit(fn -> Agents.delete(child) end)
+
+    pid = Agents.inventory()[parent.id]
+    :sys.replace_state(pid, &Map.put(&1, :task, :running))
+    :ok = ConversationStore.append_message(%{role: "assistant", text: "first"}, child)
+    overlapping_backfills()
+    _ = Conversation.snapshot(pid)
+    assert [%{sender: ^child, text: "first"}] = ConversationStore.journaled_inbox(parent.id)
+
+    :ok = ConversationStore.append_message(%{role: "assistant", text: "second"}, child)
+    overlapping_backfills()
+    assert {:ok, :accepted} = Conversation.deliver(child, "second", 8, pid)
+    _ = Conversation.snapshot(pid)
+
+    # A distinct reply and a deliberate peer send with identical text both survive.
+    assert Enum.map(ConversationStore.journaled_inbox(parent.id), & &1.text) ==
+             ["first", "second", "second"]
+  end
+
+  defp overlapping_backfills do
+    :ok = :sys.suspend(Agents)
+
+    try do
+      GenServer.cast(Agents, :backfill_settle_relays)
+      GenServer.cast(Agents, :backfill_settle_relays)
+    after
+      :ok = :sys.resume(Agents)
+    end
+
+    # Wait for both scans, then for the relays they post to Agents itself.
+    _ = Agents.inventory()
+    _ = Agents.inventory()
   end
 
   test "backfill relays a settled reply even with a distill system row trailing it" do

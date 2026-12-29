@@ -91,6 +91,8 @@ defmodule Brood.Server.Conversation do
   def deliver(sender, text, hops, server, opts)
       when is_binary(sender) and
              (is_binary(text) or
+                (is_tuple(text) and tuple_size(text) == 2 and elem(text, 0) == :backfill and
+                   is_binary(elem(text, 1))) or
                 (is_tuple(text) and tuple_size(text) == 2 and
                    elem(text, 0) == :background_completions and is_list(elem(text, 1)))) and
              is_integer(hops) do
@@ -605,6 +607,21 @@ defmodule Brood.Server.Conversation do
       enqueue_daemon(state, sender, text, hops, attachments)
     else
       enqueue_user_lane(state, sender, text, hops, attachments, lane, submitted_at)
+    end
+  end
+
+  # Two recovery scans can both finish before the first cast is journaled.
+  # Only a backfill must yield to a matching report already here or in flight
+  # in a local queue. Ordinary messages may intentionally repeat their text.
+  defp deliver_inbound(state, sender, {:backfill, text}, hops, attachments) do
+    queued? = &match?(%{sender: ^sender, text: ^text}, &1)
+    report = Inbox.to_message(%{sender: sender, text: text, hops: hops}).text
+
+    if Enum.any?(state.steer_queue, queued?) or Enum.any?(state.inbox, queued?) or
+         Enum.any?(state.messages, &match?(%{role: "user", text: ^report}, &1)) do
+      {:reply, :ok, state}
+    else
+      deliver_inbound(state, sender, text, hops, attachments)
     end
   end
 

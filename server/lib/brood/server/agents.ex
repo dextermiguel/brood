@@ -1453,7 +1453,7 @@ defmodule Brood.Server.Agents do
   # Backfill (and untokened) relays: no paired settle notice follows, so
   # nothing is marked for suppression.
   def handle_cast({:relay_last_message, child_id, text, :backfill}, state),
-    do: relay_last_message(state, child_id, text, nil)
+    do: relay_last_message(state, child_id, {:backfill, text}, nil)
 
   def handle_cast({:relay_last_message, child_id, text}, state),
     do: relay_last_message(state, child_id, text, nil)
