@@ -149,7 +149,7 @@ defmodule Brood.Server.ManualTurns do
 
   @doc """
   Admit one reviewed batch. Return `{:ok, text}` or `{:error, safe_message}`
-  from the callback, using nonempty UTF-8 strings. Successful maps with
+  from the callback, using nonblank UTF-8 strings. Successful maps with
   a `:text` field contribute only that text. Keep usage and effect records
   independently. Admission does not confirm completion.
   """
@@ -219,7 +219,12 @@ defmodule Brood.Server.ManualTurns do
           {^ref, fun} when is_function(fun, 2) ->
             if Process.alive?(owner) and allowed?(permission) do
               send(owner, {:manual_entered, ref, self()})
-              callback_result(fun.(messages, on_inbox))
+
+              try do
+                callback_result(fun.(messages, on_inbox))
+              catch
+                _, _ -> {:error, "callback failed, reconcile before continuing"}
+              end
             else
               @denied
             end
@@ -244,7 +249,7 @@ defmodule Brood.Server.ManualTurns do
 
   defp callback_result({status, text} = result)
        when status in [:ok, :error] and is_binary(text) and text != "" do
-    if String.valid?(text), do: result, else: @invalid
+    if String.valid?(text) and String.trim(text) != "", do: result, else: @invalid
   end
 
   defp callback_result(_), do: @invalid

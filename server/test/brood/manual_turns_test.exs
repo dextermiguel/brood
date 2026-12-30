@@ -278,6 +278,9 @@ defmodule Brood.Server.ManualTurnsTest do
               {:error, {:http, 500}},
               {:ok, :done},
               {:ok, <<255>>},
+              {:ok, "   "},
+              {:ok, %{text: "\t"}},
+              :raise_error,
               {:error, %{secret: "private detail"}}
             ],
             1
@@ -288,7 +291,7 @@ defmodule Brood.Server.ManualTurnsTest do
       assert :started =
                ManualTurns.run(pid, [work], ManualTurns.release(), fn _, _ ->
                  send(owner, :entered)
-                 result
+                 if result == :raise_error, do: raise("private detail"), else: result
                end)
 
       assert_receive :entered
