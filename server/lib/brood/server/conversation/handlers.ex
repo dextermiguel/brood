@@ -35,6 +35,38 @@ defmodule Brood.Server.Conversation.Handlers do
       }
 
       @impl true
+      def handle_call(:manual_snapshot, {pid, _}, %{manual_owner: pid} = state) when is_pid(pid),
+        do: {:reply, {:ok, Brood.Server.ManualTurns.peers(state.steer_queue)}, state}
+
+      def handle_call(:manual_snapshot, _, state), do: {:reply, {:error, :unavailable}, state}
+
+      def handle_call({:manual_run, expected, permission, ref}, {owner, _}, state)
+          when is_reference(ref) do
+        case Brood.Server.ManualTurns.prepare(state, owner, permission, expected) do
+          {:ok, fresh} -> begin_manual_turn(fresh, expected, ref)
+          error -> {:reply, error, state}
+        end
+      end
+
+      def handle_call(:drain_inbox, _, %{manual_owner: pid} = state) when is_pid(pid),
+        do: {:reply, [], state}
+
+      # Managed conversations admit one reviewed batch through manual_run only.
+      def handle_call(request, _, %{manual_owner: pid} = state)
+          when is_pid(pid) and
+                 (request in [:steer, :unsteer, :resume_goal, :unqueue, :reload_settings] or
+                    (is_tuple(request) and
+                       elem(request, 0) in [
+                         :send_queued_now,
+                         :remove_from_queue,
+                         :set_goal,
+                         :compact,
+                         :request_agent_compact,
+                         :seed_transcript,
+                         :reorder_queue
+                       ])),
+          do: {:reply, {:error, "manual turns only"}, state}
+
       def handle_call(:snapshot, _from, state), do: {:reply, conversation(state), state}
 
       def handle_call(:repl, _from, state), do: {:reply, state.repl, state}

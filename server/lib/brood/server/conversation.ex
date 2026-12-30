@@ -506,6 +506,7 @@ defmodule Brood.Server.Conversation do
        provider_session: Map.get(restored, :provider_session),
        repl: repl,
        inference: Keyword.get(options, :inference),
+       manual_owner: Brood.Server.ManualTurns.controller!(),
        subscribers: MapSet.new(),
        observers: MapSet.new(),
        task: nil,
@@ -614,7 +615,7 @@ defmodule Brood.Server.Conversation do
   defp deliver_inbound(state, sender, text, hops, attachments) do
     busy? = not is_nil(state.task) or not is_nil(state.compact_task)
 
-    if busy? and not daemon_sender?(sender) do
+    if busy? and not daemon_sender?(sender) and is_nil(Map.get(state, :manual_owner)) do
       steer_message(state, sender, text, hops, attachments)
     else
       enqueue_message(state, sender, text, hops, attachments, Inbox.delivery_lane(sender))
@@ -689,6 +690,8 @@ defmodule Brood.Server.Conversation do
           end
 
         item = put_mention_context(item, %{mention_context: mention_context})
+        manual? = is_pid(Map.get(state, :manual_owner))
+        lane = if manual?, do: Inbox.delivery_lane(sender), else: lane
         item = Map.put(item, :lane, lane)
         item = Map.put_new(item, :at, now_iso)
 
@@ -724,8 +727,12 @@ defmodule Brood.Server.Conversation do
             )
 
             cond do
+              manual? and lane == "steer" ->
+                state = %{state | steer_queue: state.steer_queue ++ [item]}
+                {:reply, {:ok, conversation(state)}, state}
+
               # A live turn or active compaction queues new work durably.
-              state.compact_task || state.task ->
+              manual? || state.compact_task || state.task ->
                 state = %{state | inbox: state.inbox ++ [item]}
 
                 broadcast(state, %{
@@ -769,7 +776,7 @@ defmodule Brood.Server.Conversation do
 
     state = put_daemon_inbox(state, daemon_inbox(state) ++ items)
 
-    if state.compact_task || state.task || items == [] do
+    if Map.get(state, :manual_owner) || state.compact_task || state.task || items == [] do
       {:reply, {:ok, conversation(state)}, state}
     else
       state = drain_and_start(state)
@@ -803,7 +810,7 @@ defmodule Brood.Server.Conversation do
           "enqueue_daemon"
         )
 
-    if state.compact_task || state.task do
+    if Map.get(state, :manual_owner) || state.compact_task || state.task do
       state = put_daemon_inbox(state, daemon_inbox(state) ++ [item])
       {:reply, {:ok, conversation(state)}, state}
     else
@@ -812,6 +819,10 @@ defmodule Brood.Server.Conversation do
       {:reply, {:ok, conversation(state)}, state}
     end
   end
+
+  defp steer_message(%{manual_owner: pid} = state, sender, text, hops, attachments)
+       when is_pid(pid),
+       do: enqueue_message(state, sender, text, hops, attachments)
 
   defp steer_message(state, sender, text, hops, attachments) do
     state = clear_pending_question(state, text)
@@ -892,7 +903,29 @@ defmodule Brood.Server.Conversation do
 
   defp run_started_at(state), do: Usage.run_started_at(state)
 
-  defp start_inference(state, opts \\ []) do
+  defp begin_manual_turn(state, items, ref) do
+    kept = Enum.reject(state.steer_queue, fn item -> Enum.any?(items, &(&1.id == item.id)) end)
+    {_, state} = commit_inbox(%{state | steer_queue: kept}, items)
+    # A failed/partial write must not authorize any effect.
+    case ConversationStore.strict_pending(state.agent_id) do
+      {:ok, pending} ->
+        if Brood.Server.ManualTurns.peers(pending) == [] do
+          gate = Brood.Server.ManualTurns.inference(state.manual_owner, ref)
+          started = start_inference_task(%{state | inference: gate})
+          {:reply, :prepared, %{started | inference: state.inference}}
+        else
+          {:stop, :unconfirmed_commit, :uncertain, state}
+        end
+
+      _ ->
+        {:stop, :unconfirmed_commit, :uncertain, state}
+    end
+  end
+
+  defp start_inference(state, opts \\ [])
+  defp start_inference(%{manual_owner: pid} = state, _) when is_pid(pid), do: state
+
+  defp start_inference(state, opts) do
     recovery? = Keyword.get(opts, :recovery, false)
     skip_auto_compact? = Keyword.get(opts, :skip_auto_compact, false)
 
@@ -1578,11 +1611,15 @@ defmodule Brood.Server.Conversation do
       |> Enum.each(fn {item, message} ->
         case Map.get(item, :id) do
           id when is_binary(id) ->
-            ConversationStore.append_inbox_message(
-              message,
-              Map.get(item, :completion_ids, [id]),
-              state.agent_id
-            )
+            result =
+              ConversationStore.append_inbox_message(
+                message,
+                Map.get(item, :completion_ids, [id]),
+                state.agent_id
+              )
+
+            if Map.get(state, :manual_owner), do: :ok = result
+            result
 
           _ ->
             ConversationStore.append_message(message, state.agent_id)
@@ -1733,6 +1770,8 @@ defmodule Brood.Server.Conversation do
   # Job notices exist to wake an idle owner. After cancel the user inbox still
   # waits in QUEUE, but a daemon-only backlog would otherwise sit forever
   # because it is invisible there.
+  defp drain_and_start(%{manual_owner: pid} = state) when is_pid(pid), do: state
+
   defp drain_and_start(state) do
     case drain_inbox(state) do
       {[], state} -> state
@@ -2090,6 +2129,9 @@ defmodule Brood.Server.Conversation do
 
   # Failed runs are committed to the transcript so the model (and the user) can
   # see that an attempt happened and why it died, instead of it silently vanishing.
+  defp fail_run(%{manual_owner: pid} = state, reason) when is_pid(pid),
+    do: persist_failure(state, reason)
+
   # Reactive context-overflow recovery runs before generic 400 recovery so a
   # prompt-too-long rejection immediately compacts in-place and retries once.
   defp fail_run(%{overflow_compacted: false} = state, reason) when is_binary(reason) do
@@ -2669,6 +2711,8 @@ defmodule Brood.Server.Conversation do
     {_, state} = commit_inbox(%{state | steer_queue: []}, state.steer_queue)
     start_inference_task(state)
   end
+
+  defp start_compaction(%{manual_owner: pid} = state, _) when is_pid(pid), do: state
 
   defp start_compaction(state, opts) do
     case reload_strict_settings(state) do

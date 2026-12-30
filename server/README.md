@@ -14,3 +14,36 @@ mix test
 
 For the complete terminal workflow, provider setup, and release instructions,
 see the [repository README](../README.md).
+
+## Admit one turn at a time in an isolated embedded server
+
+A supervisor may need to pause new work while children finish and send reports. In a dedicated server, `Brood.Server.ManualTurns` makes each conversation wait for a separate decision before it handles peer reports. A standing goal reaching its budget and a user cancelling a turn keep their usual meaning in ordinary servers.
+
+Use a fresh private state directory and one trusted controller process for one tree per VM. The embedding application must hold exclusive access to the directory for its lifetime. Do not point a shared daemon or a terminal at it. Start without the application running, set an absolute `BROOD_STATE_DIR`, disable the curator and built-in inference, and call `ManualTurns.install!(:new)` **before** starting the application. A recovered VM must use `:recover` with the original directory. Both start held.
+
+```elixir
+alias Brood.Server.{Agents, AgentWorker, ManualTurns}
+
+Application.put_env(:brood_server, :curator, false)
+Application.put_env(:brood_server, :default_inference, :forbidden)
+:ok = ManualTurns.install!(:new)
+{:ok, _} = Application.ensure_all_started(:brood_server)
+{:ok, lead} = Agents.create()
+{:ok, child} = Agents.spawn(lead.id, "Check the report")
+worker = AgentWorker.conversation_pid(child)
+{:ok, [request]} = ManualTurns.snapshot(worker)
+true = request.sender == lead.id and request.text == "Check the report"
+
+# After the supervisor has checked this assignment and authorized one attempt
+permission = ManualTurns.release()
+:started = ManualTurns.run(worker, [request], permission, fn _messages, _drain ->
+  {:ok, "Report checked"}
+end)
+:ok = ManualTurns.pause()
+```
+
+The child can finish after the pause. Read its return at the parent using the same snapshot and run calls. For a sleeping conversation, `Agents.context(id)` loads the worker before you resolve its PID. A snapshot alone can come from disk. Compare **every** expected sender, report, notice ID and outstanding assignment before accepting a batch. A late report or a stale permission requires a new decision. Releasing alone does not start anything. User and background messages remain separate and need independent handling.
+
+The controller serializes permission changes and dispatch. `:started` means the task accepted the callback. Confirm its actual provider entry before reporting the hold as observed and account for outstanding work separately. A pause revokes the current permission across the VM. It does not kill an in-flight task. On `:uncertain`, process loss or a journal fault, reconcile the original receipts, committed messages, outstanding tasks and provider records before reauthorizing anything. A commit may precede a failed handoff. Never replay an uncertain effect automatically.
+
+Use only a bounded callback that makes a single operation. This API does not control provider-internal retries, tools, scheduled jobs, other services or another VM. A process identity check assumes trusted code in the same VM. The sender’s delivery acknowledgement only confirms acceptance into a mailbox. Verify the receiving journal independently. No network endpoint or terminal command is added.

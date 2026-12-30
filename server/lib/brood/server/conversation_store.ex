@@ -648,6 +648,23 @@ defmodule Brood.Server.ConversationStore do
     end)
   end
 
+  # Admission must distinguish an empty inbox from a failed or torn read.
+  def strict_pending(agent_id) do
+    with {:ok, contents} <- File.read(path(agent_id)),
+         true <- String.ends_with?(contents, "\n"),
+         true <-
+           Enum.all?(
+             String.split(contents, "\n", trim: true),
+             fn line ->
+               match?({:ok, %{}}, Jason.decode(line))
+             end
+           ) do
+      {:ok, replay_inbox(contents)}
+    else
+      _ -> {:error, :unreadable_journal}
+    end
+  end
+
   # Slice 2 (card 3695): the journal's inbox projection for one agent, so the
   # live Conversation can assert its at-rest invariant against disk without a
   # full transcript replay. Reads the same events replay_inbox/1 folds.
