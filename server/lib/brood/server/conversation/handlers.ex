@@ -681,7 +681,7 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_cast({:deliver, sender, text, hops, attachments}, state) do
         {:reply, result, state} = deliver_inbound(state, sender, text, hops, attachments)
 
-        if is_pid(state.manual_owner) and match?({:error, _}, result) do
+        if is_pid(Map.get(state, :manual_owner)) and match?({:error, _}, result) do
           Brood.Server.ManualTurns.delivery_failed(
             state.manual_owner,
             state.agent_id,
