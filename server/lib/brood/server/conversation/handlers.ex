@@ -43,7 +43,7 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_call({:manual_run, expected, permission, ref}, {owner, _}, state)
           when is_reference(ref) do
         case Brood.Server.ManualTurns.prepare(state, owner, permission, expected) do
-          {:ok, fresh} -> begin_manual_turn(fresh, expected, ref)
+          {:ok, fresh, entries} -> begin_manual_turn(fresh, entries, ref)
           error -> {:reply, error, state}
         end
       end

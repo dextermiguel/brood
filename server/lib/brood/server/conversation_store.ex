@@ -658,6 +658,21 @@ defmodule Brood.Server.ConversationStore do
         %{inbox: [], messages: [], metadata: %{}, provider_session: nil},
         fn line, acc ->
           case Jason.decode(line) do
+            # Normal replay omits queued timestamps. Manual admission needs
+            # the original receipt even if the live process was replaced.
+            {:ok, %{"event" => "inbox.enqueued", "inbox" => raw}} ->
+              case inbox_item(raw) do
+                nil ->
+                  {:halt, :invalid}
+
+                item ->
+                  item = if is_binary(raw["at"]), do: Map.put(item, :at, raw["at"]), else: item
+                  {:cont, %{acc | inbox: [item | acc.inbox]}}
+              end
+
+            {:ok, %{"event" => "inbox.enqueued"}} ->
+              {:halt, :invalid}
+
             {:ok, %{"event" => _} = event} ->
               folded = fold_replay_event(event, acc)
               {:cont, %{folded | messages: []}}

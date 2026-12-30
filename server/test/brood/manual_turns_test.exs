@@ -168,6 +168,63 @@ defmodule Brood.Server.ManualTurnsTest do
     refute_receive :invoked
   end
 
+  test "commits keep the original entry time and cancel leaves later receipts held", %{
+    server: pid
+  } do
+    owner = self()
+    {:ok, _} = Conversation.enqueue("boss", "first", 4, pid)
+    {:ok, [item]} = ManualTurns.snapshot(pid)
+    [%{at: arrival}] = :sys.get_state(pid).steer_queue
+
+    assert :started =
+             ManualTurns.run(pid, [item], ManualTurns.release(), fn _, _ ->
+               send(owner, :running)
+
+               receive do
+                 :unexpected -> {:ok, "unexpected"}
+               end
+             end)
+
+    assert_receive :running
+    :ok = ManualTurns.pause()
+    {:ok, _} = Conversation.enqueue("child", "second", 3, pid)
+    {:ok, [held]} = ManualTurns.snapshot(pid)
+    assert {:ok, _} = Conversation.cancel(pid)
+    assert {:ok, [^held]} = ManualTurns.snapshot(pid)
+    assert {:ok, %{messages: [%{at: ^arrival} | _]}} = ConversationStore.load_with_context("lead")
+    refute_receive :unexpected_start
+  end
+
+  test "replay retains rich peer input and refuses lossy text delivery", %{server: pid} do
+    GenServer.stop(pid)
+    {:ok, attachment} = Brood.Server.Attachments.store("fixture", "image/png", "lead")
+
+    item = %{
+      id: "peer",
+      sender: "child",
+      lane: "steer",
+      text: "see file",
+      hops: 3,
+      at: "2025-01-02T03:04:05Z",
+      attachments: [attachment],
+      mention_context: "extra"
+    }
+
+    :ok = ConversationStore.append_inbox(item, "lead")
+    pid = boot()
+    {:ok, [report]} = ManualTurns.snapshot(pid)
+    assert report.attachments == [attachment]
+    assert report.mention_context == "extra"
+
+    assert {:error, :reconcile} =
+             ManualTurns.run(pid, [report], ManualTurns.release(), fn _, _ ->
+               flunk("lossy delivery")
+             end)
+
+    assert {:ok, [^item]} = ConversationStore.strict_pending("lead")
+    refute_receive :unexpected_start
+  end
+
   test "a torn journal never starts the provider", %{server: pid} do
     {:ok, _} = Conversation.enqueue("boss", "assigned", 2, pid)
     {:ok, [item]} = ManualTurns.snapshot(pid)
@@ -351,8 +408,20 @@ defmodule Brood.Server.ManualTurnsTest do
     dir: dir
   } do
     owner = self()
-    {:ok, _} = Conversation.enqueue("first", "A", 4, pid)
-    {:ok, _} = Conversation.enqueue("second", "B", 3, pid)
+    GenServer.stop(pid)
+    arrival = "2025-01-02T03:04:05.000000Z"
+
+    for {id, text, hops} <- [{"first", "A", 4}, {"second", "B", 3}] do
+      :ok =
+        ConversationStore.append_inbox(
+          %{id: id, sender: id, text: text, hops: hops, lane: "steer", at: arrival},
+          "lead"
+        )
+    end
+
+    Application.delete_env(:brood_server, :manual_turns)
+    :ok = ManualTurns.install!(:recover)
+    pid = boot()
     {:ok, [a, b] = reports} = ManualTurns.snapshot(pid)
     initial = Path.join(dir, "initial")
 
@@ -386,7 +455,7 @@ defmodule Brood.Server.ManualTurnsTest do
       |> Enum.map(&Jason.decode!/1)
 
     assert [%{"at" => at}, %{"at" => at}] = Enum.filter(events, &Map.has_key?(&1, "inbox_id"))
-    assert is_binary(at)
+    assert at == arrival
     assert List.last(events)["inbox_id"] == nil
     texts = Enum.map(reports, &Brood.Server.Conversation.Inbox.to_message(&1).text)
 
@@ -404,6 +473,7 @@ defmodule Brood.Server.ManualTurnsTest do
     {:ok, [%{sender: "reserved-controller", text: ^instruction} = item]} =
       ConversationStore.strict_pending("lead")
 
+    [item] = ManualTurns.peers([item])
     assert {:ok, [^item]} = ManualTurns.snapshot(replacement)
 
     callback = fn messages, _ ->

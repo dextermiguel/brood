@@ -918,8 +918,7 @@ defmodule Brood.Server.Conversation do
   defp run_started_at(state), do: Usage.run_started_at(state)
 
   defp begin_manual_turn(state, items, ref) do
-    kept = Enum.reject(state.steer_queue, fn item -> Enum.any?(items, &(&1.id == item.id)) end)
-    {_, state} = commit_inbox(%{state | steer_queue: kept}, items)
+    {_, state} = commit_inbox(state, items)
     # A failed/partial write must not authorize any effect.
     case ConversationStore.strict_pending(state.agent_id) do
       {:ok, pending} ->

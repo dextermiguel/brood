@@ -236,14 +236,28 @@ defmodule Brood.Server.ManualTurns do
          {:ok, settings} <- AgentMetadata.load_strict(state.agent_id),
          true <- settings.goal_status == "none",
          {:ok, pending} <- ConversationStore.strict_pending(state.agent_id),
-         true <- peers(pending) === expected do
-      {:ok, %{state | settings: settings}}
+         true <- peers(pending) === expected,
+         receipts = Map.new(pending, &{&1.id, &1}),
+         true <- map_size(receipts) == length(pending),
+         true <- Enum.all?(ids, &valid_report?(receipts[&1])) do
+      # Commit the original queue entries. Rehydrate arrival time from
+      # the journal after restart, preserving any live telemetry.
+      {items, kept} = Enum.split_with(state.steer_queue, &(&1.id in ids))
+      entries = Enum.map(items, &Map.put(&1, :at, receipts[&1.id].at))
+      {:ok, %{state | settings: settings, steer_queue: kept}, entries}
     else
       _ -> {:error, :reconcile}
     end
   end
 
   def prepare(_, _, _, _), do: {:error, :unavailable}
+
+  # Peer messages project text only. Never silently discard richer input.
+  defp valid_report?(%{at: at} = item) when is_binary(at) and at != "" do
+    not Map.has_key?(item, :attachments) and not Map.has_key?(item, :mention_context)
+  end
+
+  defp valid_report?(_), do: false
 
   defp ensure!(true, _message), do: :ok
   defp ensure!(_, message), do: raise(ArgumentError, message)
