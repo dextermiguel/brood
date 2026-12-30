@@ -42,6 +42,14 @@ defmodule Brood.Server.ConversationLiveTurnTest do
     conversation
   end
 
+  test "ordinary delivery survives a reload from before manual turns", %{agent: agent} do
+    pid = start_mid_turn(agent, fn _, _ -> :ok end)
+    :sys.replace_state(pid, &Map.delete(&1, :manual_owner))
+    assert {:ok, :accepted} = Conversation.deliver("child", "result", 3, pid)
+    assert [%{text: "result"}] = :sys.get_state(pid).steer_queue
+    assert {:ok, _} = Conversation.cancel(pid)
+  end
+
   test "a snapshot taken mid-call carries the running tool call", %{agent: agent} do
     conversation =
       start_mid_turn(agent, fn _on_delta, on_tool ->

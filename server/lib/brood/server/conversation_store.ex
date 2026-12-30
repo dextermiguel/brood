@@ -648,6 +648,53 @@ defmodule Brood.Server.ConversationStore do
     end)
   end
 
+  # Admission must distinguish an empty inbox from a failed or torn read.
+  def strict_pending(agent_id) do
+    with {:ok, contents} <- File.read(path(agent_id)),
+         true <- String.ends_with?(contents, "\n") do
+      contents
+      |> String.split("\n", trim: true)
+      |> Enum.reduce_while(
+        %{inbox: [], messages: [], metadata: %{}, provider_session: nil},
+        fn line, acc ->
+          case Jason.decode(line) do
+            # Normal replay omits queued timestamps. Manual admission needs
+            # the original receipt even if the live process was replaced.
+            {:ok, %{"event" => "inbox.enqueued", "inbox" => raw}} ->
+              case inbox_item(raw) do
+                nil ->
+                  {:halt, :invalid}
+
+                item ->
+                  item = if is_binary(raw["at"]), do: Map.put(item, :at, raw["at"]), else: item
+                  {:cont, %{acc | inbox: [item | acc.inbox]}}
+              end
+
+            {:ok, %{"event" => "inbox.enqueued"}} ->
+              {:halt, :invalid}
+
+            {:ok, %{"event" => _} = event} ->
+              folded = fold_replay_event(event, acc)
+              {:cont, %{folded | messages: []}}
+
+            _ ->
+              {:halt, :invalid}
+          end
+        end
+      )
+      |> case do
+        :invalid ->
+          {:error, :unreadable_journal}
+
+        state ->
+          ack = Map.get(state, :background_acknowledgements, MapSet.new())
+          {:ok, state.inbox |> Enum.reverse() |> Enum.reject(&MapSet.member?(ack, &1.id))}
+      end
+    else
+      _ -> {:error, :unreadable_journal}
+    end
+  end
+
   # Slice 2 (card 3695): the journal's inbox projection for one agent, so the
   # live Conversation can assert its at-rest invariant against disk without a
   # full transcript replay. Reads the same events replay_inbox/1 folds.
