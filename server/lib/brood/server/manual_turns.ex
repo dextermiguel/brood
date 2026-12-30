@@ -251,15 +251,14 @@ defmodule Brood.Server.ManualTurns do
          ids = Enum.map(expected, & &1.id),
          true <- Enum.uniq(ids) === ids,
          [] <- Brood.Server.Conversation.inflight_deliveries(self()),
-         name = Brood.Server.AgentWorker.conversation_name(state.agent_id),
-         [] <- Brood.Server.Conversation.inflight_deliveries(name),
          {:ok, settings} <- AgentMetadata.load_strict(state.agent_id),
          true <- settings.goal_status == "none",
          {:ok, pending} <- ConversationStore.strict_pending(state.agent_id),
          true <- peers(pending) === expected,
          receipts = Map.new(pending, &{&1.id, &1}),
          true <- map_size(receipts) == length(pending),
-         true <- Enum.all?(ids, &valid_report?(receipts[&1])) do
+         true <- Enum.all?(ids, &valid_report?(receipts[&1])),
+         true <- allowed?(permission) do
       # Commit the original queue entries. Rehydrate arrival time from
       # the journal after restart, preserving any live telemetry.
       {items, kept} = Enum.split_with(state.steer_queue, &(&1.id in ids))

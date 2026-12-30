@@ -99,6 +99,39 @@ defmodule Brood.Server.Conversation do
     # caller can release anything it held back behind this message.
     after_retry = Keyword.get(opts, :after_retry)
 
+    case Application.get_env(:brood_server, :manual_turns) do
+      {_, owner, _} when is_pid(owner) ->
+        deliver_manual(owner, server, sender, text, hops, attachments)
+
+      nil ->
+        deliver_ordinary(server, sender, text, hops, attachments, after_retry, opts)
+    end
+  end
+
+  # A detached retry can disappear without a receiving journal entry.
+  # Report refusal to the controller before the caller sees the result.
+  defp deliver_manual(owner, server, sender, text, hops, attachments) do
+    target =
+      try do
+        deliver_destination(server)
+      rescue
+        ArgumentError -> :error
+      catch
+        :exit, _ -> :error
+      end
+
+    case target do
+      {:ok, pid, backlog} when backlog < @deliver_mailbox_limit ->
+        GenServer.cast(pid, {:deliver, sender, text, hops, attachments})
+        {:ok, :accepted}
+
+      refused ->
+        Brood.Server.ManualTurns.delivery_failed(owner, server, sender, text, hops, attachments)
+        if refused == :error, do: {:error, :absent}, else: {:error, :overloaded}
+    end
+  end
+
+  defp deliver_ordinary(server, sender, text, hops, attachments, after_retry, opts) do
     case deliver_destination(server) do
       {:ok, pid, backlog} when backlog >= @deliver_mailbox_limit ->
         key = Keyword.get_lazy(opts, :delivery_ref, &make_ref/0)
@@ -144,12 +177,6 @@ defmodule Brood.Server.Conversation do
           end,
           :ok
         )
-
-      # A named delivery can outlive its first target. Keep a second marker
-      # until the retry exits so its replacement also sees the pending send.
-      if is_tuple(server) and Application.get_env(:brood_server, :manual_turns) != nil do
-        Registry.register(Brood.Server.AgentRegistry, {:inflight_delivery, server, key}, sender)
-      end
 
       send(ack, {ack, :registered})
       result = retry_delivery(server, sender, text, hops, attachments, 1)
@@ -204,7 +231,7 @@ defmodule Brood.Server.Conversation do
   end
 
   @doc "Pids of retry tasks still trying to deliver a message to `target`."
-  def inflight_deliveries(target) when is_pid(target) or is_tuple(target) do
+  def inflight_deliveries(target) when is_pid(target) do
     fn ->
       Registry.select(Brood.Server.AgentRegistry, [
         {{{:inflight_delivery, target, :_}, :"$1", :_}, [], [:"$1"]}

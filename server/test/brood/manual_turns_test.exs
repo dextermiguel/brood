@@ -377,35 +377,41 @@ defmodule Brood.Server.ManualTurnsTest do
     assert {:ok, [^item]} = ManualTurns.snapshot(pid)
   end
 
-  test "a deferred named delivery survives replacement of the receiving process", %{server: pid} do
+  test "overload refuses the report and remains held after receiver replacement", %{server: pid} do
     name = Brood.Server.AgentWorker.conversation_name("lead")
     {:ok, _} = Conversation.enqueue("first", "a", 4, pid)
     {:ok, [item]} = ManualTurns.snapshot(pid)
+    permission = ManualTurns.release()
     :ok = :sys.suspend(pid)
     for _ <- 1..1100, do: send(pid, :fill)
-    {:ok, :retrying, retry} = Conversation.deliver("second", "b", 4, name, return_retry_pid: true)
-    :erlang.suspend_process(retry)
-    monitor = Process.monitor(retry)
 
-    try do
-      Process.unlink(pid)
-      down = Process.monitor(pid)
-      Process.exit(pid, :kill)
-      assert_receive {:DOWN, ^down, :process, ^pid, _}, 1000
-      new = boot()
+    for target <- [name, pid] do
+      assert {:error, :overloaded} =
+               Conversation.deliver("second", "b", 4, target, return_retry_pid: true)
 
-      assert {:error, :reconcile} =
-               ManualTurns.run(new, [item], ManualTurns.release(), fn _, _ ->
-                 flunk("too soon")
-               end)
-
-      :erlang.resume_process(retry)
-      assert_receive {:DOWN, ^monitor, :process, ^retry, _}, 2000
-      assert {:ok, [^item, %{sender: "second", text: "b"}]} = ManualTurns.snapshot(new)
-      refute_receive :unexpected_start
-    after
-      if Process.alive?(retry), do: Process.exit(retry, :kill)
+      assert_receive {:manual_delivery_failed, ^target, "second", "b", 4, []}
     end
+
+    Process.unlink(pid)
+    down = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^down, :process, ^pid, _}, 1000
+    new = boot()
+    assert {:ok, [^item]} = ManualTurns.snapshot(new)
+
+    assert {:error, :held} =
+             ManualTurns.run(new, [item], permission, fn _, _ -> flunk("missing report") end)
+
+    assert_raise ArgumentError, fn -> ManualTurns.release() end
+    refute_receive :unexpected_start
+  end
+
+  test "absent recipient faults the instance before reporting failure", %{server: pid} do
+    ManualTurns.release()
+    GenServer.stop(pid)
+    assert {:error, :absent} = Conversation.deliver("child", "late", 3, pid)
+    assert ManualTurns.held?()
+    assert_receive {:manual_delivery_failed, ^pid, "child", "late", 3, []}
   end
 
   test "a dedicated VM boots and reopens held without daemon services", %{dir: dir} do
@@ -441,7 +447,7 @@ defmodule Brood.Server.ManualTurnsTest do
     false=File.exists?(Path.join(System.fetch_env!("BROOD_STATE_DIR"),"runtime.json"))
     id_file=Path.join(System.fetch_env!("BROOD_STATE_DIR"),"test-child")
     child = if mode == :new do
-      {:ok,parent}=Agents.create()
+      {:ok,parent}=Agents.create(project_root: System.fetch_env!("BROOD_PROJECT_ROOT"))
       {:ok,id}=Agents.spawn(parent.id,"pending")
       File.write!(id_file,id)
       ManualTurns.release()
@@ -454,6 +460,30 @@ defmodule Brood.Server.ManualTurnsTest do
     worker = AgentWorker.conversation_pid(child)
     {:ok,[%{text: "pending"}=request]}=ManualTurns.snapshot(worker)
     {:error,:held}=ManualTurns.run(worker,[request],make_ref(),fn _,_->raise "unexpected" end)
+    if mode == :new do
+      parent=request.sender
+      {:ok,_}=Agents.snapshot(parent)
+      _=Agents.context(parent)
+      lead=AgentWorker.conversation_pid(parent)
+      {:ok,_}=Brood.Server.Conversation.enqueue("first", "saved", 4, lead)
+      {:ok,[old]}=ManualTurns.snapshot(lead)
+      permission=ManualTurns.release()
+      :ok=:sys.suspend(lead)
+      for _ <- 1..1100, do: send(lead,:fill)
+      token=make_ref()
+      GenServer.cast(Agents,{:relay_last_message,child,"unsaved",token})
+      GenServer.cast(Agents,{:child_settled,child,token})
+      receive do
+        {:manual_delivery_failed,_,^child,"unsaved",_,[]} -> :ok
+      after
+        1500 -> raise "missing failure notice"
+      end
+      :ok=:sys.resume(lead)
+      _=:sys.get_state(Agents)
+      true=ManualTurns.held?()
+      {:error,:held}=ManualTurns.run(lead,[old],permission,fn _,_->raise "unexpected" end)
+      {:ok,[^old]}=ManualTurns.snapshot(lead)
+    end
     System.halt(0)
     """
 
