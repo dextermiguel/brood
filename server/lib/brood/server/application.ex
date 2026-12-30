@@ -26,6 +26,12 @@ defmodule Brood.Server.Application do
     # discover providers, run extensions or launch a maintenance worker.
     controller = Brood.Server.ManualTurns.controller!()
 
+    services(controller, @env, is_nil(controller) and Brood.Server.Paths.dev_runtime?())
+    |> Brood.Server.Supervisor.start_link()
+  end
+
+  @doc false
+  def services(controller, env, development?) do
     core = [
       Brood.Server.LiveStatus,
       {Task.Supervisor, name: Brood.Server.TaskSupervisor},
@@ -42,34 +48,31 @@ defmodule Brood.Server.Application do
       {DynamicSupervisor, strategy: :one_for_one, name: Brood.Server.MutationSupervisor}
     ]
 
-    children =
-      if controller do
-        core ++ agents ++ [Brood.Server.Agents]
-      else
-        core ++
-          [Brood.Server.Tinfoil.Proxy] ++
-          agents ++
-          [
-            {Brood.Server.MCP.Supervisor, config_path: mcp_config_path()},
-            {Brood.Server.Extensions.Supervisor, extensions_opts()},
-            Brood.Server.Agents,
-            Brood.Server.AgentReaper,
-            Brood.Server.Channels.Supervisor
-          ] ++ update_check_children() ++ gateway_children() ++ mesh_children()
-      end
-
-    Brood.Server.Supervisor.start_link(children)
+    if controller do
+      core ++ agents ++ [Brood.Server.Agents]
+    else
+      core ++
+        [Brood.Server.Tinfoil.Proxy] ++
+        agents ++
+        [
+          {Brood.Server.MCP.Supervisor, config_path: mcp_config_path()},
+          {Brood.Server.Extensions.Supervisor, extensions_opts()},
+          Brood.Server.Agents,
+          Brood.Server.AgentReaper,
+          Brood.Server.Channels.Supervisor
+        ] ++ update_check_children(development?) ++ gateway_children(env) ++ mesh_children(env)
+    end
   end
 
   # A development daemon runs from source: the CDN channel is meaningless for
   # it, and advertising "update available" in a dev terminal invites replacing
   # a source build with a release binary. Only packaged daemons check.
-  defp update_check_children do
-    if Brood.Server.Paths.dev_runtime?(), do: [], else: [{Brood.Server.UpdateCheck, []}]
+  defp update_check_children(development?) do
+    if development?, do: [], else: [{Brood.Server.UpdateCheck, []}]
   end
 
-  defp gateway_children do
-    if @env == :test, do: [], else: [Brood.Server.Gateway.Supervisor]
+  defp gateway_children(env) do
+    if env == :test, do: [], else: [Brood.Server.Gateway.Supervisor]
   end
 
   # The mesh binds a real TCP port and dials real peers. Tests start it
@@ -77,8 +80,8 @@ defmodule Brood.Server.Application do
   # cannot join the developer's actual mesh - or a second test's.
   # Supervisor.init/1 answers :ignore when no token is configured, so an
   # install that never set one opens no socket.
-  defp mesh_children do
-    if @env == :test, do: [], else: [Brood.Server.Mesh.Supervisor]
+  defp mesh_children(env) do
+    if env == :test, do: [], else: [Brood.Server.Mesh.Supervisor]
   end
 
   defp mcp_config_path do

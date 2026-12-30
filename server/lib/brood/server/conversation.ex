@@ -721,7 +721,7 @@ defmodule Brood.Server.Conversation do
             {:reply, {:error, AgentMetadata.format_error(reason)}, state}
 
           :ok ->
-            state = clear_pending_question(state, text)
+            state = if manual?, do: state, else: clear_pending_question(state, text)
 
             # Receipt is durable so the idle reaper makes the same decision after a
             # restart. This covers both terminal submits and inter-process sends,
@@ -735,6 +735,14 @@ defmodule Brood.Server.Conversation do
             cond do
               manual? and lane == "steer" ->
                 state = %{state | steer_queue: state.steer_queue ++ [item]}
+
+                broadcast(state, %{
+                  event: "inbox.steering",
+                  steer_count: length(state.steer_queue),
+                  queue_count: length(state.inbox),
+                  message: inbox_message(item)
+                })
+
                 {:reply, {:ok, conversation(state)}, state}
 
               # A live turn or active compaction queues new work durably.

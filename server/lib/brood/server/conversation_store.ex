@@ -651,15 +651,30 @@ defmodule Brood.Server.ConversationStore do
   # Admission must distinguish an empty inbox from a failed or torn read.
   def strict_pending(agent_id) do
     with {:ok, contents} <- File.read(path(agent_id)),
-         true <- String.ends_with?(contents, "\n"),
-         true <-
-           Enum.all?(
-             String.split(contents, "\n", trim: true),
-             fn line ->
-               match?({:ok, %{}}, Jason.decode(line))
-             end
-           ) do
-      {:ok, replay_inbox(contents)}
+         true <- String.ends_with?(contents, "\n") do
+      contents
+      |> String.split("\n", trim: true)
+      |> Enum.reduce_while(
+        %{inbox: [], messages: [], metadata: %{}, provider_session: nil},
+        fn line, acc ->
+          case Jason.decode(line) do
+            {:ok, %{"event" => _} = event} ->
+              folded = fold_replay_event(event, acc)
+              {:cont, %{folded | messages: []}}
+
+            _ ->
+              {:halt, :invalid}
+          end
+        end
+      )
+      |> case do
+        :invalid ->
+          {:error, :unreadable_journal}
+
+        state ->
+          ack = Map.get(state, :background_acknowledgements, MapSet.new())
+          {:ok, state.inbox |> Enum.reverse() |> Enum.reject(&MapSet.member?(ack, &1.id))}
+      end
     else
       _ -> {:error, :unreadable_journal}
     end

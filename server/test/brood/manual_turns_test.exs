@@ -345,4 +345,113 @@ defmodule Brood.Server.ManualTurnsTest do
       assert status == 0, "isolated boot failed during #{phase}"
     end
   end
+
+  test "a committed batch can be reconsidered after a confirmed nonstart", %{
+    server: pid,
+    dir: dir
+  } do
+    owner = self()
+    {:ok, _} = Conversation.enqueue("first", "A", 4, pid)
+    {:ok, _} = Conversation.enqueue("second", "B", 3, pid)
+    {:ok, [a, b] = reports} = ManualTurns.snapshot(pid)
+    initial = Path.join(dir, "initial")
+
+    File.write!(initial, :erlang.term_to_binary({"lead", "revision-1", reports}), [
+      :exclusive,
+      :sync
+    ])
+
+    ref = make_ref()
+    :prepared = GenServer.call(pid, {:manual_run, reports, ManualTurns.release(), ref})
+    assert_receive {:manual_ready, ^ref, task}, 1000
+    # The controller never supplied an operation. The task cannot have run it.
+    m = Process.monitor(task)
+    Process.exit(task, :kill)
+    assert_receive {:DOWN, ^m, :process, ^task, _}
+    :ok = ManualTurns.pause()
+    settle(pid)
+    GenServer.stop(pid)
+    Application.delete_env(:brood_server, :manual_turns)
+    :ok = ManualTurns.install!(:recover)
+    replacement = boot()
+    assert ManualTurns.held?()
+    assert {:ok, []} = ManualTurns.snapshot(replacement)
+    assert {:ok, []} = ConversationStore.strict_pending("lead")
+    assert {"lead", "revision-1", ^reports} = :erlang.binary_to_term(File.read!(initial), [:safe])
+    assert {:ok, %{events: events, has_more: false}} = ConversationStore.events("lead")
+    texts = Enum.map(reports, &Brood.Server.Conversation.Inbox.to_message(&1).text)
+
+    assert for(
+             %{"event" => "message", "inbox_id" => id, "text" => text} <- events,
+             do: {id, text}
+           ) ==
+             Enum.zip([a.id, b.id], texts)
+
+    instruction = "lead revision-1 attempt-2 after attempt-1, receipts " <> a.id <> " " <> b.id
+    File.write!(Path.join(dir, "attempt-2"), instruction, [:exclusive, :sync])
+    # Ignore the enqueue reply. Reconcile from the one durable instruction.
+    _ = Conversation.enqueue("reserved-controller", instruction, 3, replacement)
+
+    {:ok, [%{sender: "reserved-controller", text: ^instruction} = item]} =
+      ConversationStore.strict_pending("lead")
+
+    assert {:ok, [^item]} = ManualTurns.snapshot(replacement)
+
+    callback = fn messages, _ ->
+      visible = for %{role: "user", text: text} <- messages, text in texts, do: text
+
+      if visible == texts do
+        send(owner, :unique_operation)
+        {:ok, "recovered"}
+      else
+        {:error, "evidence mismatch"}
+      end
+    end
+
+    assert {:error, _} = callback.([], nil)
+    refute_receive :unique_operation
+    permission = ManualTurns.release()
+    assert :started = ManualTurns.run(replacement, [item], permission, callback)
+    assert_receive :unique_operation, 1000
+    settle(replacement)
+    assert {:error, _} = ManualTurns.run(replacement, [item], permission, callback)
+    refute_receive :unique_operation
+  end
+
+  test "a dead controller cannot trigger an automatic turn or an in-place takeover", %{
+    server: pid
+  } do
+    GenServer.stop(pid)
+    Application.delete_env(:brood_server, :manual_turns)
+    Task.async(fn -> ManualTurns.install!(:recover) end) |> Task.await()
+    worker = boot()
+    {:ok, _} = Conversation.enqueue("peer", "still pending", 2, worker)
+    assert_raise ArgumentError, fn -> ManualTurns.release() end
+    assert_raise ArgumentError, fn -> ManualTurns.install!(:recover) end
+    assert {:ok, [%{text: "still pending"}]} = ConversationStore.strict_pending("lead")
+    refute_receive :unexpected_start
+  end
+
+  test "packaged startup excludes external services only in manual mode" do
+    children = fn controller ->
+      Brood.Server.Application.services(controller, :prod, false)
+      |> Enum.map(&Supervisor.child_spec(&1, []).id)
+    end
+
+    standard = children.(nil)
+    isolated = children.(self())
+    assert Brood.Server.Agents in isolated
+
+    for service <- [
+          Brood.Server.Gateway.Supervisor,
+          Brood.Server.UpdateCheck,
+          Brood.Server.Mesh.Supervisor,
+          Brood.Server.MCP.Supervisor,
+          Brood.Server.Channels.Supervisor,
+          Brood.Server.Extensions.Supervisor
+        ] do
+      assert service in standard
+      refute service in isolated
+    end
+  end
 end

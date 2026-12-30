@@ -37,6 +37,7 @@ true = request.sender == lead.id and request.text == "Check the report"
 
 # After the supervisor has checked this assignment and authorized one attempt
 controller = self()
+# This permission lasts until the next pause or release. Each run still requires separate approval.
 permission = ManualTurns.release()
 :started = ManualTurns.run(worker, [request], permission, fn _messages, _drain ->
   send(controller, :operation_entered)
@@ -49,8 +50,21 @@ after
 end
 ```
 
+If the controller exits, keep the entire instance quarantined. Stop the isolated VM after accounting for outstanding tasks and restart it with `:recover`. Do not transfer ownership inside the old VM.
+
 The child can finish after the pause. Read its return at the parent using the same snapshot and run calls. For a sleeping conversation, `Agents.context(id)` loads the worker before you resolve its PID. A snapshot alone can come from disk. Compare **every** expected sender, report, notice ID and outstanding assignment before accepting a batch. A late report or a stale permission requires a new decision. Releasing alone does not start anything. User and background messages remain separate and need independent handling.
 
 The controller serializes permission changes and dispatch. `:started` means the task accepted the callback. Confirm its actual provider entry before reporting the hold as observed and account for outstanding work separately. A pause revokes the current permission across the VM. It does not kill an in-flight task. On `:uncertain`, process loss or a journal fault, reconcile the original receipts, committed messages, outstanding tasks and provider records before reauthorizing anything. A commit may precede a failed handoff. Never replay an uncertain effect automatically.
 
 Use only a bounded callback that makes a single operation. This API does not control provider-internal retries, tools, scheduled jobs, other services or another VM. A process identity check assumes trusted code in the same VM. The sender’s delivery acknowledgement only confirms acceptance into a mailbox. Verify the receiving journal independently. No network endpoint or terminal command is added.
+
+### Recover a committed input that never ran
+
+A crash between saving a report and calling the provider can leave an empty peer queue. An empty queue tells you nothing about the external effect. Keep the instance held while you investigate.
+
+1. Before dispatch, save the attempt, assignment revision, worker and ordered snapshot outside the conversation. On interruption, establish that the earlier task is gone and independently verify that its operation had **no effect**. If the outcome is unknown, stay held. If it already succeeded, reconcile that result.
+2. Compare all original IDs, senders, contents and order with the receiving journal. Check `ConversationStore.strict_pending/1` before inspecting the message events via `ConversationStore.events/2`. Read every page. If everything is still pending, review the current batch normally. Stop on missing or partial commits, changed scope, unresolved deliveries or corrupt records.
+3. If **all** reports were committed once, persist a fresh attempt ID and the decision authorizing it. Use `Conversation.enqueue/4` with a distinct reserved controller sender, a short instruction identifying the old and new attempts, assignment revision and original receipt IDs, and the lowest original hop limit. Do not resend the reports. On an uncertain enqueue, look up the new attempt ID in the journal. Never enqueue it twice.
+4. Confirm the exact new pending batch. Release and run only after reconciling every arrival. In the callback verify the projected input still contains each original report once in order before performing any operation. On a mismatch refuse the operation and pause again.
+
+The [recovery example](test/brood/manual_turns_test.exs) interrupts the handoff after commit and exercises this procedure with a local callback. This protocol depends on an independent record of effects and a trusted controller.

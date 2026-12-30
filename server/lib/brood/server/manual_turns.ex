@@ -59,6 +59,8 @@ defmodule Brood.Server.ManualTurns do
     Application.put_env(:brood_server, :manual_turns, {dir, self(), :held})
   end
 
+  # A dead controller still identifies a manual instance. Keep conversations
+  # passive (including replacements) until the embedding VM is restarted.
   def controller! do
     dir = Brood.Server.Paths.state_dir()
     config = Application.fetch_env(:brood_server, :manual_turns)
@@ -81,7 +83,7 @@ defmodule Brood.Server.ManualTurns do
         )
 
         ensure!(
-          is_pid(pid) and node(pid) == node() and Process.alive?(pid),
+          is_pid(pid) and node(pid) == node(),
           "manual turns controller unavailable"
         )
 
@@ -224,7 +226,7 @@ defmodule Brood.Server.ManualTurns do
     alias Brood.Server.{AgentMetadata, ConversationStore}
 
     with ^owner <- controller!(),
-         true <- allowed?(permission),
+         true <- Process.alive?(owner) and allowed?(permission),
          true <- expected === peers(state.steer_queue),
          ids = Enum.map(expected, & &1.id),
          true <- Enum.uniq(ids) === ids,
