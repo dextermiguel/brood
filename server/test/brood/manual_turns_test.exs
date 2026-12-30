@@ -378,7 +378,16 @@ defmodule Brood.Server.ManualTurnsTest do
     assert {:ok, []} = ManualTurns.snapshot(replacement)
     assert {:ok, []} = ConversationStore.strict_pending("lead")
     assert {"lead", "revision-1", ^reports} = :erlang.binary_to_term(File.read!(initial), [:safe])
-    assert {:ok, %{events: events, has_more: false}} = ConversationStore.events("lead")
+    # Multiple commits share a timestamp. Recover by line position, even
+    # when the records fall on opposite sides of a read boundary.
+    events =
+      ConversationStore.path("lead")
+      |> File.stream!()
+      |> Enum.map(&Jason.decode!/1)
+
+    assert [%{"at" => at}, %{"at" => at}] = Enum.filter(events, &Map.has_key?(&1, "inbox_id"))
+    assert is_binary(at)
+    assert List.last(events)["inbox_id"] == nil
     texts = Enum.map(reports, &Brood.Server.Conversation.Inbox.to_message(&1).text)
 
     assert for(
