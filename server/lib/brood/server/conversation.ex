@@ -917,13 +917,13 @@ defmodule Brood.Server.Conversation do
 
   defp run_started_at(state), do: Usage.run_started_at(state)
 
-  defp begin_manual_turn(state, items, ref) do
+  defp begin_manual_turn(state, items, ref, permission) do
     {_, state} = commit_inbox(state, items)
     # A failed/partial write must not authorize any effect.
     case ConversationStore.strict_pending(state.agent_id) do
       {:ok, pending} ->
         if Brood.Server.ManualTurns.peers(pending) == [] do
-          gate = Brood.Server.ManualTurns.inference(state.manual_owner, ref)
+          gate = Brood.Server.ManualTurns.inference(state.manual_owner, ref, permission)
           started = start_inference_task(%{state | inference: gate})
           {:reply, :prepared, %{started | inference: state.inference}}
         else

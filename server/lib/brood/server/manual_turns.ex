@@ -23,6 +23,12 @@ defmodule Brood.Server.ManualTurns do
       "disable curator and built-in inference before installing manual turns"
     )
 
+    ensure!(
+      is_nil(Process.whereis(Brood.Server.Supervisor)) and
+        not List.keymember?(Application.started_applications(), :brood_server, 0),
+      "install manual turns before starting brood_server"
+    )
+
     dir = System.get_env("BROOD_STATE_DIR")
 
     ensure!(
@@ -100,7 +106,7 @@ defmodule Brood.Server.ManualTurns do
   # Each boot starts held. Releasing never wakes a conversation by itself.
   def held? do
     ensure!(controller!() === self(), "only the controller may inspect permission")
-    match?({_, _, :held}, Application.fetch_env!(:brood_server, :manual_turns))
+    fault?() or match?({_, _, :held}, Application.fetch_env!(:brood_server, :manual_turns))
   end
 
   def pause do
@@ -108,7 +114,21 @@ defmodule Brood.Server.ManualTurns do
     :ok
   end
 
-  def release, do: put_permission(make_ref())
+  def release do
+    ensure!(not fault?(), "delivery failed, reconcile and restart the VM")
+    put_permission(make_ref())
+  end
+
+  # A cast has no return path to the sender. Latch failure outside the
+  # recipient so replacing its process cannot make an old batch valid.
+  @doc false
+  def delivery_failed(owner, agent, sender, text, hops, attachments) do
+    Application.put_env(:brood_server, :manual_delivery_fault, true)
+    send(owner, {:manual_delivery_failed, agent, sender, text, hops, attachments})
+    :ok
+  end
+
+  defp fault?, do: Application.get_env(:brood_server, :manual_delivery_fault, false)
 
   defp put_permission(permission) do
     ensure!(controller!() === self(), "only the controller may change permission")
@@ -124,7 +144,7 @@ defmodule Brood.Server.ManualTurns do
 
   defp allowed?(permission) do
     {_, _, current} = Application.fetch_env!(:brood_server, :manual_turns)
-    is_reference(permission) and permission == current
+    is_reference(permission) and permission == current and not fault?()
   end
 
   def run(server, expected, permission, fun) do
@@ -182,7 +202,7 @@ defmodule Brood.Server.ManualTurns do
     end
   end
 
-  def inference(owner, ref)
+  def inference(owner, ref, permission)
       when is_pid(owner) and node(owner) == node() and is_reference(ref) do
     fn messages, on_inbox ->
       monitor = Process.monitor(owner)
@@ -191,7 +211,7 @@ defmodule Brood.Server.ManualTurns do
       try do
         receive do
           {^ref, fun} when is_function(fun, 2) ->
-            if Process.alive?(owner) do
+            if Process.alive?(owner) and allowed?(permission) do
               send(owner, {:manual_entered, ref, self()})
               fun.(messages, on_inbox)
             else

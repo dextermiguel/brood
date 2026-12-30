@@ -43,7 +43,7 @@ defmodule Brood.Server.Conversation.Handlers do
       def handle_call({:manual_run, expected, permission, ref}, {owner, _}, state)
           when is_reference(ref) do
         case Brood.Server.ManualTurns.prepare(state, owner, permission, expected) do
-          {:ok, fresh, entries} -> begin_manual_turn(fresh, entries, ref)
+          {:ok, fresh, entries} -> begin_manual_turn(fresh, entries, ref, permission)
           error -> {:reply, error, state}
         end
       end
@@ -679,7 +679,19 @@ defmodule Brood.Server.Conversation.Handlers do
         do: enqueue_message(state, sender, text, hops)
 
       def handle_cast({:deliver, sender, text, hops, attachments}, state) do
-        {:reply, _result, state} = deliver_inbound(state, sender, text, hops, attachments)
+        {:reply, result, state} = deliver_inbound(state, sender, text, hops, attachments)
+
+        if is_pid(state.manual_owner) and match?({:error, _}, result) do
+          Brood.Server.ManualTurns.delivery_failed(
+            state.manual_owner,
+            state.agent_id,
+            sender,
+            text,
+            hops,
+            attachments
+          )
+        end
+
         {:noreply, state}
       end
 

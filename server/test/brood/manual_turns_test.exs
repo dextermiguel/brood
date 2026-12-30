@@ -16,13 +16,25 @@ defmodule Brood.Server.ManualTurnsTest do
 
     on_exit(fn ->
       Application.delete_env(:brood_server, :manual_turns)
+      Application.delete_env(:brood_server, :manual_delivery_fault)
       System.put_env("BROOD_STATE_DIR", old)
       File.rm_rf!(dir)
     end)
 
-    ManualTurns.install!(:new)
+    # The suite has already started its application. Exercise installation
+    # in separate VMs below. Seed only this test's conversation fixture here.
+    File.write!(Path.join(dir, "manual-turns"), "brood-manual-turns:1\n")
+    fixture_owner()
     :ok = AgentMetadata.create("lead")
     {:ok, server: boot(), dir: dir}
+  end
+
+  defp fixture_owner do
+    Application.put_env(
+      :brood_server,
+      :manual_turns,
+      {System.fetch_env!("BROOD_STATE_DIR"), self(), :held}
+    )
   end
 
   defp boot do
@@ -66,7 +78,7 @@ defmodule Brood.Server.ManualTurnsTest do
     GenServer.stop(server)
     Application.delete_env(:brood_server, :manual_turns)
     assert catch_error(ManualTurns.controller!())
-    ManualTurns.install!(:recover)
+    fixture_owner()
     pid = boot()
     send(pid, :resume_inbox)
     assert {:ok, [^a, ^b]} = ManualTurns.snapshot(pid)
@@ -249,7 +261,9 @@ defmodule Brood.Server.ManualTurnsTest do
         end
       end)
 
-    task = Task.async(fn -> ManualTurns.inference(controller, ref).([], fn -> [] end) end)
+    task =
+      Task.async(fn -> ManualTurns.inference(controller, ref, make_ref()).([], fn -> [] end) end)
+
     assert_receive {:waiting, _}
     assert {:error, _} = Task.await(task)
   end
@@ -308,6 +322,48 @@ defmodule Brood.Server.ManualTurnsTest do
     assert {:ok, [^item]} = ManualTurns.snapshot(pid)
   end
 
+  test "failed asynchronous receipt freezes new starts even after receiver replacement", %{
+    server: pid
+  } do
+    owner = self()
+    {:ok, _} = Conversation.enqueue("boss", "first", 4, pid)
+    {:ok, [work]} = ManualTurns.snapshot(pid)
+    permission = ManualTurns.release()
+
+    assert :started =
+             ManualTurns.run(pid, [work], permission, fn _, _ ->
+               send(owner, {:active, self()})
+
+               receive do
+                 :settle -> {:ok, "finished"}
+               end
+             end)
+
+    assert_receive {:active, task}
+    {:ok, _} = Conversation.enqueue("child", "saved", 2, pid)
+    {:ok, [saved]} = ManualTurns.snapshot(pid)
+    path = AgentMetadata.path("lead")
+    old = File.read!(path)
+    File.write!(path, "{")
+    assert {:ok, :accepted} = Conversation.deliver("other", "unsaved", 3, pid)
+    assert_receive {:manual_delivery_failed, "lead", "other", "unsaved", 3, []}, 1000
+    File.write!(path, old)
+    send(task, :settle)
+    settle(pid)
+    GenServer.stop(pid)
+    replacement = boot()
+    assert {:ok, [^saved]} = ManualTurns.snapshot(replacement)
+    assert ManualTurns.held?()
+
+    assert {:error, :held} =
+             ManualTurns.run(replacement, [saved], permission, fn _, _ ->
+               flunk("lost receipt")
+             end)
+
+    assert_raise ArgumentError, fn -> ManualTurns.release() end
+    refute_receive :unexpected_start
+  end
+
   test "unreadable metadata prevents committing a pending report", %{server: pid} do
     {:ok, _} = Conversation.enqueue("boss", "waiting", 2, pid)
     {:ok, [item]} = ManualTurns.snapshot(pid)
@@ -361,6 +417,17 @@ defmodule Brood.Server.ManualTurnsTest do
     :ok=Application.load(:brood_server)
     Application.put_env(:brood_server,:curator,false)
     Application.put_env(:brood_server,:default_inference,:forbidden)
+    if System.fetch_env!("TEST_PHASE") == "late" do
+      {:ok, _} = Brood.Server.Supervisor.start_link([])
+      try do
+        ManualTurns.install!(:new)
+        System.halt(1)
+      rescue
+        ArgumentError ->
+          false = File.exists?(Path.join(System.fetch_env!("BROOD_STATE_DIR"),"manual-turns"))
+          System.halt(0)
+      end
+    end
     mode = if System.fetch_env!("TEST_PHASE") == "first", do: :new, else: :recover
     :ok = ManualTurns.install!(mode)
     true = ManualTurns.held?()
@@ -392,7 +459,7 @@ defmodule Brood.Server.ManualTurnsTest do
 
     ebin = Application.app_dir(:brood_server) |> Path.dirname() |> Path.join("*/ebin")
 
-    for phase <- ["first", "restart"] do
+    for phase <- ["late", "first", "restart"] do
       {_, status} =
         System.cmd("elixir", ["--erl", "+S 2:2", "-pa", ebin, "-e", script],
           env: [{"BROOD_STATE_DIR", path}, {"TEST_PHASE", phase}, {"BROOD_PROJECT_ROOT", dir}],
@@ -420,7 +487,7 @@ defmodule Brood.Server.ManualTurnsTest do
     end
 
     Application.delete_env(:brood_server, :manual_turns)
-    :ok = ManualTurns.install!(:recover)
+    :ok = fixture_owner()
     pid = boot()
     {:ok, [a, b] = reports} = ManualTurns.snapshot(pid)
     initial = Path.join(dir, "initial")
@@ -441,7 +508,7 @@ defmodule Brood.Server.ManualTurnsTest do
     settle(pid)
     GenServer.stop(pid)
     Application.delete_env(:brood_server, :manual_turns)
-    :ok = ManualTurns.install!(:recover)
+    :ok = fixture_owner()
     replacement = boot()
     assert ManualTurns.held?()
     assert {:ok, []} = ManualTurns.snapshot(replacement)
@@ -502,7 +569,7 @@ defmodule Brood.Server.ManualTurnsTest do
   } do
     GenServer.stop(pid)
     Application.delete_env(:brood_server, :manual_turns)
-    Task.async(fn -> ManualTurns.install!(:recover) end) |> Task.await()
+    Task.async(fn -> fixture_owner() end) |> Task.await()
     worker = boot()
     {:ok, _} = Conversation.enqueue("peer", "still pending", 2, worker)
     assert_raise ArgumentError, fn -> ManualTurns.release() end
