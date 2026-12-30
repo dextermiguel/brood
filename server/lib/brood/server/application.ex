@@ -22,27 +22,41 @@ defmodule Brood.Server.Application do
 
   @impl true
   def start(_type, _args) do
+    # In a dedicated embedded VM, a restart must never turn on listeners,
+    # discover providers, run extensions or launch a maintenance worker.
+    controller = Brood.Server.ManualTurns.controller!()
+
+    core = [
+      Brood.Server.LiveStatus,
+      {Task.Supervisor, name: Brood.Server.TaskSupervisor},
+      Brood.Server.Metrics,
+      Brood.Server.AgentMetadata.Lock,
+      Brood.Server.WorktreeLock
+    ]
+
+    agents = [
+      Brood.Server.BackgroundJobs.Supervisor,
+      {Registry, keys: :unique, name: Brood.Server.AgentRegistry},
+      {DynamicSupervisor, strategy: :one_for_one, name: Brood.Server.AgentSupervisor},
+      {Registry, keys: :unique, name: Brood.Server.MutationRegistry},
+      {DynamicSupervisor, strategy: :one_for_one, name: Brood.Server.MutationSupervisor}
+    ]
+
     children =
-      [
-        # Owns the lock-free run-status table conversations publish into.
-        Brood.Server.LiveStatus,
-        {Task.Supervisor, name: Brood.Server.TaskSupervisor},
-        Brood.Server.Metrics,
-        Brood.Server.AgentMetadata.Lock,
-        Brood.Server.WorktreeLock,
-        Brood.Server.Tinfoil.Proxy,
-        Brood.Server.BackgroundJobs.Supervisor,
-        {Registry, keys: :unique, name: Brood.Server.AgentRegistry},
-        {DynamicSupervisor, strategy: :one_for_one, name: Brood.Server.AgentSupervisor},
-        {Registry, keys: :unique, name: Brood.Server.MutationRegistry},
-        {DynamicSupervisor, strategy: :one_for_one, name: Brood.Server.MutationSupervisor},
-        {Brood.Server.MCP.Supervisor, config_path: mcp_config_path()},
-        {Brood.Server.Extensions.Supervisor, extensions_opts()},
-        Brood.Server.Agents,
-        Brood.Server.AgentReaper,
-        Brood.Server.Channels.Supervisor
-      ] ++
-        update_check_children() ++ gateway_children() ++ mesh_children()
+      if controller do
+        core ++ agents ++ [Brood.Server.Agents]
+      else
+        core ++
+          [Brood.Server.Tinfoil.Proxy] ++
+          agents ++
+          [
+            {Brood.Server.MCP.Supervisor, config_path: mcp_config_path()},
+            {Brood.Server.Extensions.Supervisor, extensions_opts()},
+            Brood.Server.Agents,
+            Brood.Server.AgentReaper,
+            Brood.Server.Channels.Supervisor
+          ] ++ update_check_children() ++ gateway_children() ++ mesh_children()
+      end
 
     Brood.Server.Supervisor.start_link(children)
   end

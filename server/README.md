@@ -24,6 +24,7 @@ Use a fresh private state directory and one trusted controller process for one t
 ```elixir
 alias Brood.Server.{Agents, AgentWorker, ManualTurns}
 
+Application.load(:brood_server)
 Application.put_env(:brood_server, :curator, false)
 Application.put_env(:brood_server, :default_inference, :forbidden)
 :ok = ManualTurns.install!(:new)
@@ -35,11 +36,17 @@ worker = AgentWorker.conversation_pid(child)
 true = request.sender == lead.id and request.text == "Check the report"
 
 # After the supervisor has checked this assignment and authorized one attempt
+controller = self()
 permission = ManualTurns.release()
 :started = ManualTurns.run(worker, [request], permission, fn _messages, _drain ->
+  send(controller, :operation_entered)
   {:ok, "Report checked"}
 end)
-:ok = ManualTurns.pause()
+receive do
+  :operation_entered -> :ok = ManualTurns.pause()
+after
+  5_000 -> raise "Uncertain start. Reconcile before resuming."
+end
 ```
 
 The child can finish after the pause. Read its return at the parent using the same snapshot and run calls. For a sleeping conversation, `Agents.context(id)` loads the worker before you resolve its PID. A snapshot alone can come from disk. Compare **every** expected sender, report, notice ID and outstanding assignment before accepting a batch. A late report or a stale permission requires a new decision. Releasing alone does not start anything. User and background messages remain separate and need independent handling.

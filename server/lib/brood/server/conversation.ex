@@ -145,6 +145,12 @@ defmodule Brood.Server.Conversation do
           :ok
         )
 
+      # A named delivery can outlive its first target. Keep a second marker
+      # until the retry exits so its replacement also sees the pending send.
+      if is_tuple(server) and Application.get_env(:brood_server, :manual_turns) != nil do
+        Registry.register(Brood.Server.AgentRegistry, {:inflight_delivery, server, key}, sender)
+      end
+
       send(ack, {ack, :registered})
       result = retry_delivery(server, sender, text, hops, attachments, 1)
       # Unregister before the callback, so a re-check it triggers sees the
@@ -198,7 +204,7 @@ defmodule Brood.Server.Conversation do
   end
 
   @doc "Pids of retry tasks still trying to deliver a message to `target`."
-  def inflight_deliveries(target) when is_pid(target) do
+  def inflight_deliveries(target) when is_pid(target) or is_tuple(target) do
     fn ->
       Registry.select(Brood.Server.AgentRegistry, [
         {{{:inflight_delivery, target, :_}, :"$1", :_}, [], [:"$1"]}

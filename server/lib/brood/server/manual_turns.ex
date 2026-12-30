@@ -96,6 +96,11 @@ defmodule Brood.Server.ManualTurns do
 
   # Only the controller serializes permission changes and work admissions.
   # Each boot starts held. Releasing never wakes a conversation by itself.
+  def held? do
+    ensure!(controller!() === self(), "only the controller may inspect permission")
+    match?({_, _, :held}, Application.fetch_env!(:brood_server, :manual_turns))
+  end
+
   def pause do
     put_permission(:held)
     :ok
@@ -224,6 +229,8 @@ defmodule Brood.Server.ManualTurns do
          ids = Enum.map(expected, & &1.id),
          true <- Enum.uniq(ids) === ids,
          [] <- Brood.Server.Conversation.inflight_deliveries(self()),
+         name = Brood.Server.AgentWorker.conversation_name(state.agent_id),
+         [] <- Brood.Server.Conversation.inflight_deliveries(name),
          {:ok, settings} <- AgentMetadata.load_strict(state.agent_id),
          true <- settings.goal_status == "none",
          {:ok, pending} <- ConversationStore.strict_pending(state.agent_id),

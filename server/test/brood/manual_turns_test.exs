@@ -30,7 +30,7 @@ defmodule Brood.Server.ManualTurnsTest do
 
     {:ok, pid} =
       Conversation.start_link(
-        name: nil,
+        name: Brood.Server.AgentWorker.conversation_name("lead"),
         register?: false,
         agent_id: "lead",
         inference: fn _ ->
@@ -262,5 +262,87 @@ defmodule Brood.Server.ManualTurnsTest do
              end)
 
     assert {:ok, [^item]} = ManualTurns.snapshot(pid)
+  end
+
+  test "a deferred named delivery survives replacement of the receiving process", %{server: pid} do
+    name = Brood.Server.AgentWorker.conversation_name("lead")
+    {:ok, _} = Conversation.enqueue("first", "a", 4, pid)
+    {:ok, [item]} = ManualTurns.snapshot(pid)
+    :ok = :sys.suspend(pid)
+    for _ <- 1..1100, do: send(pid, :fill)
+    {:ok, :retrying, retry} = Conversation.deliver("second", "b", 4, name, return_retry_pid: true)
+    :erlang.suspend_process(retry)
+    monitor = Process.monitor(retry)
+
+    try do
+      Process.unlink(pid)
+      down = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^down, :process, ^pid, _}, 1000
+      new = boot()
+
+      assert {:error, :reconcile} =
+               ManualTurns.run(new, [item], ManualTurns.release(), fn _, _ ->
+                 flunk("too soon")
+               end)
+
+      :erlang.resume_process(retry)
+      assert_receive {:DOWN, ^monitor, :process, ^retry, _}, 2000
+      assert {:ok, [^item, %{sender: "second", text: "b"}]} = ManualTurns.snapshot(new)
+      refute_receive :unexpected_start
+    after
+      if Process.alive?(retry), do: Process.exit(retry, :kill)
+    end
+  end
+
+  test "a dedicated VM boots and reopens held without daemon services", %{dir: dir} do
+    path = Path.join(dir, "dedicated")
+    File.mkdir!(path)
+
+    script = ~S"""
+    alias Brood.Server.{Agents,AgentWorker,ManualTurns}
+    :ok=Application.load(:brood_server)
+    Application.put_env(:brood_server,:curator,false)
+    Application.put_env(:brood_server,:default_inference,:forbidden)
+    mode = if System.fetch_env!("TEST_PHASE") == "first", do: :new, else: :recover
+    :ok = ManualTurns.install!(mode)
+    true = ManualTurns.held?()
+    {:ok,_}=Application.ensure_all_started(:brood_server)
+    running = Supervisor.which_children(Brood.Server.Supervisor) |> Enum.map(&elem(&1,0))
+    for service <- [Brood.Server.Gateway.Supervisor,Brood.Server.UpdateCheck,
+                    Brood.Server.MCP.Supervisor,Brood.Server.Channels.Supervisor,
+                    Brood.Server.Mesh.Supervisor,Brood.Server.Extensions.Supervisor] do
+      false = service in running
+    end
+    false=File.exists?(Path.join(System.fetch_env!("BROOD_STATE_DIR"),"runtime.json"))
+    id_file=Path.join(System.fetch_env!("BROOD_STATE_DIR"),"test-child")
+    child = if mode == :new do
+      {:ok,parent}=Agents.create()
+      {:ok,id}=Agents.spawn(parent.id,"pending")
+      File.write!(id_file,id)
+      ManualTurns.release()
+      id
+    else
+      id = File.read!(id_file)
+      _ = Agents.context(id)
+      id
+    end
+    worker = AgentWorker.conversation_pid(child)
+    {:ok,[%{text: "pending"}=request]}=ManualTurns.snapshot(worker)
+    {:error,:held}=ManualTurns.run(worker,[request],make_ref(),fn _,_->raise "unexpected" end)
+    System.halt(0)
+    """
+
+    ebin = Application.app_dir(:brood_server) |> Path.dirname() |> Path.join("*/ebin")
+
+    for phase <- ["first", "restart"] do
+      {_, status} =
+        System.cmd("elixir", ["--erl", "+S 2:2", "-pa", ebin, "-e", script],
+          env: [{"BROOD_STATE_DIR", path}, {"TEST_PHASE", phase}, {"BROOD_PROJECT_ROOT", dir}],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, "isolated boot failed during #{phase}"
+    end
   end
 end
