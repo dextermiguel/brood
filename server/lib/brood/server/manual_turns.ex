@@ -147,6 +147,12 @@ defmodule Brood.Server.ManualTurns do
     is_reference(permission) and permission == current and not fault?()
   end
 
+  @doc """
+  Admit one reviewed batch. Return `{:ok, text}` or `{:error, safe_message}`
+  from the callback, using nonempty UTF-8 strings. Successful maps with
+  a `:text` field contribute only that text. Keep usage and effect records
+  independently. Admission does not confirm completion.
+  """
   def run(server, expected, permission, fun) do
     ensure!(controller!() === self(), "only the manual controller may run work")
     ensure!(is_function(fun, 2), "manual work must have arity two")
@@ -213,7 +219,7 @@ defmodule Brood.Server.ManualTurns do
           {^ref, fun} when is_function(fun, 2) ->
             if Process.alive?(owner) and allowed?(permission) do
               send(owner, {:manual_entered, ref, self()})
-              fun.(messages, on_inbox)
+              callback_result(fun.(messages, on_inbox))
             else
               @denied
             end
@@ -228,6 +234,20 @@ defmodule Brood.Server.ManualTurns do
       end
     end
   end
+
+  # Do not persist arbitrary provider terms or pass untrusted metadata
+  # into the ordinary conversation handler. A bad result may follow an effect.
+  @invalid {:error, "invalid callback result, reconcile before continuing"}
+
+  defp callback_result({:ok, %{text: text}}) when is_binary(text),
+    do: callback_result({:ok, text})
+
+  defp callback_result({status, text} = result)
+       when status in [:ok, :error] and is_binary(text) and text != "" do
+    if String.valid?(text), do: result, else: @invalid
+  end
+
+  defp callback_result(_), do: @invalid
 
   def peers(items) do
     for %{lane: "steer", id: id, sender: sender} = item <- items,

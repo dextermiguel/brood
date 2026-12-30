@@ -268,6 +268,43 @@ defmodule Brood.Server.ManualTurnsTest do
     assert {:error, _} = Task.await(task)
   end
 
+  test "unexpected callback results leave a durable error without retrying", %{server: pid} do
+    owner = self()
+
+    for {result, n} <-
+          Enum.with_index(
+            [
+              :ok,
+              {:error, {:http, 500}},
+              {:ok, :done},
+              {:ok, <<255>>},
+              {:error, %{secret: "private detail"}}
+            ],
+            1
+          ) do
+      {:ok, _} = Conversation.enqueue("boss", "work", 4, pid)
+      {:ok, [work]} = ManualTurns.snapshot(pid)
+
+      assert :started =
+               ManualTurns.run(pid, [work], ManualTurns.release(), fn _, _ ->
+                 send(owner, :entered)
+                 result
+               end)
+
+      assert_receive :entered
+      settle(pid)
+      assert Process.alive?(pid)
+      {:ok, messages} = ConversationStore.load("lead")
+      errors = Enum.filter(messages, &(&1.role == "system"))
+      assert length(errors) == n
+      assert String.contains?(List.last(errors).text, "reconcile")
+      refute String.contains?(List.last(errors).text, "private detail")
+      refute_receive :entered
+    end
+
+    refute_receive :unexpected_start
+  end
+
   test "ordinary provider recovery cannot start an unapproved retry", %{server: pid} do
     owner = self()
     {:ok, _} = Conversation.enqueue("boss", "assigned", 4, pid)
